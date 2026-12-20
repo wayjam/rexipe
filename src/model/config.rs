@@ -1,8 +1,8 @@
 use crate::model::ir::AdapterKind;
-use crate::model::source::{PluginId, PluginSource, VersionSpec};
+use crate::model::source::{expand_tilde, PluginId, PluginSource, VersionSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
@@ -63,9 +63,17 @@ impl TargetOs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DevOverride {
+    Bool(bool),
+    Path(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub data_dir: Option<PathBuf>,
     pub lockfile: Option<PathBuf>,
+    pub dev_dir: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub auto_reload: bool,
     #[serde(default = "default_true")]
@@ -79,6 +87,7 @@ impl Default for Settings {
         Self {
             data_dir: None,
             lockfile: None,
+            dev_dir: None,
             auto_reload: true,
             ui_actions: true,
             strict: false,
@@ -97,6 +106,8 @@ pub struct UserPluginSpec {
     pub enabled: bool,
     #[serde(default)]
     pub pin: bool,
+    #[serde(default)]
+    pub dev: Option<DevOverride>,
     #[serde(default)]
     pub os: Option<Vec<TargetOs>>,
     #[serde(default)]
@@ -118,6 +129,25 @@ impl UserPluginSpec {
             (Some(list), _) if list.is_empty() => true,
             (Some(list), Some(os)) => list.contains(&os),
             (Some(_), None) => false,
+        }
+    }
+
+    pub fn resolve_dev_path(
+        &self,
+        id: &PluginId,
+        dev_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
+        match &self.dev {
+            None | Some(DevOverride::Bool(false)) => Ok(None),
+            Some(DevOverride::Path(p)) => Ok(Some(expand_tilde(p))),
+            Some(DevOverride::Bool(true)) => {
+                let Some(dir) = dev_dir else {
+                    return Err(format!(
+                        "plugin '{id}' sets dev = true, but [settings] dev_dir is not configured"
+                    ));
+                };
+                Ok(Some(expand_tilde(dir).join(id.as_str())))
+            }
         }
     }
 }

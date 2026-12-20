@@ -1,11 +1,16 @@
 use crate::model::source::PluginId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 fn default_schema() -> u32 {
     PLUGIN_MANIFEST_SCHEMA_VERSION
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Error)]
@@ -46,6 +51,46 @@ pub struct BuildSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockPluginSection {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for BlockPluginSection {
+    fn default() -> Self {
+        Self {
+            name: None,
+            command: Vec::new(),
+            env: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceKind {
+    RexScript,
+    Process,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ServiceSection {
+    pub kind: Option<ServiceKind>,
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativePluginManifest {
     #[serde(default = "default_schema")]
     pub schema: u32,
@@ -62,6 +107,10 @@ pub struct NativePluginManifest {
     pub requires: RequiresSection,
     #[serde(default)]
     pub build: BuildSection,
+    #[serde(default)]
+    pub block_plugin: Option<BlockPluginSection>,
+    #[serde(default)]
+    pub service: Option<ServiceSection>,
 }
 
 impl NativePluginManifest {

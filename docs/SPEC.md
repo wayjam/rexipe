@@ -12,6 +12,7 @@ schema = 1
 [settings]
 data_dir = "~/.local/share/rex/rexipe"
 lockfile = "~/.config/rex/plugins.lock"
+dev_dir = "~/Code/rex-plugins"
 auto_reload = true
 ui_actions = true
 strict = false
@@ -22,6 +23,7 @@ version = "^1.0.0"
 adapter = "auto"
 enabled = true
 pin = false
+dev = false # or true (uses dev_dir/<id>) or "/abs/or/tilde/path"
 os = ["macos", "linux"]
 main = "optional_module"
 config = "hooks/optional.lua"
@@ -80,9 +82,27 @@ plugins = ["base-plugin"]
 
 [build]
 cmd = "make release"
+
+[block_plugin]
+name = "my-block"
+command = ["bin/my-block", "--stdio"]
+enabled = true
+
+[block_plugin.env]
+EXAMPLE = "1"
+
+[service]
+kind = "rex-script" # or "process"
+entry = "events/main.lua"
+# command = ["bin/my-daemon", "--flag"]
+description = "Optional background service"
 ```
 
-Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.teardown(ctx)`. The `ctx` table provides `id`, `adapter`, `plugin_dir`, `data_dir`, and `rex`.
+Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.teardown(ctx)`. The `ctx` table provides `id`, `adapter`, `dir`, `plugin_dir`, `data_dir`, and `rex`.
+
+- `rex_api` constraints (for example `>=24` or `>=24, <60`) are checked against `api: revision N` from `rex version` during `sync`, `update`, and `doctor`.
+- `[block_plugin]` resolves relative `command[0]` against the plugin root to an absolute path and registers `rex.plugin{ name, command, env, enabled }` inside `loader.lua` once built.
+- `[service]` (and legacy `[events]`) are opt-in and never start automatically; use `rexipe service enable/disable/status/run <id>`.
 
 ## 4. Runtime loader (`manifest.lua`, `loader.lua`, and `ui.lua`)
 

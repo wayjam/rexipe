@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use rexipe::commands::{
-    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_remove, cmd_sync,
+    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_remove,
+    cmd_service_disable, cmd_service_enable, cmd_service_run, cmd_service_status, cmd_sync,
     cmd_update, load_user_config, InitLuaStatus, RuntimePaths,
 };
 use rexipe::error::RexipeError;
@@ -77,6 +78,18 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceAction {
+    Enable { id: String },
+    Disable { id: String },
+    Status { id: Option<String> },
+    Run { id: String },
 }
 
 fn short_rev(rev: &str) -> &str {
@@ -87,7 +100,7 @@ fn short_rev(rev: &str) -> &str {
     }
 }
 
-fn run(cli: Cli) -> Result<(), RexipeError> {
+fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
     let preview_paths = RuntimePaths::resolve(
         cli.config.clone(),
         cli.lockfile.clone(),
@@ -312,15 +325,65 @@ fn run(cli: Cli) -> Result<(), RexipeError> {
                 );
             }
         }
+        Commands::Service { action } => match action {
+            ServiceAction::Enable { id } => {
+                let report = cmd_service_enable(&paths, &id)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else {
+                    println!("enabled service '{}' ({})", report.id, report.unit_path.display());
+                }
+            }
+            ServiceAction::Disable { id } => {
+                let report = cmd_service_disable(&id)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else if report.removed_existing {
+                    println!("disabled service '{}' (removed {})", report.id, report.unit_path.display());
+                } else {
+                    println!("service '{}' is not enabled", report.id);
+                }
+            }
+            ServiceAction::Status { id } => {
+                let items = cmd_service_status(&paths, id.as_deref())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&items).unwrap_or_default()
+                    );
+                } else {
+                    for item in items {
+                        println!(
+                            "{}\t{}\tinstalled={}\tactive={}\t{}",
+                            item.id,
+                            item.kind,
+                            item.installed,
+                            item.active,
+                            item.unit_path.display()
+                        );
+                    }
+                }
+            }
+            ServiceAction::Run { id } => {
+                let code = cmd_service_run(&paths, &id)?;
+                return Ok(ExitCode::from(code as u8));
+            }
+        },
     }
 
-    Ok(())
+    Ok(ExitCode::from(0))
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::from(0),
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::from(err.exit_code() as u8)

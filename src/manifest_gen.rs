@@ -151,8 +151,9 @@ pub fn render_manifest_lua_with_meta(
         if !plugin.ready {
             continue;
         }
-        let has_runtime_work =
-            plugin.adapter != AdapterKind::Script || plugin.config_file.is_some();
+        let has_runtime_work = plugin.adapter != AdapterKind::Script
+            || plugin.config_file.is_some()
+            || plugin.block_plugin.is_some();
         if !has_runtime_work {
             continue;
         }
@@ -190,6 +191,33 @@ pub fn render_manifest_lua_with_meta(
                 let _ = writeln!(out, "      config_file = {},", path_to_lua(cfg));
             }
             None => out.push_str("      config_file = nil,\n"),
+        }
+
+        match &plugin.block_plugin {
+            Some(bp) => {
+                out.push_str("      block_plugin = {\n");
+                let _ = writeln!(out, "        name = {},", escape_lua_string(&bp.name));
+                let cmd_items: Vec<String> =
+                    bp.command.iter().map(|s| escape_lua_string(s)).collect();
+                let _ = writeln!(out, "        command = {{ {} }},", cmd_items.join(", "));
+                if bp.env.is_empty() {
+                    out.push_str("        env = {},\n");
+                } else {
+                    out.push_str("        env = {\n");
+                    for (k, v) in &bp.env {
+                        let _ = writeln!(
+                            out,
+                            "          [{}] = {},",
+                            escape_lua_string(k),
+                            escape_lua_string(v)
+                        );
+                    }
+                    out.push_str("        },\n");
+                }
+                let _ = writeln!(out, "        enabled = {},", bp.enabled);
+                out.push_str("      },\n");
+            }
+            None => out.push_str("      block_plugin = nil,\n"),
         }
 
         let _ = writeln!(out, "      plugin_dir = {},", path_to_lua(&plugin.plugin_dir));

@@ -1,5 +1,7 @@
+use crate::model::plugin_manifest::ServiceKind;
 use crate::model::source::PluginId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -29,6 +31,23 @@ impl fmt::Display for AdapterKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedBlockPlugin {
+    pub name: String,
+    pub command: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedService {
+    pub kind: ServiceKind,
+    pub command: Vec<String>,
+    pub working_dir: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedPlugin {
     pub id: PluginId,
@@ -41,6 +60,9 @@ pub struct ResolvedPlugin {
     pub plugin_dir: PathBuf,
     pub data_dir: PathBuf,
     pub event_script: Option<PathBuf>,
+    pub rex_api: Option<String>,
+    pub block_plugin: Option<ResolvedBlockPlugin>,
+    pub service: Option<ResolvedService>,
     pub build_cmd: Option<String>,
     pub required_bins: Vec<String>,
     pub deps: Vec<PluginId>,

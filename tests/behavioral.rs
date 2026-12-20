@@ -11,7 +11,10 @@ use rexipe::manifest_gen::render_manifest_lua;
 use rexipe::model::config::{AdapterPreference, UserConfig, UserPluginSpec};
 use rexipe::model::ir::{AdapterKind, ResolvedPlugin};
 use rexipe::model::lockfile::{LockedPlugin, Lockfile};
+use rexipe::model::plugin_manifest::ServiceKind;
 use rexipe::model::source::{PluginId, PluginSource, SourceError, VersionSpec};
+use rexipe::rex_api::{check_rex_api_constraint, parse_rex_api_revision};
+use rexipe::service::{render_launchd_plist, render_systemd_unit};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +28,7 @@ fn dummy_spec(source: &str, adapter: AdapterPreference) -> UserPluginSpec {
         adapter,
         enabled: true,
         pin: false,
+        dev: None,
         os: None,
         main: None,
         config: None,
@@ -46,6 +50,9 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
         plugin_dir: PathBuf::from(format!("/tmp/{id}")),
         data_dir: PathBuf::from(format!("/tmp/data/{id}")),
         event_script: None,
+        rex_api: None,
+        block_plugin: None,
+        service: None,
         build_cmd: None,
         required_bins: Vec::new(),
         deps: deps.iter().map(|d| PluginId::new(*d).unwrap()).collect(),
@@ -904,26 +911,275 @@ fn init_is_idempotent_and_respects_readonly_init_lua() {
 #[test]
 fn doctor_reports_missing_rex_executable_when_absent_from_path() {
     let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let data_dir = work.path().join("data");
+    fs::write(&cfg_path, "schema = 1\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+        .env("PATH", work.path())
+        .args([
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "--lockfile",
+            &lock_path.to_string_lossy(),
+            "--data-dir",
+            &data_dir.to_string_lossy(),
+            "--json",
+            "doctor",
+        ])
+        .output()
+        .expect("rexipe binary must run");
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rex_available"], serde_json::Value::Bool(false));
+    let issues = report["issues"].as_array().unwrap();
+    assert!(issues
+        .iter()
+        .any(|i| i.as_str() == Some("rex executable not found in PATH")));
+}
+
+#[test]
+fn rex_api_revision_parsing_and_constraint_checks() {
+    let output = "rex 1.1.0-preview.1\ncommit: abc\napi: revision 57 (supports 0 to 57)\n";
+    assert_eq!(parse_rex_api_revision(output), Some(57));
+    assert_eq!(parse_rex_api_revision("rex 1.0.0\n"), None);
+
+    assert_eq!(check_rex_api_constraint(">=24", 57), Ok(true));
+    assert_eq!(check_rex_api_constraint(">=58", 57), Ok(false));
+    assert_eq!(check_rex_api_constraint(">=24, <60", 57), Ok(true));
+    assert_eq!(check_rex_api_constraint(">=24, <57", 57), Ok(false));
+    assert_eq!(check_rex_api_constraint("=57", 57), Ok(true));
+    assert_eq!(check_rex_api_constraint("57", 57), Ok(true));
+    assert!(check_rex_api_constraint(">=abc", 57).is_err());
+    assert!(check_rex_api_constraint("", 57).is_err());
+}
+
+#[test]
+fn native_block_plugin_resolves_absolute_command_and_gates_on_build() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::write(
+        upstream.path().join("rex-plugin.toml"),
+        r#"
+schema = 1
+name = "notes"
+version = "0.1.0"
+
+[build]
+cmd = "mkdir -p bin && printf '#!/bin/sh\n' > bin/notes-block && chmod +x bin/notes-block"
+
+[block_plugin]
+name = "notes"
+command = ["bin/notes-block", "--stdio"]
+enabled = false
+
+[block_plugin.env]
+NOTES_MODE = "test"
+"#,
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "init"]);
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
     let paths = RuntimePaths {
-        config_path: work.path().join("plugins.toml"),
+        config_path: cfg_path.clone(),
         lockfile_path: work.path().join("plugins.lock"),
         data_dir: work.path().join("data"),
     };
-    fs::write(&paths.config_path, "schema = 1\n").unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.notes]\nsource = \"git:{}\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
 
-    // Save/restore PATH carefully; cmd_doctor only reads PATH.
-    let original_path = std::env::var_os("PATH");
-    std::env::set_var("PATH", work.path());
-    let report = cmd_doctor(&paths).unwrap();
-    if let Some(p) = original_path {
-        std::env::set_var("PATH", p);
-    } else {
-        std::env::remove_var("PATH");
-    }
+    // Unbuilt block plugin must not be emitted in manifest.lua yet.
+    cmd_sync(&paths, false, true).unwrap();
+    let manifest_before = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(!manifest_before.contains("block_plugin = {"));
 
-    assert!(!report.rex_available);
-    assert!(report
-        .issues
-        .iter()
-        .any(|i| i == "rex executable not found in PATH"));
+    cmd_build(&paths, Some("notes"), true, false, true).unwrap();
+    let manifest_after = fs::read_to_string(paths.manifest_path()).unwrap();
+    let expected_bin = paths.store_dir().join("notes/bin/notes-block");
+    assert!(manifest_after.contains("block_plugin = {"));
+    assert!(manifest_after.contains(&expected_bin.to_string_lossy().into_owned()));
+    assert!(manifest_after.contains("\"--stdio\""));
+    assert!(manifest_after.contains("[\"NOTES_MODE\"] = \"test\""));
+    assert!(manifest_after.contains("enabled = false,"));
+
+    // Reject path traversal in block_plugin.command[0].
+    let bad = TempDir::new().unwrap();
+    fs::write(
+        bad.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"bad\"\n[block_plugin]\ncommand = [\"../escape\"]\n",
+    )
+    .unwrap();
+    let registry = AdapterRegistry::default();
+    let err = registry.resolve(
+        &PluginId::new("bad").unwrap(),
+        &dummy_spec("path:/tmp/bad", AdapterPreference::Native),
+        bad.path(),
+        work.path(),
+        work.path(),
+    );
+    assert!(matches!(err, Err(AdapterError::ResolutionFailed { .. })));
+}
+
+#[test]
+fn native_service_and_legacy_events_render_systemd_and_launchd_units() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("rex-plugin.toml"),
+        r#"
+schema = 1
+name = "watcher"
+
+[events]
+entry = "events/main.lua"
+"#,
+    )
+    .unwrap();
+
+    let id = PluginId::new("watcher").unwrap();
+    let registry = AdapterRegistry::default();
+    let resolved = registry
+        .resolve(
+            &id,
+            &dummy_spec("path:/tmp/watcher", AdapterPreference::Native),
+            dir.path(),
+            Path::new("/tmp/data/watcher"),
+            dir.path(),
+        )
+        .unwrap();
+    let svc = resolved.service.as_ref().expect("events should normalize to service");
+    assert_eq!(svc.kind, ServiceKind::RexScript);
+    assert_eq!(svc.command[0], "rex");
+    assert_eq!(svc.command[1], "do");
+    assert!(svc.command[2].ends_with("events/main.lua"));
+    assert_eq!(svc.command[3], "--all");
+
+    let unit = render_systemd_unit(
+        &id,
+        svc,
+        Path::new("/tmp/data/watcher"),
+        Some(Path::new("/run/current-system/sw/bin/rex")),
+    );
+    assert!(unit.contains("ExecStart=/run/current-system/sw/bin/rex do"));
+    assert!(unit.contains("Environment=REXIPE_PLUGIN_ID=watcher"));
+    assert!(unit.contains("Restart=on-failure"));
+
+    let plist = render_launchd_plist(
+        &id,
+        svc,
+        Path::new("/tmp/data/watcher"),
+        Some(Path::new("/opt/rex/bin/rex")),
+    );
+    assert!(plist.contains("<string>dev.rexipe.service.watcher</string>"));
+    assert!(plist.contains("<string>/opt/rex/bin/rex</string>"));
+    assert!(plist.contains("<string>--all</string>"));
+
+    // Explicit [service] kind = "process" resolves relative binary paths.
+    let proc_dir = TempDir::new().unwrap();
+    fs::write(
+        proc_dir.path().join("rex-plugin.toml"),
+        r#"
+schema = 1
+name = "daemon"
+
+[service]
+kind = "process"
+command = ["bin/my-daemon", "--port", "8080"]
+description = "My plugin daemon"
+"#,
+    )
+    .unwrap();
+    let daemon_id = PluginId::new("daemon").unwrap();
+    let daemon = registry
+        .resolve(
+            &daemon_id,
+            &dummy_spec("path:/tmp/daemon", AdapterPreference::Native),
+            proc_dir.path(),
+            Path::new("/tmp/data/daemon"),
+            proc_dir.path(),
+        )
+        .unwrap();
+    let daemon_svc = daemon.service.unwrap();
+    assert_eq!(daemon_svc.kind, ServiceKind::Process);
+    assert_eq!(
+        daemon_svc.command[0],
+        proc_dir.path().join("bin/my-daemon").to_string_lossy()
+    );
+    assert_eq!(daemon_svc.description, "My plugin daemon");
+}
+
+#[test]
+fn dev_override_bypasses_lockfile_and_points_manifest_to_local_checkout() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::create_dir_all(upstream.path().join("src/tool")).unwrap();
+    fs::write(
+        upstream.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"tool\"\n[lua]\nentry = \"src/tool/init.lua\"\npaths = [\"src\"]\n",
+    )
+    .unwrap();
+    fs::write(upstream.path().join("src/tool/init.lua"), "return { v = 1 }\n").unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "v1"]);
+
+    let dev_root = TempDir::new().unwrap();
+    let dev_plugin = dev_root.path().join("tool");
+    fs::create_dir_all(dev_plugin.join("src/tool")).unwrap();
+    fs::write(
+        dev_plugin.join("rex-plugin.toml"),
+        "schema = 1\nname = \"tool\"\n[lua]\nentry = \"src/tool/init.lua\"\npaths = [\"src\"]\n",
+    )
+    .unwrap();
+    fs::write(dev_plugin.join("src/tool/init.lua"), "return { v = 2 }\n").unwrap();
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+
+    // Initial remote sync writes lockfile.
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[settings]\ndev_dir = \"{}\"\n[plugins.tool]\nsource = \"git:{}\"\n",
+            dev_root.path().display(),
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    let lock_before = fs::read_to_string(&lock_path).unwrap();
+
+    // Enable dev = true and verify locked sync uses local dev checkout without altering lockfile.
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[settings]\ndev_dir = \"{}\"\n[plugins.tool]\nsource = \"git:{}\"\ndev = true\n",
+            dev_root.path().display(),
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, true, true).unwrap();
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_before);
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest.contains(&dev_plugin.to_string_lossy().into_owned()));
+
+    let listed = cmd_list(&paths).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].dev);
+    assert_eq!(listed[0].plugin_dir, dev_plugin);
 }

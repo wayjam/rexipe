@@ -8,6 +8,11 @@ use crate::model::config::{TargetOs, UserConfig, UserPluginSpec};
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
 use crate::model::source::{expand_tilde, home_dir, PluginId, PluginSource, VersionSpec};
+use crate::rex_api::{check_rex_api_constraint, detect_rex_api_revision};
+use crate::service::{
+    current_unit_path, disable_service, effective_service_command, enable_service,
+    is_service_active, run_service_foreground,
+};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -164,6 +169,39 @@ fn resolve_plugin_root(paths: &RuntimePaths, id: &PluginId, spec: &UserPluginSpe
     }
 }
 
+/// Resolve the effective plugin root and whether it is a `dev` override.
+fn resolve_effective_plugin_root(
+    paths: &RuntimePaths,
+    cfg: &UserConfig,
+    id: &PluginId,
+    spec: &UserPluginSpec,
+) -> Result<(PathBuf, bool), RexipeError> {
+    if let Some(dev_path) = spec
+        .resolve_dev_path(id, cfg.settings.dev_dir.as_deref())
+        .map_err(RexipeError::Config)?
+    {
+        return Ok((dev_path, true));
+    }
+    Ok((resolve_plugin_root(paths, id, spec), false))
+}
+
+fn check_plugin_rex_api(
+    id: &PluginId,
+    rex_api: Option<&str>,
+    current_rev: Option<u32>,
+) -> Result<(), RexipeError> {
+    let (Some(req), Some(rev)) = (rex_api, current_rev) else {
+        return Ok(());
+    };
+    let ok = check_rex_api_constraint(req, rev).map_err(RexipeError::Config)?;
+    if !ok {
+        return Err(RexipeError::Drift(format!(
+            "plugin '{id}' requires rex_api '{req}', but installed Rex is api revision {rev}"
+        )));
+    }
+    Ok(())
+}
+
 fn skipped_plugin_ids(cfg: &UserConfig, current_os: Option<TargetOs>) -> BTreeSet<PluginId> {
     cfg.plugins
         .iter()
@@ -228,6 +266,7 @@ pub fn cmd_sync(
     let mut lock_dirty = false;
     let registry = AdapterRegistry::default();
     let current_os = TargetOs::current();
+    let current_api = detect_rex_api_revision();
     let config_dir = paths.config_dir();
 
     fs::create_dir_all(paths.store_dir()).map_err(|source| RexipeError::Io {
@@ -251,16 +290,18 @@ pub fn cmd_sync(
             source,
         })?;
 
+        let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
+        let is_local = is_dev || spec.source.is_local();
         let mut resolved_version_label = String::new();
-        let root = if spec.source.is_local() {
-            let local_root = resolve_plugin_root(paths, id, spec);
-            if !local_root.is_dir() {
+        let root = if is_local {
+            if !effective_root.is_dir() {
+                let kind = if is_dev { "dev override" } else { "local" };
                 return Err(RexipeError::Config(format!(
-                    "local plugin '{id}' directory does not exist: {}",
-                    local_root.display()
+                    "{kind} plugin '{id}' directory does not exist: {}",
+                    effective_root.display()
                 )));
             }
-            local_root
+            effective_root
         } else {
             let repo_dir = paths.store_dir().join(id.as_str());
             let locked_entry = lockfile.find(id).cloned();
@@ -299,13 +340,14 @@ pub fn cmd_sync(
                 resolved_version_label = label;
             }
 
-            resolve_plugin_root(paths, id, spec)
+            effective_root
         };
 
         let mut resolved = registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
+        check_plugin_rex_api(id, resolved.rex_api.as_deref(), current_api)?;
         let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
 
-        if !spec.source.is_local() {
+        if !is_local {
             let repo_dir = paths.store_dir().join(id.as_str());
             let rev = GitRunner::rev_parse_head(&repo_dir)?;
             let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
@@ -407,6 +449,7 @@ pub fn cmd_update(
     let mut lockfile = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
     let registry = AdapterRegistry::default();
     let current_os = TargetOs::current();
+    let current_api = detect_rex_api_revision();
     let config_dir = paths.config_dir();
 
     fs::create_dir_all(paths.store_dir()).map_err(|source| RexipeError::Io {
@@ -430,12 +473,13 @@ pub fn cmd_update(
         })?;
 
         let is_target = filter_id.as_ref().map_or(true, |t| t == id);
+        let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
+        let is_local = is_dev || spec.source.is_local();
 
-        if spec.source.is_local() {
-            let local_root = resolve_plugin_root(paths, id, spec);
-            if local_root.is_dir() {
+        if is_local {
+            if effective_root.is_dir() {
                 let resolved =
-                    registry.resolve(id, spec, &local_root, &plugin_data_dir, &config_dir)?;
+                    registry.resolve(id, spec, &effective_root, &plugin_data_dir, &config_dir)?;
                 resolved_plugins.push(resolved);
             }
             continue;
@@ -481,6 +525,7 @@ pub fn cmd_update(
         let new_rev = GitRunner::rev_parse_head(&repo_dir)?;
         let root = resolve_plugin_root(paths, id, spec);
         let mut resolved = registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
+        check_plugin_rex_api(id, resolved.rex_api.as_deref(), current_api)?;
         let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
         let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
 
@@ -608,7 +653,7 @@ pub fn cmd_build(
             source,
         })?;
 
-        let root = resolve_plugin_root(paths, id, spec);
+        let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
         if !root.is_dir() {
             return Err(RexipeError::Drift(format!(
                 "plugin '{id}' checkout missing at {}; run sync first",
@@ -619,7 +664,7 @@ pub fn cmd_build(
         let mut resolved = registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
         let is_target = filter_id.as_ref().map_or(true, |t| t == id);
 
-        if spec.source.is_local() {
+        if is_dev || spec.source.is_local() {
             resolved_plugins.push(resolved);
             continue;
         }
@@ -882,6 +927,7 @@ pub struct PluginListItem {
     pub source: String,
     pub enabled: bool,
     pub pin: bool,
+    pub dev: bool,
     pub version: Option<String>,
     pub locked_version: Option<String>,
     pub locked_rev: Option<String>,
@@ -900,7 +946,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
 
     let mut items = Vec::new();
     for (id, spec) in &cfg.plugins {
-        let root = resolve_plugin_root(paths, id, spec);
+        let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
         let installed = root.is_dir();
         let locked = lock.find(id);
         let locked_rev = locked.map(|e| e.rev.clone());
@@ -921,7 +967,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             ) {
                 adapter = Some(resolved.adapter.as_str().to_string());
                 deps = resolved.deps.iter().map(ToString::to_string).collect();
-                if !spec.source.is_local() {
+                if !is_dev && !spec.source.is_local() {
                     let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
                     needs_build = locked
                         .map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
@@ -934,6 +980,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             source: spec.source.canonical_string(),
             enabled: spec.enabled,
             pin: spec.pin,
+            dev: is_dev,
             version: spec.version.as_ref().map(ToString::to_string),
             locked_version,
             locked_rev,
@@ -953,6 +1000,7 @@ pub struct DoctorReport {
     pub lockfile_exists: bool,
     pub git_available: bool,
     pub rex_available: bool,
+    pub rex_api_revision: Option<u32>,
     pub missing_bins: Vec<String>,
     pub issues: Vec<String>,
 }
@@ -963,6 +1011,11 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
     let lockfile_exists = paths.lockfile_path.is_file();
     let git_available = bin_in_path("git");
     let rex_available = bin_in_path("rex");
+    let rex_api_revision = if rex_available {
+        detect_rex_api_revision()
+    } else {
+        None
+    };
 
     if !config_exists {
         issues.push(format!("missing config: {}", paths.config_path.display()));
@@ -987,7 +1040,13 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                     if !spec.enabled || !spec.applies_to_os(current_os) {
                         continue;
                     }
-                    let root = resolve_plugin_root(paths, id, spec);
+                    let (root, is_dev) = match resolve_effective_plugin_root(paths, &cfg, id, spec) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            issues.push(err.to_string());
+                            continue;
+                        }
+                    };
                     if !root.is_dir() {
                         issues.push(format!("plugin '{id}' not installed at {}", root.display()));
                         continue;
@@ -1001,7 +1060,13 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                             }
                         }
 
-                        if !spec.source.is_local() {
+                        if let Err(err) =
+                            check_plugin_rex_api(id, resolved.rex_api.as_deref(), rex_api_revision)
+                        {
+                            issues.push(err.to_string());
+                        }
+
+                        if !is_dev && !spec.source.is_local() {
                             let build_hash =
                                 compute_build_cmd_hash(resolved.build_cmd.as_deref());
                             let needs_build = lock
@@ -1054,6 +1119,7 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
         lockfile_exists,
         git_available,
         rex_available,
+        rex_api_revision,
         missing_bins: missing_bins.into_iter().collect(),
         issues,
     })
@@ -1122,11 +1188,170 @@ pub fn cmd_clean(
     })
 }
 
+#[derive(Debug, Serialize)]
+pub struct ServiceStatusItem {
+    pub id: String,
+    pub kind: String,
+    pub unit_path: PathBuf,
+    pub installed: bool,
+    pub active: bool,
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceToggleReport {
+    pub id: String,
+    pub unit_path: PathBuf,
+    pub enabled: bool,
+    pub removed_existing: bool,
+}
+
+fn resolve_plugin_for_service(
+    paths: &RuntimePaths,
+    id_raw: &str,
+) -> Result<(PluginId, ResolvedPlugin), RexipeError> {
+    let id = PluginId::new(id_raw)?;
+    let cfg = load_user_config(&paths.config_path)?;
+    let spec = cfg
+        .plugins
+        .get(&id)
+        .ok_or_else(|| RexipeError::Config(format!("plugin '{id}' not found in plugins.toml")))?;
+    if !spec.enabled {
+        return Err(RexipeError::Config(format!("plugin '{id}' is disabled")));
+    }
+    let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, &id, spec)?;
+    if !root.is_dir() {
+        return Err(RexipeError::Drift(format!(
+            "plugin '{id}' checkout missing at {}; run sync first",
+            root.display()
+        )));
+    }
+    let plugin_data_dir = paths.plugin_data_dir(&id);
+    fs::create_dir_all(&plugin_data_dir).map_err(|source| RexipeError::Io {
+        path: plugin_data_dir.clone(),
+        source,
+    })?;
+    let registry = AdapterRegistry::default();
+    let resolved = registry.resolve(&id, spec, &root, &plugin_data_dir, &paths.config_dir())?;
+    if !is_dev && !spec.source.is_local() {
+        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+        if !build_hash.is_empty() {
+            let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
+            let ready = lock.find(&id).is_some_and(|e| e.is_ready(&build_hash));
+            if !ready {
+                return Err(RexipeError::Drift(format!(
+                    "plugin '{id}' requires build before enabling service: run 'rexipe build {id} --yes'"
+                )));
+            }
+        }
+    }
+    Ok((id, resolved))
+}
+
+pub fn cmd_service_enable(
+    paths: &RuntimePaths,
+    id_raw: &str,
+) -> Result<ServiceToggleReport, RexipeError> {
+    let (id, resolved) = resolve_plugin_for_service(paths, id_raw)?;
+    let svc = resolved.service.ok_or_else(|| {
+        RexipeError::Config(format!(
+            "plugin '{id}' does not declare [service] or [events] in rex-plugin.toml"
+        ))
+    })?;
+    let rex_bin = find_bin_in_path("rex");
+    let unit_path = enable_service(&id, &svc, &resolved.data_dir, rex_bin.as_deref())?;
+    Ok(ServiceToggleReport {
+        id: id.to_string(),
+        unit_path,
+        enabled: true,
+        removed_existing: false,
+    })
+}
+
+pub fn cmd_service_disable(id_raw: &str) -> Result<ServiceToggleReport, RexipeError> {
+    let id = PluginId::new(id_raw)?;
+    let (unit_path, existed) = disable_service(&id)?;
+    Ok(ServiceToggleReport {
+        id: id.to_string(),
+        unit_path,
+        enabled: false,
+        removed_existing: existed,
+    })
+}
+
+pub fn cmd_service_status(
+    paths: &RuntimePaths,
+    id_filter: Option<&str>,
+) -> Result<Vec<ServiceStatusItem>, RexipeError> {
+    let cfg = load_user_config(&paths.config_path)?;
+    let filter_id = id_filter.map(PluginId::new).transpose()?;
+    let registry = AdapterRegistry::default();
+    let config_dir = paths.config_dir();
+    let rex_bin = find_bin_in_path("rex");
+    let mut items = Vec::new();
+
+    for (id, spec) in &cfg.plugins {
+        if let Some(ref f) = filter_id {
+            if f != id {
+                continue;
+            }
+        }
+        let Ok((root, _)) = resolve_effective_plugin_root(paths, &cfg, id, spec) else {
+            continue;
+        };
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(resolved) =
+            registry.resolve(id, spec, &root, &paths.plugin_data_dir(id), &config_dir)
+        else {
+            continue;
+        };
+        let Some(svc) = resolved.service else {
+            continue;
+        };
+        let unit_path = current_unit_path(id)?;
+        let installed = unit_path.is_file();
+        let active = is_service_active(id);
+        let kind = match svc.kind {
+            crate::model::plugin_manifest::ServiceKind::RexScript => "rex-script",
+            crate::model::plugin_manifest::ServiceKind::Process => "process",
+        }
+        .to_string();
+        let command = effective_service_command(&svc, rex_bin.as_deref());
+        items.push(ServiceStatusItem {
+            id: id.to_string(),
+            kind,
+            unit_path,
+            installed,
+            active,
+            command,
+        });
+    }
+
+    Ok(items)
+}
+
+pub fn cmd_service_run(paths: &RuntimePaths, id_raw: &str) -> Result<i32, RexipeError> {
+    let (id, resolved) = resolve_plugin_for_service(paths, id_raw)?;
+    let svc = resolved.service.ok_or_else(|| {
+        RexipeError::Config(format!(
+            "plugin '{id}' does not declare [service] or [events] in rex-plugin.toml"
+        ))
+    })?;
+    let rex_bin = find_bin_in_path("rex");
+    run_service_foreground(&id, &svc, &resolved.data_dir, rex_bin.as_deref())
+}
+
+fn find_bin_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(bin))
+        .find(|p| p.is_file())
+}
+
 fn bin_in_path(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+    find_bin_in_path(bin).is_some()
 }
 
 fn reload_rex_if_present() -> Result<bool, RexipeError> {

@@ -149,6 +149,22 @@ local function load_single_plugin(plugin, strict)
     shim(mod, ctx, opts)
   end
 
+  if type(plugin.block_plugin) == "table" then
+    if type(rex) ~= "table" or (type(rex.plugin) ~= "function" and type(rex.plugin) ~= "table") then
+      error("rex.plugin API is unavailable in this Rex version")
+    end
+    local bp = plugin.block_plugin
+    local bp_spec = {
+      name = bp.name,
+      command = bp.command,
+      enabled = bp.enabled,
+    }
+    if type(bp.env) == "table" and next(bp.env) ~= nil then
+      bp_spec.env = bp.env
+    end
+    rex.plugin(bp_spec)
+  end
+
   table.insert(_G.__rexipe_loaded_plugins, {
     id = plugin.id,
     mod = mod,

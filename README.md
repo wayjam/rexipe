@@ -90,7 +90,8 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 | `rexipe add <source> [--id <id>] [--version <ver>] [--build <cmd>]` | Add a plugin to `plugins.toml` (preserving comments) and sync |
 | `rexipe remove <id>` | Remove a plugin from `plugins.toml` and `plugins.lock`, then sync |
 | `rexipe list` | Print declared plugins, enabled state, and locked revision |
-| `rexipe doctor` | Check config, Git, Rex binary, checkout presence, pending builds, `package.json` deps, and `requires.bins` |
+| `rexipe doctor` | Check config, Git, Rex binary and API revision, checkout presence, pending builds, `package.json` deps, and `requires.bins` |
+| `rexipe service <enable\|disable\|status\|run> [id]` | Opt-in OS-native service management (`systemd --user` / `launchd`) or foreground runner for `[service]` / `[events]` plugins |
 | `rexipe clean [--lock] [--dry-run]` | Remove undeclared plugin directories and optional stale lock entries |
 
 Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.

@@ -3,15 +3,47 @@ use crate::adapter::{
     PluginAdapter,
 };
 use crate::model::config::UserPluginSpec;
-use crate::model::ir::{AdapterKind, ResolvedPlugin};
-use crate::model::plugin_manifest::NativePluginManifest;
+use crate::model::ir::{AdapterKind, ResolvedBlockPlugin, ResolvedPlugin, ResolvedService};
+use crate::model::plugin_manifest::{NativePluginManifest, ServiceKind};
 use crate::model::source::PluginId;
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub struct NativeAdapter;
 
 const MANIFEST_FILE: &str = "rex-plugin.toml";
+
+fn resolve_plugin_path(
+    root: &Path,
+    raw: &str,
+    field: &str,
+    id: &PluginId,
+) -> Result<PathBuf, AdapterError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AdapterError::ResolutionFailed {
+            id: id.clone(),
+            adapter: AdapterKind::Native,
+            root: root.to_path_buf(),
+            reason: format!("{field} cannot be empty"),
+        });
+    }
+    let path = Path::new(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(AdapterError::ResolutionFailed {
+            id: id.clone(),
+            adapter: AdapterKind::Native,
+            root: root.to_path_buf(),
+            reason: format!("{field} cannot contain '..': '{trimmed}'"),
+        });
+    }
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(root.join(path))
+    }
+}
 
 fn entry_to_module_name(entry: &str, lua_paths: &[String]) -> String {
     let mut trimmed = entry.trim().trim_start_matches("./");
@@ -83,7 +115,132 @@ impl PluginAdapter for NativeAdapter {
             .map(|e| vec![module_prefix_from_entry(e)])
             .unwrap_or_default();
 
-        let event_script = manifest.events.entry.map(|e| root.join(e));
+        let event_script = manifest
+            .events
+            .entry
+            .as_deref()
+            .map(|e| resolve_plugin_path(root, e, "events.entry", id))
+            .transpose()?;
+
+        let block_plugin = match manifest.block_plugin {
+            Some(bp) => {
+                if bp.command.is_empty() {
+                    return Err(AdapterError::ResolutionFailed {
+                        id: id.clone(),
+                        adapter: AdapterKind::Native,
+                        root: root.to_path_buf(),
+                        reason: "block_plugin.command cannot be empty".to_string(),
+                    });
+                }
+                let mut command = Vec::with_capacity(bp.command.len());
+                let exe = resolve_plugin_path(root, &bp.command[0], "block_plugin.command[0]", id)?;
+                command.push(exe.to_string_lossy().into_owned());
+                command.extend(bp.command.into_iter().skip(1));
+                let name = bp
+                    .name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| id.as_str().to_string());
+                Some(ResolvedBlockPlugin {
+                    name,
+                    command,
+                    env: bp.env,
+                    enabled: bp.enabled,
+                })
+            }
+            None => None,
+        };
+
+        let service = match manifest.service {
+            Some(svc) => {
+                let kind = match svc.kind {
+                    Some(k) => k,
+                    None if !svc.command.is_empty() => ServiceKind::Process,
+                    None if svc.entry.is_some() => ServiceKind::RexScript,
+                    None => {
+                        return Err(AdapterError::ResolutionFailed {
+                            id: id.clone(),
+                            adapter: AdapterKind::Native,
+                            root: root.to_path_buf(),
+                            reason: "service must specify either entry or command".to_string(),
+                        });
+                    }
+                };
+                let command = match kind {
+                    ServiceKind::RexScript => {
+                        let entry_raw = svc.entry.as_deref().ok_or_else(|| {
+                            AdapterError::ResolutionFailed {
+                                id: id.clone(),
+                                adapter: AdapterKind::Native,
+                                root: root.to_path_buf(),
+                                reason: "service.entry is required for kind = \"rex-script\""
+                                    .to_string(),
+                            }
+                        })?;
+                        let abs_entry = resolve_plugin_path(root, entry_raw, "service.entry", id)?;
+                        vec![
+                            "rex".to_string(),
+                            "do".to_string(),
+                            abs_entry.to_string_lossy().into_owned(),
+                            "--all".to_string(),
+                        ]
+                    }
+                    ServiceKind::Process => {
+                        if svc.command.is_empty() {
+                            return Err(AdapterError::ResolutionFailed {
+                                id: id.clone(),
+                                adapter: AdapterKind::Native,
+                                root: root.to_path_buf(),
+                                reason: "service.command is required for kind = \"process\""
+                                    .to_string(),
+                            });
+                        }
+                        let mut cmd = Vec::with_capacity(svc.command.len());
+                        let first = &svc.command[0];
+                        let resolved_first = if first.contains('/') || first.contains('\\') {
+                            resolve_plugin_path(root, first, "service.command[0]", id)?
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            let candidate = root.join(first);
+                            if candidate.is_file() {
+                                candidate.to_string_lossy().into_owned()
+                            } else {
+                                first.clone()
+                            }
+                        };
+                        cmd.push(resolved_first);
+                        cmd.extend(svc.command.into_iter().skip(1));
+                        cmd
+                    }
+                };
+                let description = svc
+                    .description
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("rexipe service for {id}"));
+                Some(ResolvedService {
+                    kind,
+                    command,
+                    working_dir: root.to_path_buf(),
+                    env: svc.env,
+                    description,
+                })
+            }
+            None => event_script.as_ref().map(|script_path| ResolvedService {
+                kind: ServiceKind::RexScript,
+                command: vec![
+                    "rex".to_string(),
+                    "do".to_string(),
+                    script_path.to_string_lossy().into_owned(),
+                    "--all".to_string(),
+                ],
+                working_dir: root.to_path_buf(),
+                env: BTreeMap::new(),
+                description: format!("rexipe event service for {id}"),
+            }),
+        };
+
         let build_cmd = effective_build_cmd(spec, manifest.build.cmd);
 
         Ok(ResolvedPlugin {
@@ -97,6 +254,9 @@ impl PluginAdapter for NativeAdapter {
             plugin_dir: root.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
             event_script,
+            rex_api: manifest.rex_api,
+            block_plugin,
+            service,
             build_cmd,
             required_bins: manifest.requires.bins,
             deps: merge_deps(&spec.deps, &manifest.requires.plugins),
