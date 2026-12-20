@@ -1,4 +1,4 @@
-use crate::model::plugin_manifest::ServiceKind;
+use crate::model::plugin_manifest::{DependencySpec, ServiceKind};
 use crate::model::source::PluginId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -48,6 +48,13 @@ pub struct ResolvedService {
     pub description: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedReleaseAsset {
+    pub url: String,
+    pub sha256: String,
+    pub dest: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedPlugin {
     pub id: PluginId,
@@ -63,6 +70,8 @@ pub struct ResolvedPlugin {
     pub rex_api: Option<String>,
     pub block_plugin: Option<ResolvedBlockPlugin>,
     pub service: Option<ResolvedService>,
+    pub release_asset: Option<ResolvedReleaseAsset>,
+    pub transitive_deps: BTreeMap<PluginId, DependencySpec>,
     pub build_cmd: Option<String>,
     pub required_bins: Vec<String>,
     pub deps: Vec<PluginId>,

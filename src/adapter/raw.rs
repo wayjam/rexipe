@@ -67,6 +67,8 @@ impl PluginAdapter for RawLuaAdapter {
             rex_api: None,
             block_plugin: None,
             service: None,
+            release_asset: None,
+            transitive_deps: std::collections::BTreeMap::new(),
             build_cmd: effective_build_cmd(spec, None),
             required_bins: Vec::new(),
             deps: merge_deps(&spec.deps, &[]),

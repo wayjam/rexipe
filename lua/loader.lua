@@ -139,6 +139,7 @@ local function load_single_plugin(plugin, strict)
     dir = plugin.plugin_dir,
     plugin_dir = plugin.plugin_dir,
     data_dir = plugin.data_dir,
+    bin_dir = plugin.bin_dir or (plugin.data_dir and (plugin.data_dir .. "/bin")) or nil,
     rex = rex,
   }
   local opts = plugin.opts or {}
@@ -173,13 +174,25 @@ local function load_single_plugin(plugin, strict)
   })
 
   if type(plugin.config_file) == "string" and #plugin.config_file > 0 then
-    local cfg_ok, cfg_err = pcall(dofile, plugin.config_file)
-    if not cfg_ok then
-      local msg = "config_file failed for '" .. tostring(plugin.id) .. "': " .. tostring(cfg_err)
+    local chunk, load_err = loadfile(plugin.config_file)
+    if not chunk then
+      local msg = "config_file failed for '" .. tostring(plugin.id) .. "': " .. tostring(load_err)
       if strict then
         error("[rexipe] " .. msg, 0)
       end
       log_error(msg)
+    else
+      local cfg_ok, cfg_res = pcall(chunk, ctx, opts, mod)
+      if cfg_ok and type(cfg_res) == "function" then
+        cfg_ok, cfg_res = pcall(cfg_res, ctx, opts, mod)
+      end
+      if not cfg_ok then
+        local msg = "config_file failed for '" .. tostring(plugin.id) .. "': " .. tostring(cfg_res)
+        if strict then
+          error("[rexipe] " .. msg, 0)
+        end
+        log_error(msg)
+      end
     end
   end
 end

@@ -4,20 +4,22 @@ use crate::deps::sort_resolved_plugins;
 use crate::error::RexipeError;
 use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
 use crate::manifest_gen::{escape_lua_string, render_manifest_lua_with_meta, ManifestRuntimeMeta};
-use crate::model::config::{TargetOs, UserConfig, UserPluginSpec};
+use crate::model::config::{AdapterPreference, PluginFragment, TargetOs, UserConfig, UserPluginSpec};
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
 use crate::model::source::{expand_tilde, home_dir, PluginId, PluginSource, VersionSpec};
+use crate::release::ensure_release_asset;
 use crate::rex_api::{check_rex_api_constraint, detect_rex_api_revision};
 use crate::service::{
     current_unit_path, disable_service, effective_service_command, enable_service,
     is_service_active, run_service_foreground,
 };
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 const LOADER_LUA: &str = include_str!("../lua/loader.lua");
 const UI_LUA: &str = include_str!("../lua/ui.lua");
@@ -117,12 +119,147 @@ fn default_data_dir() -> PathBuf {
         .join("rexipe")
 }
 
+fn expand_include_pattern(config_dir: &Path, raw: &str) -> Result<Vec<PathBuf>, RexipeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expanded = expand_tilde(Path::new(trimmed));
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(RexipeError::Config(format!(
+            "include pattern cannot contain '..': '{trimmed}'"
+        )));
+    }
+    let full = if expanded.is_absolute() {
+        expanded
+    } else {
+        config_dir.join(expanded)
+    };
+
+    if full.file_name().and_then(|n| n.to_str()) == Some("*.toml") {
+        let dir = full.parent().unwrap_or(config_dir);
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut matches = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|source| RexipeError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| RexipeError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("toml") {
+                matches.push(p);
+            }
+        }
+        matches.sort();
+        Ok(matches)
+    } else {
+        if !full.is_file() {
+            return Err(RexipeError::Config(format!(
+                "included config file does not exist: {}",
+                full.display()
+            )));
+        }
+        Ok(vec![full])
+    }
+}
+
 pub fn load_user_config(path: &Path) -> Result<UserConfig, RexipeError> {
     let raw = fs::read_to_string(path).map_err(|source| RexipeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    UserConfig::parse_toml(&raw).map_err(RexipeError::Config)
+    let mut cfg = UserConfig::parse_toml(&raw).map_err(RexipeError::Config)?;
+    if cfg.include.is_empty() {
+        return Ok(cfg);
+    }
+
+    let config_dir = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let includes = cfg.include.clone();
+    for pattern in includes {
+        for frag_path in expand_include_pattern(&config_dir, &pattern)? {
+            let frag_raw = fs::read_to_string(&frag_path).map_err(|source| RexipeError::Io {
+                path: frag_path.clone(),
+                source,
+            })?;
+            let frag = PluginFragment::parse_toml(&frag_raw).map_err(|e| {
+                RexipeError::Config(format!("invalid fragment {}: {e}", frag_path.display()))
+            })?;
+            for (id, spec) in frag.plugins {
+                if cfg.plugins.contains_key(&id) {
+                    return Err(RexipeError::Config(format!(
+                        "duplicate plugin '{id}' declared in {}",
+                        frag_path.display()
+                    )));
+                }
+                cfg.plugins.insert(id, spec);
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+const MAX_PARALLEL_GIT_WORKERS: usize = 4;
+
+fn run_git_tasks_parallel<T, F>(items: Vec<T>, max_workers: usize, f: F) -> Result<(), RexipeError>
+where
+    T: Send,
+    F: Fn(T) -> Result<(), RexipeError> + Sync,
+{
+    if items.is_empty() {
+        return Ok(());
+    }
+    let worker_count = items.len().min(max_workers.max(1));
+    if worker_count == 1 {
+        for item in items {
+            f(item)?;
+        }
+        return Ok(());
+    }
+
+    let queue = Mutex::new(VecDeque::from(items));
+    let first_err: Mutex<Option<RexipeError>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let queue = &queue;
+            let first_err = &first_err;
+            let f = &f;
+            s.spawn(move || loop {
+                if first_err.lock().ok().is_some_and(|g| g.is_some()) {
+                    break;
+                }
+                let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                let Some(item) = next else {
+                    break;
+                };
+                if let Err(err) = f(item) {
+                    if let Ok(mut guard) = first_err.lock() {
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                    }
+                    break;
+                }
+            });
+        }
+    });
+
+    if let Ok(mut guard) = first_err.lock() {
+        if let Some(err) = guard.take() {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 pub fn load_lockfile(path: &Path) -> Result<Option<Lockfile>, RexipeError> {
@@ -274,116 +411,206 @@ pub fn cmd_sync(
         source,
     })?;
 
+    let mut effective_specs: BTreeMap<PluginId, UserPluginSpec> = cfg.plugins.clone();
+    let mut processed: BTreeSet<PluginId> = BTreeSet::new();
     let mut resolved_plugins: Vec<ResolvedPlugin> = Vec::new();
     let mut synced = Vec::new();
     let mut skipped = Vec::new();
 
-    for (id, spec) in &cfg.plugins {
-        if !spec.enabled || !spec.applies_to_os(current_os) {
-            skipped.push(id.to_string());
-            continue;
+    loop {
+        let mut wave: Vec<(PluginId, UserPluginSpec)> = Vec::new();
+        for (id, spec) in &effective_specs {
+            if processed.contains(id) {
+                continue;
+            }
+            if !spec.enabled || !spec.applies_to_os(current_os) {
+                skipped.push(id.to_string());
+                processed.insert(id.clone());
+                continue;
+            }
+            wave.push((id.clone(), spec.clone()));
+        }
+        if wave.is_empty() {
+            break;
         }
 
-        let plugin_data_dir = paths.plugin_data_dir(id);
-        fs::create_dir_all(&plugin_data_dir).map_err(|source| RexipeError::Io {
-            path: plugin_data_dir.clone(),
-            source,
-        })?;
-
-        let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
-        let is_local = is_dev || spec.source.is_local();
-        let mut resolved_version_label = String::new();
-        let root = if is_local {
-            if !effective_root.is_dir() {
-                let kind = if is_dev { "dev override" } else { "local" };
-                return Err(RexipeError::Config(format!(
-                    "{kind} plugin '{id}' directory does not exist: {}",
-                    effective_root.display()
-                )));
+        // Pre-validate locked entries and clone/fetch remote repos in parallel.
+        let mut git_tasks: Vec<(PluginId, String, PathBuf, bool)> = Vec::new();
+        for (id, spec) in &wave {
+            let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
+            let is_local = is_dev || spec.source.is_local();
+            if is_local {
+                if !effective_root.is_dir() {
+                    let kind = if is_dev { "dev override" } else { "local" };
+                    return Err(RexipeError::Config(format!(
+                        "{kind} plugin '{id}' directory does not exist: {}",
+                        effective_root.display()
+                    )));
+                }
+                continue;
             }
-            effective_root
-        } else {
-            let repo_dir = paths.store_dir().join(id.as_str());
-            let locked_entry = lockfile.find(id).cloned();
 
+            let repo_dir = paths.store_dir().join(id.as_str());
+            let locked_entry = lockfile.find(id);
             if locked && locked_entry.is_none() {
                 return Err(RexipeError::Drift(format!(
                     "plugin '{id}' is missing from {} under --locked mode",
                     paths.lockfile_path.display()
                 )));
             }
-
-            if !repo_dir.exists() {
-                let url = spec.source.clone_url().ok_or_else(|| {
-                    RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
-                })?;
-                GitRunner::clone(&url, &repo_dir)?;
-            }
-
-            if let Some(ref entry) = locked_entry {
+            if let Some(entry) = locked_entry {
                 if entry.source != spec.source {
                     return Err(RexipeError::Drift(format!(
                         "plugin '{id}' source changed ({} vs locked {}); run update or lock",
                         spec.source, entry.source
                     )));
                 }
-                let head = GitRunner::rev_parse_head(&repo_dir)?;
-                if head != entry.rev {
-                    GitRunner::fetch(&repo_dir)?;
-                    GitRunner::checkout(&repo_dir, &entry.rev)?;
-                }
-                resolved_version_label = entry.resolved_version.clone();
-            } else {
-                let (target_ref, label) =
-                    GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-                GitRunner::checkout(&repo_dir, &target_ref)?;
-                resolved_version_label = label;
             }
 
-            effective_root
-        };
-
-        let mut resolved = registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
-        check_plugin_rex_api(id, resolved.rex_api.as_deref(), current_api)?;
-        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-
-        if !is_local {
-            let repo_dir = paths.store_dir().join(id.as_str());
-            let rev = GitRunner::rev_parse_head(&repo_dir)?;
-            let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
-
-            if let Some(entry) = lockfile.find(id) {
-                if locked && entry.tree_hash != tree_hash {
-                    return Err(RexipeError::Drift(format!(
-                        "tree_hash mismatch for plugin '{id}': expected {}, got {tree_hash}",
-                        entry.tree_hash
-                    )));
+            if !repo_dir.exists() {
+                let url = spec.source.clone_url().ok_or_else(|| {
+                    RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
+                })?;
+                git_tasks.push((id.clone(), url, repo_dir, false));
+            } else if let Some(entry) = locked_entry {
+                let head = GitRunner::rev_parse_head(&repo_dir)?;
+                if head != entry.rev {
+                    git_tasks.push((id.clone(), String::new(), repo_dir, true));
                 }
-                resolved.ready = entry.is_ready(&build_hash);
-            } else {
-                let new_entry = LockedPlugin {
-                    id: id.clone(),
-                    source: spec.source.clone(),
-                    subdir: spec.source.subdir().unwrap_or("").to_string(),
-                    adapter: resolved.adapter,
-                    resolved_version: resolved_version_label,
-                    rev: rev.clone(),
-                    tree_hash,
-                    build_cmd_hash: build_hash.clone(),
-                    built_rev: if build_hash.is_empty() {
-                        rev
-                    } else {
-                        String::new()
-                    },
-                };
-                resolved.ready = new_entry.is_ready(&build_hash);
-                lockfile.upsert(new_entry);
-                lock_dirty = true;
             }
         }
 
-        synced.push(id.to_string());
-        resolved_plugins.push(resolved);
+        run_git_tasks_parallel(git_tasks, MAX_PARALLEL_GIT_WORKERS, |(_id, url, repo_dir, is_fetch)| {
+            if is_fetch {
+                GitRunner::fetch(&repo_dir)?;
+            } else {
+                GitRunner::clone(&url, &repo_dir)?;
+            }
+            Ok(())
+        })?;
+
+        let mut next_discovered: Vec<(PluginId, UserPluginSpec)> = Vec::new();
+        for (id, spec) in wave {
+            let plugin_data_dir = paths.plugin_data_dir(&id);
+            fs::create_dir_all(&plugin_data_dir).map_err(|source| RexipeError::Io {
+                path: plugin_data_dir.clone(),
+                source,
+            })?;
+
+            let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, &id, &spec)?;
+            let is_local = is_dev || spec.source.is_local();
+            let mut resolved_version_label = String::new();
+            let root = if is_local {
+                effective_root
+            } else {
+                let repo_dir = paths.store_dir().join(id.as_str());
+                let locked_entry = lockfile.find(&id).cloned();
+
+                if let Some(ref entry) = locked_entry {
+                    let head = GitRunner::rev_parse_head(&repo_dir)?;
+                    if head != entry.rev {
+                        GitRunner::checkout(&repo_dir, &entry.rev)?;
+                    }
+                    resolved_version_label = entry.resolved_version.clone();
+                } else {
+                    let (target_ref, label) =
+                        GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                    GitRunner::checkout(&repo_dir, &target_ref)?;
+                    resolved_version_label = label;
+                }
+
+                effective_root
+            };
+
+            let mut resolved =
+                registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
+            check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
+            if let Some(ref asset) = resolved.release_asset {
+                ensure_release_asset(&id, asset)?;
+            }
+            let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+
+            if !is_local {
+                let repo_dir = paths.store_dir().join(id.as_str());
+                let rev = GitRunner::rev_parse_head(&repo_dir)?;
+                let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
+
+                if let Some(entry) = lockfile.find(&id) {
+                    if locked && entry.tree_hash != tree_hash {
+                        return Err(RexipeError::Drift(format!(
+                            "tree_hash mismatch for plugin '{id}': expected {}, got {tree_hash}",
+                            entry.tree_hash
+                        )));
+                    }
+                    resolved.ready = entry.is_ready(&build_hash);
+                } else {
+                    let new_entry = LockedPlugin {
+                        id: id.clone(),
+                        source: spec.source.clone(),
+                        subdir: spec.source.subdir().unwrap_or("").to_string(),
+                        adapter: resolved.adapter,
+                        resolved_version: resolved_version_label,
+                        rev: rev.clone(),
+                        tree_hash,
+                        build_cmd_hash: build_hash.clone(),
+                        built_rev: if build_hash.is_empty() {
+                            rev
+                        } else {
+                            String::new()
+                        },
+                    };
+                    resolved.ready = new_entry.is_ready(&build_hash);
+                    lockfile.upsert(new_entry);
+                    lock_dirty = true;
+                }
+            }
+
+            for (dep_id, dep_spec) in &resolved.transitive_deps {
+                if let Some(existing_spec) = effective_specs.get(dep_id) {
+                    if existing_spec.source != dep_spec.source {
+                        return Err(RexipeError::Config(format!(
+                            "dependency conflict for '{dep_id}': '{}' vs '{}' (required by '{id}')",
+                            existing_spec.source, dep_spec.source
+                        )));
+                    }
+                    continue;
+                }
+                if let Some((_, pending_spec)) = next_discovered.iter().find(|(p, _)| p == dep_id) {
+                    if pending_spec.source != dep_spec.source {
+                        return Err(RexipeError::Config(format!(
+                            "dependency conflict for '{dep_id}': '{}' vs '{}' (required by '{id}')",
+                            pending_spec.source, dep_spec.source
+                        )));
+                    }
+                    continue;
+                }
+                next_discovered.push((
+                    dep_id.clone(),
+                    UserPluginSpec {
+                        source: dep_spec.source.clone(),
+                        version: dep_spec.version.clone(),
+                        adapter: AdapterPreference::Auto,
+                        enabled: true,
+                        pin: false,
+                        dev: None,
+                        os: None,
+                        main: None,
+                        config: None,
+                        build: None,
+                        deps: Vec::new(),
+                        opts: toml::Value::Table(toml::map::Map::new()),
+                    },
+                ));
+            }
+
+            processed.insert(id.clone());
+            synced.push(id.to_string());
+            resolved_plugins.push(resolved);
+        }
+
+        for (dep_id, dep_spec) in next_discovered {
+            effective_specs.insert(dep_id, dep_spec);
+        }
     }
 
     if lock_dirty && !locked {
@@ -461,6 +688,39 @@ pub fn cmd_update(
     let mut skipped_pinned = Vec::new();
     let mut resolved_plugins = Vec::new();
 
+    // Pre-clone/fetch all unpinned remote targets concurrently.
+    let mut fetch_tasks: Vec<(String, PathBuf, bool)> = Vec::new();
+    for (id, spec) in &cfg.plugins {
+        if !spec.enabled || !spec.applies_to_os(current_os) {
+            continue;
+        }
+        let is_target = filter_id.as_ref().map_or(true, |t| t == id);
+        if !is_target || spec.pin {
+            continue;
+        }
+        let (_, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
+        if is_dev || spec.source.is_local() {
+            continue;
+        }
+        let repo_dir = paths.store_dir().join(id.as_str());
+        if !repo_dir.exists() {
+            let url = spec.source.clone_url().ok_or_else(|| {
+                RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
+            })?;
+            fetch_tasks.push((url, repo_dir, false));
+        } else {
+            fetch_tasks.push((String::new(), repo_dir, true));
+        }
+    }
+    run_git_tasks_parallel(fetch_tasks, MAX_PARALLEL_GIT_WORKERS, |(url, repo_dir, is_fetch)| {
+        if is_fetch {
+            GitRunner::fetch(&repo_dir)?;
+        } else {
+            GitRunner::clone(&url, &repo_dir)?;
+        }
+        Ok(())
+    })?;
+
     for (id, spec) in &cfg.plugins {
         if !spec.enabled || !spec.applies_to_os(current_os) {
             continue;
@@ -508,15 +768,6 @@ pub fn cmd_update(
             .as_ref()
             .map(|e| e.rev.clone())
             .unwrap_or_default();
-
-        if !repo_dir.exists() {
-            let url = spec.source.clone_url().ok_or_else(|| {
-                RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
-            })?;
-            GitRunner::clone(&url, &repo_dir)?;
-        } else {
-            GitRunner::fetch(&repo_dir)?;
-        }
 
         let (target_ref, resolved_version) =
             GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
@@ -1075,6 +1326,15 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                             if needs_build {
                                 issues.push(format!(
                                     "plugin '{id}' requires build: run 'rexipe build {id} --yes'"
+                                ));
+                            }
+                        }
+
+                        if let Some(ref asset) = resolved.release_asset {
+                            if !asset.dest.is_file() {
+                                issues.push(format!(
+                                    "plugin '{id}' release asset missing at {}; run 'rexipe sync'",
+                                    asset.dest.display()
                                 ));
                             }
                         }

@@ -1,7 +1,7 @@
 use rexipe::adapter::{AdapterError, AdapterRegistry};
 use rexipe::commands::{
-    cmd_build, cmd_doctor, cmd_init, cmd_list, cmd_sync, cmd_update, load_lockfile, InitLuaStatus,
-    RuntimePaths,
+    cmd_build, cmd_doctor, cmd_init, cmd_list, cmd_sync, cmd_update, load_lockfile,
+    load_user_config, InitLuaStatus, RuntimePaths,
 };
 use rexipe::config_edit::{add_plugin_to_toml, remove_plugin_from_toml};
 use rexipe::deps::{sort_resolved_plugins, DepsError};
@@ -13,6 +13,7 @@ use rexipe::model::ir::{AdapterKind, ResolvedPlugin};
 use rexipe::model::lockfile::{LockedPlugin, Lockfile};
 use rexipe::model::plugin_manifest::ServiceKind;
 use rexipe::model::source::{PluginId, PluginSource, SourceError, VersionSpec};
+use rexipe::release::{current_platform_key, sha256_file};
 use rexipe::rex_api::{check_rex_api_constraint, parse_rex_api_revision};
 use rexipe::service::{render_launchd_plist, render_systemd_unit};
 use std::collections::BTreeSet;
@@ -53,6 +54,8 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
         rex_api: None,
         block_plugin: None,
         service: None,
+        release_asset: None,
+        transitive_deps: std::collections::BTreeMap::new(),
         build_cmd: None,
         required_bins: Vec::new(),
         deps: deps.iter().map(|d| PluginId::new(*d).unwrap()).collect(),
@@ -1182,4 +1185,228 @@ fn dev_override_bypasses_lockfile_and_points_manifest_to_local_checkout() {
     assert_eq!(listed.len(), 1);
     assert!(listed[0].dev);
     assert_eq!(listed[0].plugin_dir, dev_plugin);
+}
+
+#[test]
+fn include_fragments_merge_deterministically_and_reject_duplicates() {
+    let work = TempDir::new().unwrap();
+    let dir = work.path().join("plugins.d");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("10-alpha.toml"),
+        "[plugins.alpha]\nsource = \"github:alice/alpha\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("20-beta.toml"),
+        "[plugins.beta]\nsource = \"github:alice/beta\"\n",
+    )
+    .unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    fs::write(&cfg_path, "schema = 1\ninclude = [\"plugins.d/*.toml\"]\n").unwrap();
+    let cfg = load_user_config(&cfg_path).unwrap();
+    let keys: Vec<&str> = cfg.plugins.keys().map(PluginId::as_str).collect();
+    assert_eq!(keys, vec!["alpha", "beta"]);
+
+    // Duplicate ID across fragment and main config must fail.
+    fs::write(
+        &cfg_path,
+        "schema = 1\ninclude = [\"plugins.d/*.toml\"]\n[plugins.alpha]\nsource = \"github:bob/alpha\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        load_user_config(&cfg_path),
+        Err(RexipeError::Config(msg)) if msg.contains("duplicate plugin 'alpha'")
+    ));
+}
+
+#[test]
+fn transitive_dependencies_sync_lock_order_and_detect_conflicts() {
+    let dep_repo = TempDir::new().unwrap();
+    init_local_git_repo(dep_repo.path());
+    fs::create_dir_all(dep_repo.path().join("src/core-lib")).unwrap();
+    fs::write(
+        dep_repo.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"core-lib\"\n[lua]\nentry = \"src/core-lib/init.lua\"\npaths = [\"src\"]\n",
+    )
+    .unwrap();
+    fs::write(dep_repo.path().join("src/core-lib/init.lua"), "return {}\n").unwrap();
+    run_git(dep_repo.path(), &["add", "."]);
+    run_git(dep_repo.path(), &["commit", "-m", "init core"]);
+
+    let app_repo = TempDir::new().unwrap();
+    init_local_git_repo(app_repo.path());
+    fs::create_dir_all(app_repo.path().join("src/app")).unwrap();
+    fs::write(
+        app_repo.path().join("rex-plugin.toml"),
+        format!(
+            "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[dependencies.core-lib]\nsource = \"git:{}\"\n",
+            dep_repo.path().display()
+        ),
+    )
+    .unwrap();
+    fs::write(app_repo.path().join("src/app/init.lua"), "return {}\n").unwrap();
+    run_git(app_repo.path(), &["add", "."]);
+    run_git(app_repo.path(), &["commit", "-m", "init app"]);
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            app_repo.path().display()
+        ),
+    )
+    .unwrap();
+
+    cmd_sync(&paths, false, true).unwrap();
+    let lock = load_lockfile(&lock_path).unwrap().unwrap();
+    assert!(lock.find(&PluginId::new("core-lib").unwrap()).is_some());
+    assert!(lock.find(&PluginId::new("app").unwrap()).is_some());
+
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    let core_pos = manifest.find("id = \"core-lib\"").unwrap();
+    let app_pos = manifest.find("id = \"app\"").unwrap();
+    assert!(core_pos < app_pos, "core-lib must load before app");
+
+    // Conflicting transitive source (against a fresh lockfile) must fail cleanly.
+    let _ = fs::remove_file(&lock_path);
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n[plugins.core-lib]\nsource = \"github:other/core-lib\"\n",
+            app_repo.path().display()
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        cmd_sync(&paths, false, true),
+        Err(RexipeError::Config(msg)) if msg.contains("dependency conflict for 'core-lib'")
+    ));
+}
+
+#[test]
+fn prebuilt_release_asset_verifies_sha256_and_expands_bin_dir() {
+    let work = TempDir::new().unwrap();
+    let payload_path = work.path().join("my-block-bin");
+    fs::write(&payload_path, "#!/bin/sh\nexit 0\n").unwrap();
+    let valid_sha = sha256_file(&payload_path).unwrap();
+    let platform = current_platform_key();
+
+    let plugin_dir = work.path().join("rel-plugin");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("rex-plugin.toml"),
+        format!(
+            r#"
+schema = 1
+name = "rel-plugin"
+
+[block_plugin]
+name = "rel-plugin"
+command = ["$BIN_DIR/my-block"]
+enabled = false
+
+[release.assets."{platform}"]
+url = "file://{}"
+sha256 = "sha256:{valid_sha}"
+dest = "bin/my-block"
+"#,
+            payload_path.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.rel-plugin]\nsource = \"path:{}\"\n",
+            plugin_dir.display()
+        ),
+    )
+    .unwrap();
+
+    cmd_sync(&paths, false, true).unwrap();
+    let expected_dest = paths.plugin_data_dir(&PluginId::new("rel-plugin").unwrap()).join("bin/my-block");
+    assert!(expected_dest.is_file());
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest.contains(&expected_dest.to_string_lossy().into_owned()));
+    assert!(manifest.contains("bin_dir = "));
+
+    // Corrupt sha256 must fail and leave no bad binary behind.
+    let bad_plugin = work.path().join("bad-rel");
+    fs::create_dir_all(&bad_plugin).unwrap();
+    fs::write(
+        bad_plugin.join("rex-plugin.toml"),
+        format!(
+            r#"
+schema = 1
+name = "bad-rel"
+
+[release.assets."{platform}"]
+url = "file://{}"
+sha256 = "{}"
+dest = "bin/bad-bin"
+"#,
+            payload_path.display(),
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.bad-rel]\nsource = \"path:{}\"\n",
+            bad_plugin.display()
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        cmd_sync(&paths, false, true),
+        Err(RexipeError::Drift(msg)) if msg.contains("sha256 mismatch")
+    ));
+    assert!(!paths.plugin_data_dir(&PluginId::new("bad-rel").unwrap()).join("bin/bad-bin").exists());
+}
+
+#[test]
+fn concurrent_sync_and_update_across_multiple_git_plugins() {
+    let mut cfg = String::from("schema = 1\n");
+    let mut repos = Vec::new();
+    for name in ["p-one", "p-two", "p-three"] {
+        let repo = TempDir::new().unwrap();
+        init_local_git_repo(repo.path());
+        fs::write(repo.path().join("init.lua"), "return {}\n").unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-m", "init"]);
+        cfg.push_str(&format!("[plugins.{name}]\nsource = \"git:{}\"\n", repo.path().display()));
+        repos.push(repo);
+    }
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(&cfg_path, &cfg).unwrap();
+
+    let sync_report = cmd_sync(&paths, false, true).unwrap();
+    assert_eq!(sync_report.synced.len(), 3);
+    let update_report = cmd_update(&paths, None, true).unwrap();
+    assert_eq!(update_report.updated.len(), 3);
 }

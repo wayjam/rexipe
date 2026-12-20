@@ -1,4 +1,4 @@
-use crate::model::source::PluginId;
+use crate::model::source::{PluginId, PluginSource, VersionSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -91,6 +91,26 @@ pub struct ServiceSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAssetSpec {
+    pub url: String,
+    pub sha256: String,
+    pub dest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReleaseSection {
+    #[serde(default)]
+    pub assets: BTreeMap<String, ReleaseAssetSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencySpec {
+    pub source: PluginSource,
+    #[serde(default)]
+    pub version: Option<VersionSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativePluginManifest {
     #[serde(default = "default_schema")]
     pub schema: u32,
@@ -111,6 +131,10 @@ pub struct NativePluginManifest {
     pub block_plugin: Option<BlockPluginSection>,
     #[serde(default)]
     pub service: Option<ServiceSection>,
+    #[serde(default)]
+    pub release: ReleaseSection,
+    #[serde(default)]
+    pub dependencies: BTreeMap<PluginId, DependencySpec>,
 }
 
 impl NativePluginManifest {

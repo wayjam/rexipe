@@ -3,9 +3,12 @@ use crate::adapter::{
     PluginAdapter,
 };
 use crate::model::config::UserPluginSpec;
-use crate::model::ir::{AdapterKind, ResolvedBlockPlugin, ResolvedPlugin, ResolvedService};
+use crate::model::ir::{
+    AdapterKind, ResolvedBlockPlugin, ResolvedPlugin, ResolvedReleaseAsset, ResolvedService,
+};
 use crate::model::plugin_manifest::{NativePluginManifest, ServiceKind};
 use crate::model::source::PluginId;
+use crate::release::{current_platform_key, normalize_sha256, validate_asset_url};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +19,7 @@ const MANIFEST_FILE: &str = "rex-plugin.toml";
 
 fn resolve_plugin_path(
     root: &Path,
+    data_dir: &Path,
     raw: &str,
     field: &str,
     id: &PluginId,
@@ -29,7 +33,14 @@ fn resolve_plugin_path(
             reason: format!("{field} cannot be empty"),
         });
     }
-    let path = Path::new(trimmed);
+    let (base, rel_str) = if let Some(rest) = trimmed.strip_prefix("$BIN_DIR/") {
+        (data_dir.join("bin"), rest)
+    } else if let Some(rest) = trimmed.strip_prefix("$DATA_DIR/") {
+        (data_dir.to_path_buf(), rest)
+    } else {
+        (root.to_path_buf(), trimmed)
+    };
+    let path = Path::new(rel_str);
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(AdapterError::ResolutionFailed {
             id: id.clone(),
@@ -41,7 +52,7 @@ fn resolve_plugin_path(
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
-        Ok(root.join(path))
+        Ok(base.join(path))
     }
 }
 
@@ -119,7 +130,7 @@ impl PluginAdapter for NativeAdapter {
             .events
             .entry
             .as_deref()
-            .map(|e| resolve_plugin_path(root, e, "events.entry", id))
+            .map(|e| resolve_plugin_path(root, data_dir, e, "events.entry", id))
             .transpose()?;
 
         let block_plugin = match manifest.block_plugin {
@@ -133,7 +144,13 @@ impl PluginAdapter for NativeAdapter {
                     });
                 }
                 let mut command = Vec::with_capacity(bp.command.len());
-                let exe = resolve_plugin_path(root, &bp.command[0], "block_plugin.command[0]", id)?;
+                let exe = resolve_plugin_path(
+                    root,
+                    data_dir,
+                    &bp.command[0],
+                    "block_plugin.command[0]",
+                    id,
+                )?;
                 command.push(exe.to_string_lossy().into_owned());
                 command.extend(bp.command.into_iter().skip(1));
                 let name = bp
@@ -177,7 +194,8 @@ impl PluginAdapter for NativeAdapter {
                                     .to_string(),
                             }
                         })?;
-                        let abs_entry = resolve_plugin_path(root, entry_raw, "service.entry", id)?;
+                        let abs_entry =
+                            resolve_plugin_path(root, data_dir, entry_raw, "service.entry", id)?;
                         vec![
                             "rex".to_string(),
                             "do".to_string(),
@@ -198,7 +216,7 @@ impl PluginAdapter for NativeAdapter {
                         let mut cmd = Vec::with_capacity(svc.command.len());
                         let first = &svc.command[0];
                         let resolved_first = if first.contains('/') || first.contains('\\') {
-                            resolve_plugin_path(root, first, "service.command[0]", id)?
+                            resolve_plugin_path(root, data_dir, first, "service.command[0]", id)?
                                 .to_string_lossy()
                                 .into_owned()
                         } else {
@@ -241,6 +259,58 @@ impl PluginAdapter for NativeAdapter {
             }),
         };
 
+        let platform = current_platform_key();
+        let release_asset = match manifest.release.assets.get(&platform) {
+            Some(asset) => {
+                validate_asset_url(&asset.url).map_err(|reason| {
+                    AdapterError::ResolutionFailed {
+                        id: id.clone(),
+                        adapter: AdapterKind::Native,
+                        root: root.to_path_buf(),
+                        reason,
+                    }
+                })?;
+                let sha256 = normalize_sha256(&asset.sha256).map_err(|reason| {
+                    AdapterError::ResolutionFailed {
+                        id: id.clone(),
+                        adapter: AdapterKind::Native,
+                        root: root.to_path_buf(),
+                        reason,
+                    }
+                })?;
+                let dest_path = Path::new(asset.dest.trim());
+                if asset.dest.trim().is_empty()
+                    || dest_path.is_absolute()
+                    || dest_path
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(AdapterError::ResolutionFailed {
+                        id: id.clone(),
+                        adapter: AdapterKind::Native,
+                        root: root.to_path_buf(),
+                        reason: format!(
+                            "release.assets.{platform}.dest must be a safe relative path: '{}'",
+                            asset.dest
+                        ),
+                    });
+                }
+                Some(ResolvedReleaseAsset {
+                    url: asset.url.trim().to_string(),
+                    sha256,
+                    dest: data_dir.join(dest_path),
+                })
+            }
+            None => None,
+        };
+
+        let mut all_manifest_deps: Vec<PluginId> = manifest.requires.plugins;
+        for dep_id in manifest.dependencies.keys() {
+            if !all_manifest_deps.contains(dep_id) {
+                all_manifest_deps.push(dep_id.clone());
+            }
+        }
+
         let build_cmd = effective_build_cmd(spec, manifest.build.cmd);
 
         Ok(ResolvedPlugin {
@@ -257,9 +327,11 @@ impl PluginAdapter for NativeAdapter {
             rex_api: manifest.rex_api,
             block_plugin,
             service,
+            release_asset,
+            transitive_deps: manifest.dependencies,
             build_cmd,
             required_bins: manifest.requires.bins,
-            deps: merge_deps(&spec.deps, &manifest.requires.plugins),
+            deps: merge_deps(&spec.deps, &all_manifest_deps),
             ready: true,
         })
     }

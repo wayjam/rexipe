@@ -8,6 +8,7 @@ Default path is `$XDG_CONFIG_HOME/rex/plugins.toml` (fallback `~/.config/rex/plu
 
 ```toml
 schema = 1
+include = ["plugins.d/*.toml"]
 
 [settings]
 data_dir = "~/.local/share/rex/rexipe"
@@ -96,12 +97,23 @@ kind = "rex-script" # or "process"
 entry = "events/main.lua"
 # command = ["bin/my-daemon", "--flag"]
 description = "Optional background service"
+
+[release.assets."linux-x86_64"]
+url = "https://example.com/releases/my-block"
+sha256 = "sha256:..."
+dest = "bin/my-block"
+
+[dependencies.base-plugin]
+source = "github:owner/base-plugin"
+version = "^1.0"
 ```
 
-Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.teardown(ctx)`. The `ctx` table provides `id`, `adapter`, `dir`, `plugin_dir`, `data_dir`, and `rex`.
+Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.teardown(ctx)`. The `ctx` table provides `id`, `adapter`, `dir`, `plugin_dir`, `data_dir`, `bin_dir`, and `rex`. User `config` hooks are invoked via `loadfile` with `(ctx, opts, mod)` (if the file returns a function, that function is also called with `(ctx, opts, mod)`).
 
 - `rex_api` constraints (for example `>=24` or `>=24, <60`) are checked against `api: revision N` from `rex version` during `sync`, `update`, and `doctor`.
-- `[block_plugin]` resolves relative `command[0]` against the plugin root to an absolute path and registers `rex.plugin{ name, command, env, enabled }` inside `loader.lua` once built.
+- `[block_plugin]` resolves relative or `$BIN_DIR/` / `$DATA_DIR/` paths against the plugin root or data dir and registers `rex.plugin{ name, command, env, enabled }` inside `loader.lua` once built.
+- `[release.assets."<os>-<arch>"]` downloads `https://` or `file://` binaries, verifies SHA-256 before moving into place, and marks them executable.
+- `[dependencies.<id>]` resolves transitive Git dependencies across sync waves, rejects conflicting source URLs, locks them, and orders them before dependents in `manifest.lua`.
 - `[service]` (and legacy `[events]`) are opt-in and never start automatically; use `rexipe service enable/disable/status/run <id>`.
 
 ## 4. Runtime loader (`manifest.lua`, `loader.lua`, and `ui.lua`)

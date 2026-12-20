@@ -157,6 +157,8 @@ pub struct UserConfig {
     #[serde(default = "default_schema")]
     pub schema: u32,
     #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
     pub settings: Settings,
     #[serde(default)]
     pub plugins: BTreeMap<PluginId, UserPluginSpec>,
@@ -166,6 +168,7 @@ impl Default for UserConfig {
     fn default() -> Self {
         Self {
             schema: CONFIG_SCHEMA_VERSION,
+            include: Vec::new(),
             settings: Settings::default(),
             plugins: BTreeMap::new(),
         }
@@ -182,5 +185,26 @@ impl UserConfig {
             ));
         }
         Ok(cfg)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginFragment {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    #[serde(default)]
+    pub plugins: BTreeMap<PluginId, UserPluginSpec>,
+}
+
+impl PluginFragment {
+    pub fn parse_toml(raw: &str) -> Result<Self, String> {
+        let frag: Self = toml::from_str(raw).map_err(|e| e.to_string())?;
+        if frag.schema != CONFIG_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported plugin fragment schema version {}, expected {}",
+                frag.schema, CONFIG_SCHEMA_VERSION
+            ));
+        }
+        Ok(frag)
     }
 }

@@ -222,6 +222,11 @@ pub fn render_manifest_lua_with_meta(
 
         let _ = writeln!(out, "      plugin_dir = {},", path_to_lua(&plugin.plugin_dir));
         let _ = writeln!(out, "      data_dir = {},", path_to_lua(&plugin.data_dir));
+        let _ = writeln!(
+            out,
+            "      bin_dir = {},",
+            path_to_lua(&plugin.data_dir.join("bin"))
+        );
         out.push_str("    },\n");
     }
 

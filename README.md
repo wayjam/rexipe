@@ -62,7 +62,7 @@ rexipe sync
 
 ## Nix Home Manager and read-only dotfiles
 
-`rexipe` separates read-only configuration (`plugins.toml` and `plugins.lock`) from writable runtime state (`$XDG_DATA_HOME/rex/rexipe`).
+`rexipe` ships a `flake.nix` with `packages.<system>.rexipe` and `homeManagerModules.default` (`programs.rexipe`), and separates read-only configuration (`plugins.toml` and `plugins.lock`) from writable runtime state (`$XDG_DATA_HOME/rex/rexipe`).
 
 Update the lockfile inside your dotfiles or flake repository:
 
@@ -100,10 +100,12 @@ Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.
 
 `rexipe` normalizes external plugin ecosystems into one internal representation via an ordered adapter chain:
 
-1. `native` reads `rex-plugin.toml` and calls `M.setup(ctx, opts)` plus optional `M.teardown(ctx)`.
+1. `native` reads `rex-plugin.toml` and calls `M.setup(ctx, opts)` plus optional `M.teardown(ctx)`. It also supports `[block_plugin]` (Rex `rex.plugin`), opt-in `[service]` / `[events]`, `[release.assets."<os>-<arch>"]` (SHA-256 verified prebuilt binaries under `$BIN_DIR/`), and transitive `[dependencies.<id>]`.
 2. `amber` detects `rex/lua/<mod>/init.lua` or `lua/<mod>/init.lua` and calls `M.setup(opts, ctx)`.
 3. `raw` loads root `init.lua` or a configured `main` module.
 4. `script` manages buildable or `bin/` repositories with no Lua module entry.
+
+Config files support splitting via `include = ["plugins.d/*.toml"]`, and `config` hooks receive `(ctx, opts, mod)` with `ctx.bin_dir` available.
 
 ## Rex Command Palette UI
 
