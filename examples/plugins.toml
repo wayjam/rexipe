@@ -1,0 +1,9 @@
+schema = 1
+
+[settings]
+auto_reload = true
+
+[plugins.hello-rex]
+source = "path:./examples/hello-rex"
+enabled = true
+opts = { greeting = "Welcome to Rex!" }

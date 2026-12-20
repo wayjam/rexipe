@@ -1,0 +1,282 @@
+use clap::{Parser, Subcommand};
+use rexipe::commands::{
+    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_list, cmd_remove, cmd_sync, cmd_update,
+    load_user_config, RuntimePaths,
+};
+use rexipe::error::RexipeError;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Debug, Parser)]
+#[command(name = "rexipe", version, about = "Plugin manager for Superlogical Rex")]
+struct Cli {
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    lockfile: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    Sync {
+        #[arg(long)]
+        locked: bool,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    Lock,
+    Update {
+        id: Option<String>,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    Build {
+        id: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    Add {
+        source: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    Remove {
+        id: String,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    List,
+    Doctor,
+    Clean {
+        #[arg(long)]
+        lock: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn short_rev(rev: &str) -> &str {
+    if rev.len() >= 8 {
+        &rev[..8]
+    } else {
+        rev
+    }
+}
+
+fn run(cli: Cli) -> Result<(), RexipeError> {
+    let preview_paths = RuntimePaths::resolve(
+        cli.config.clone(),
+        cli.lockfile.clone(),
+        cli.data_dir.clone(),
+        None,
+    );
+    let cfg_opt = load_user_config(&preview_paths.config_path).ok();
+    let paths = RuntimePaths::resolve(cli.config, cli.lockfile, cli.data_dir, cfg_opt.as_ref());
+
+    match cli.command {
+        Commands::Sync { locked, no_reload } => {
+            let report = cmd_sync(&paths, locked, no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "synced {} plugin(s), skipped {}, manifest: {}",
+                    report.synced.len(),
+                    report.skipped.len(),
+                    report.manifest_path.display()
+                );
+            }
+        }
+        Commands::Lock => {
+            let report = cmd_sync(&paths, false, true)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "locked {} plugin(s) into {}",
+                    report.synced.len(),
+                    paths.lockfile_path.display()
+                );
+            }
+        }
+        Commands::Update { id, no_reload } => {
+            let report = cmd_update(&paths, id.as_deref(), no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                for entry in &report.updated {
+                    if entry.changed {
+                        println!(
+                            "{}: {} -> {} ({})",
+                            entry.id,
+                            short_rev(&entry.old_rev),
+                            short_rev(&entry.new_rev),
+                            entry.resolved_version
+                        );
+                        for line in &entry.commits {
+                            println!("  {line}");
+                        }
+                    } else {
+                        println!("{}: up to date ({})", entry.id, short_rev(&entry.new_rev));
+                    }
+                    if entry.needs_build {
+                        println!("  needs build: run `rexipe build {} --yes`", entry.id);
+                    }
+                }
+                if !report.skipped_pinned.is_empty() {
+                    println!("skipped pinned: {}", report.skipped_pinned.join(", "));
+                }
+            }
+        }
+        Commands::Build {
+            id,
+            yes,
+            force,
+            no_reload,
+        } => {
+            let report = cmd_build(&paths, id.as_deref(), yes, force, no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                for entry in &report.built {
+                    println!("built {} at {}", entry.id, short_rev(&entry.rev));
+                }
+                if !report.skipped.is_empty() {
+                    println!("skipped: {}", report.skipped.join(", "));
+                }
+            }
+        }
+        Commands::Add {
+            source,
+            id,
+            version,
+            no_reload,
+        } => {
+            let report = cmd_add(&paths, &source, id.as_deref(), version.as_deref(), no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!("added plugin; synced {} plugin(s)", report.synced.len());
+            }
+        }
+        Commands::Remove { id, no_reload } => {
+            let report = cmd_remove(&paths, &id, no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!("removed '{id}'; synced {} plugin(s)", report.synced.len());
+            }
+        }
+        Commands::List => {
+            let items = cmd_list(&paths)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_default()
+                );
+            } else {
+                for item in items {
+                    let rev = item.locked_rev.as_deref().unwrap_or("unlocked");
+                    println!(
+                        "{}\t{}\tenabled={}\t{}",
+                        item.id, item.source, item.enabled, rev
+                    );
+                }
+            }
+        }
+        Commands::Doctor => {
+            let report = cmd_doctor(&paths)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "config={} lockfile={} git={} rex={} issues={}",
+                    report.config_exists,
+                    report.lockfile_exists,
+                    report.git_available,
+                    report.rex_available,
+                    report.issues.len()
+                );
+                for issue in &report.issues {
+                    eprintln!("  issue: {issue}");
+                }
+                if !report.missing_bins.is_empty() {
+                    eprintln!("  missing bins: {}", report.missing_bins.join(", "));
+                }
+            }
+            if !report.issues.is_empty() || !report.missing_bins.is_empty() {
+                return Err(RexipeError::Drift(
+                    "doctor found environment or plugin issues".to_string(),
+                ));
+            }
+        }
+        Commands::Clean { lock, dry_run } => {
+            let report = cmd_clean(&paths, lock, dry_run)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "removed {} dir(s), pruned {} lock entry(s) (dry_run={})",
+                    report.removed_dirs.len(),
+                    report.pruned_lock_entries.len(),
+                    report.dry_run
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::from(0),
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(err.exit_code() as u8)
+        }
+    }
+}

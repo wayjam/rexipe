@@ -1,0 +1,56 @@
+use crate::adapter::{
+    effective_build_cmd, merge_deps, resolve_config_file, AdapterError, PluginAdapter,
+};
+use crate::model::config::UserPluginSpec;
+use crate::model::ir::{AdapterKind, ResolvedPlugin};
+use crate::model::source::PluginId;
+use std::path::Path;
+
+pub struct ScriptAdapter;
+
+impl PluginAdapter for ScriptAdapter {
+    fn kind(&self) -> AdapterKind {
+        AdapterKind::Script
+    }
+
+    fn detect(&self, root: &Path) -> bool {
+        root.join("bin").is_dir()
+            || root.join("install.sh").is_file()
+            || root.join("Makefile").is_file()
+    }
+
+    fn resolve(
+        &self,
+        id: &PluginId,
+        spec: &UserPluginSpec,
+        root: &Path,
+        data_dir: &Path,
+        config_dir: &Path,
+    ) -> Result<ResolvedPlugin, AdapterError> {
+        if !root.is_dir() {
+            return Err(AdapterError::ResolutionFailed {
+                id: id.clone(),
+                adapter: AdapterKind::Script,
+                root: root.to_path_buf(),
+                reason: "plugin root directory does not exist".to_string(),
+            });
+        }
+
+        Ok(ResolvedPlugin {
+            id: id.clone(),
+            adapter: AdapterKind::Script,
+            lua_paths: Vec::new(),
+            entry: None,
+            module_prefixes: Vec::new(),
+            opts: spec.opts.clone(),
+            config_file: resolve_config_file(spec, config_dir),
+            plugin_dir: root.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            event_script: None,
+            build_cmd: effective_build_cmd(spec, None),
+            required_bins: Vec::new(),
+            deps: merge_deps(&spec.deps, &[]),
+            ready: true,
+        })
+    }
+}

@@ -1,0 +1,153 @@
+use crate::model::ir::AdapterKind;
+use crate::model::source::{PluginId, PluginSource, VersionSpec};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_opts() -> toml::Value {
+    toml::Value::Table(toml::map::Map::new())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdapterPreference {
+    #[default]
+    Auto,
+    Native,
+    Amber,
+    Raw,
+    Script,
+}
+
+impl AdapterPreference {
+    pub fn explicit_kind(self) -> Option<AdapterKind> {
+        match self {
+            AdapterPreference::Auto => None,
+            AdapterPreference::Native => Some(AdapterKind::Native),
+            AdapterPreference::Amber => Some(AdapterKind::Amber),
+            AdapterPreference::Raw => Some(AdapterKind::Raw),
+            AdapterPreference::Script => Some(AdapterKind::Script),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetOs {
+    Macos,
+    Linux,
+    Freebsd,
+    Windows,
+}
+
+impl TargetOs {
+    pub fn current() -> Option<Self> {
+        match std::env::consts::OS {
+            "macos" => Some(TargetOs::Macos),
+            "linux" => Some(TargetOs::Linux),
+            "freebsd" => Some(TargetOs::Freebsd),
+            "windows" => Some(TargetOs::Windows),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub data_dir: Option<PathBuf>,
+    pub lockfile: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub auto_reload: bool,
+    #[serde(default = "default_true")]
+    pub ui_actions: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            lockfile: None,
+            auto_reload: true,
+            ui_actions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserPluginSpec {
+    pub source: PluginSource,
+    #[serde(default)]
+    pub version: Option<VersionSpec>,
+    #[serde(default)]
+    pub adapter: AdapterPreference,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub pin: bool,
+    #[serde(default)]
+    pub os: Option<Vec<TargetOs>>,
+    #[serde(default)]
+    pub main: Option<String>,
+    #[serde(default)]
+    pub config: Option<PathBuf>,
+    #[serde(default)]
+    pub build: Option<String>,
+    #[serde(default)]
+    pub deps: Vec<PluginId>,
+    #[serde(default = "default_opts")]
+    pub opts: toml::Value,
+}
+
+impl UserPluginSpec {
+    pub fn applies_to_os(&self, current: Option<TargetOs>) -> bool {
+        match (&self.os, current) {
+            (None, _) => true,
+            (Some(list), _) if list.is_empty() => true,
+            (Some(list), Some(os)) => list.contains(&os),
+            (Some(_), None) => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserConfig {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    #[serde(default)]
+    pub settings: Settings,
+    #[serde(default)]
+    pub plugins: BTreeMap<PluginId, UserPluginSpec>,
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        Self {
+            schema: CONFIG_SCHEMA_VERSION,
+            settings: Settings::default(),
+            plugins: BTreeMap::new(),
+        }
+    }
+}
+
+impl UserConfig {
+    pub fn parse_toml(raw: &str) -> Result<Self, String> {
+        let cfg: Self = toml::from_str(raw).map_err(|e| e.to_string())?;
+        if cfg.schema != CONFIG_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported plugins.toml schema version {}, expected {}",
+                cfg.schema, CONFIG_SCHEMA_VERSION
+            ));
+        }
+        Ok(cfg)
+    }
+}

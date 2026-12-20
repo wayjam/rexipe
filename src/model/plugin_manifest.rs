@@ -1,0 +1,78 @@
+use crate::model::source::PluginId;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema() -> u32 {
+    PLUGIN_MANIFEST_SCHEMA_VERSION
+}
+
+#[derive(Debug, Error)]
+pub enum PluginManifestError {
+    #[error("toml parse error: {0}")]
+    Toml(#[from] toml::de::Error),
+
+    #[error("unsupported rex-plugin.toml schema {0}, expected {PLUGIN_MANIFEST_SCHEMA_VERSION}")]
+    UnsupportedSchema(u32),
+
+    #[error("plugin name cannot be empty")]
+    EmptyName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LuaSection {
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EventsSection {
+    pub entry: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequiresSection {
+    #[serde(default)]
+    pub bins: Vec<String>,
+    #[serde(default)]
+    pub plugins: Vec<PluginId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BuildSection {
+    pub cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativePluginManifest {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub rex_api: Option<String>,
+    #[serde(default)]
+    pub lua: LuaSection,
+    #[serde(default)]
+    pub events: EventsSection,
+    #[serde(default)]
+    pub requires: RequiresSection,
+    #[serde(default)]
+    pub build: BuildSection,
+}
+
+impl NativePluginManifest {
+    pub fn parse_toml(raw: &str) -> Result<Self, PluginManifestError> {
+        let manifest: Self = toml::from_str(raw)?;
+        if manifest.schema != PLUGIN_MANIFEST_SCHEMA_VERSION {
+            return Err(PluginManifestError::UnsupportedSchema(manifest.schema));
+        }
+        if manifest.name.trim().is_empty() {
+            return Err(PluginManifestError::EmptyName);
+        }
+        Ok(manifest)
+    }
+}

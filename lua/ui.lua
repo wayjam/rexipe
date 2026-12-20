@@ -1,0 +1,610 @@
+-- rexipe native Rex UI actions (Command Palette + Floating Layer)
+-- Pure Lua 5.1 compatible.
+-- Note: rex.ui.pick and rex.ui.input must never be called inside pcall/xpcall.
+
+local M = {}
+
+local function trim(s)
+  if type(s) ~= "string" then
+    return ""
+  end
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function short_rev(rev)
+  if type(rev) ~= "string" or #rev == 0 then
+    return ""
+  end
+  if #rev > 8 then
+    return rev:sub(1, 8)
+  end
+  return rev
+end
+
+local function build_argv(runtime, subargs)
+  local argv = { runtime.rexipe_bin or "rexipe" }
+  if type(runtime.config_path) == "string" and #runtime.config_path > 0 then
+    table.insert(argv, "--config")
+    table.insert(argv, runtime.config_path)
+  end
+  if type(runtime.lockfile_path) == "string" and #runtime.lockfile_path > 0 then
+    table.insert(argv, "--lockfile")
+    table.insert(argv, runtime.lockfile_path)
+  end
+  if type(runtime.data_dir) == "string" and #runtime.data_dir > 0 then
+    table.insert(argv, "--data-dir")
+    table.insert(argv, runtime.data_dir)
+  end
+  for _, arg in ipairs(subargs) do
+    table.insert(argv, arg)
+  end
+  return argv
+end
+
+local function exec_json(runtime, subargs)
+  local args_with_json = { "--json" }
+  for _, arg in ipairs(subargs) do
+    table.insert(args_with_json, arg)
+  end
+  local argv = build_argv(runtime, args_with_json)
+  local res, err = rex.exec(argv, { timeout = 15 })
+  if not res then
+    return nil, err or "failed to execute rexipe", nil
+  end
+  if type(res.stdout) ~= "string" or #trim(res.stdout) == 0 then
+    local msg = trim(res.stderr)
+    if #msg == 0 then
+      msg = "rexipe exited with code " .. tostring(res.code)
+    end
+    return nil, msg, res
+  end
+  local data, decode_err = rex.json.decode(res.stdout)
+  if data == nil then
+    return nil, decode_err or "failed to decode rexipe JSON output", res
+  end
+  return data, nil, res
+end
+
+local function run_in_layer(argv)
+  local layout = rex.layout.block{
+    flavor = "com.superlogical.terminal.shell",
+    options = {
+      command = argv,
+      shell = "none",
+      exit = { on_completion = false },
+    },
+  }
+  local res, err = rex.session.new_layer{ layout = layout }
+  if res == nil then
+    res, err = rex.session.new_window{ layout = layout }
+  end
+  if res == nil then
+    error(err or "failed to open terminal for rexipe", 0)
+  end
+  return res
+end
+
+local function open_dir_window(dir)
+  local layout = rex.layout.block{
+    flavor = "com.superlogical.terminal.shell",
+    options = {
+      cwd = dir,
+    },
+  }
+  local res, err = rex.session.new_window{ layout = layout }
+  if res == nil then
+    error(err or "failed to open plugin directory", 0)
+  end
+  return res
+end
+
+local function format_plugin_detail(item)
+  if not item.enabled then
+    return "disabled"
+  end
+  if not item.installed then
+    return "not installed"
+  end
+  if item.needs_build then
+    return "needs build"
+  end
+  local ver = item.locked_version
+  if type(ver) ~= "string" or #ver == 0 then
+    ver = short_rev(item.locked_rev)
+  end
+  if #ver == 0 then
+    ver = "local"
+  end
+  if item.pin then
+    return "pinned " .. ver
+  end
+  return ver
+end
+
+local function run_sync(runtime)
+  if runtime.config_readonly then
+    return run_in_layer(build_argv(runtime, { "sync", "--locked" }))
+  end
+  return run_in_layer(build_argv(runtime, { "sync" }))
+end
+
+local function run_add(runtime)
+  local source = rex.ui.input{
+    title = "Install Rex Plugin",
+    placeholder = "github:owner/repo, git:https://..., or path:./dir",
+    confirm = "Next",
+  }
+  if source == nil then
+    return
+  end
+  source = trim(source)
+  if #source == 0 then
+    return
+  end
+
+  local version = rex.ui.input{
+    title = "Version Constraint (optional)",
+    placeholder = "^1.0, main, or leave empty for default",
+    confirm = "Install",
+  }
+  if version == nil then
+    return
+  end
+  version = trim(version)
+
+  local subargs = { "add", source }
+  if #version > 0 then
+    table.insert(subargs, "--version")
+    table.insert(subargs, version)
+  end
+  return run_in_layer(build_argv(runtime, subargs))
+end
+
+local function run_update(runtime, target_id)
+  if type(target_id) == "string" and #target_id > 0 then
+    return run_in_layer(build_argv(runtime, { "update", target_id }))
+  end
+
+  local plugins, err = exec_json(runtime, { "list" })
+  if not plugins then
+    error(err, 0)
+  end
+
+  local items = {
+    {
+      id = "__all__",
+      title = "Update All Plugins",
+      subtitle = "Fetch and resolve all unpinned remote plugins",
+      icon = "package",
+    },
+  }
+  for _, item in ipairs(plugins) do
+    if item.enabled and not item.pin and type(item.source) == "string" and item.source:sub(1, 5) ~= "path:" then
+      table.insert(items, {
+        id = item.id,
+        title = item.id,
+        subtitle = item.source,
+        icon = "package",
+        detail = format_plugin_detail(item),
+      })
+    end
+  end
+
+  local choice = rex.ui.pick{
+    title = "Update Rex Plugins",
+    placeholder = "Choose a plugin or Update All...",
+    items = items,
+  }
+  if choice == nil then
+    return
+  end
+  if choice == "__all__" then
+    return run_in_layer(build_argv(runtime, { "update" }))
+  end
+  return run_in_layer(build_argv(runtime, { "update", choice }))
+end
+
+local function run_build_for_plugin(runtime, plugin_id)
+  local confirm = rex.ui.pick{
+    title = "Confirm Build for " .. plugin_id,
+    placeholder = "Approve running this plugin's build command?",
+    items = {
+      {
+        id = "yes",
+        title = "Run Build (--yes)",
+        subtitle = "Execute build command in a floating terminal",
+        icon = "terminal",
+      },
+      {
+        id = "cancel",
+        title = "Cancel",
+        subtitle = "Do not run build command",
+        icon = "gear",
+      },
+    },
+  }
+  if confirm ~= "yes" then
+    return
+  end
+  return run_in_layer(build_argv(runtime, { "build", plugin_id, "--yes" }))
+end
+
+local function run_build(runtime)
+  local plugins, err = exec_json(runtime, { "list" })
+  if not plugins then
+    error(err, 0)
+  end
+
+  local items = {}
+  for _, item in ipairs(plugins) do
+    if item.enabled and item.installed then
+      table.insert(items, {
+        id = item.id,
+        title = item.id,
+        subtitle = item.source,
+        icon = "terminal",
+        detail = item.needs_build and "needs build" or format_plugin_detail(item),
+      })
+    end
+  end
+  if #items == 0 then
+    error("no installed plugins found", 0)
+  end
+
+  local choice = rex.ui.pick{
+    title = "Build Rex Plugin",
+    placeholder = "Select plugin to build...",
+    items = items,
+  }
+  if choice == nil then
+    return
+  end
+  return run_build_for_plugin(runtime, choice)
+end
+
+local function run_remove(runtime, preselected_id)
+  if type(preselected_id) == "string" and #preselected_id > 0 then
+    local confirm = rex.ui.pick{
+      title = "Remove " .. preselected_id .. "?",
+      items = {
+        { id = "yes", title = "Remove " .. preselected_id, icon = "package" },
+        { id = "cancel", title = "Cancel", icon = "gear" },
+      },
+    }
+    if confirm ~= "yes" then
+      return
+    end
+    return run_in_layer(build_argv(runtime, { "remove", preselected_id }))
+  end
+
+  local plugins, err = exec_json(runtime, { "list" })
+  if not plugins then
+    error(err, 0)
+  end
+  if #plugins == 0 then
+    error("no plugins declared in plugins.toml", 0)
+  end
+
+  local items = {}
+  for _, item in ipairs(plugins) do
+    table.insert(items, {
+      id = item.id,
+      title = item.id,
+      subtitle = item.source,
+      icon = "package",
+      detail = format_plugin_detail(item),
+    })
+  end
+
+  local selected = rex.ui.pick{
+    title = "Remove Rex Plugins",
+    placeholder = "Select one or more plugins to remove...",
+    multiple = true,
+    confirm = "Remove",
+    items = items,
+  }
+  if selected == nil or #selected == 0 then
+    return
+  end
+
+  if #selected == 1 then
+    return run_in_layer(build_argv(runtime, { "remove", selected[1] }))
+  end
+
+  for _, id in ipairs(selected) do
+    local res, exec_err = rex.exec(build_argv(runtime, { "remove", id, "--no-reload" }), { timeout = 15 })
+    if not res then
+      error(exec_err or ("failed to remove " .. id), 0)
+    end
+    if not res.ok then
+      error(trim(res.stderr) ~= "" and trim(res.stderr) or ("failed to remove " .. id), 0)
+    end
+  end
+  return run_sync(runtime)
+end
+
+local function run_doctor(runtime)
+  local report, err = exec_json(runtime, { "doctor" })
+  if not report then
+    return run_in_layer(build_argv(runtime, { "doctor" }))
+  end
+
+  local items = {
+    {
+      id = "__terminal__",
+      title = "Open Full Doctor Output in Terminal",
+      subtitle = "Run rexipe doctor in a floating terminal",
+      icon = "terminal",
+    },
+    {
+      id = "__env__",
+      title = "Environment Status",
+      subtitle = "config=" .. tostring(report.config_exists) .. " lockfile=" .. tostring(report.lockfile_exists) .. " git=" .. tostring(report.git_available) .. " rex=" .. tostring(report.rex_available),
+      icon = "gear",
+      detail = (#(report.issues or {}) == 0 and #(report.missing_bins or {}) == 0) and "ok" or "issues",
+    },
+  }
+
+  for i, issue in ipairs(report.issues or {}) do
+    table.insert(items, {
+      id = "issue:" .. tostring(i),
+      title = issue,
+      subtitle = "Issue",
+      icon = "tag",
+    })
+  end
+
+  for i, bin in ipairs(report.missing_bins or {}) do
+    table.insert(items, {
+      id = "bin:" .. tostring(i),
+      title = "Missing binary: " .. bin,
+      subtitle = "Required by an installed plugin",
+      icon = "terminal",
+    })
+  end
+
+  local choice = rex.ui.pick{
+    title = "Rex Plugins Doctor",
+    placeholder = "Inspect diagnostics...",
+    items = items,
+  }
+  if choice == "__terminal__" then
+    return run_in_layer(build_argv(runtime, { "doctor" }))
+  end
+end
+
+local function run_plugin_menu(runtime, item)
+  local actions = {}
+  local is_local = type(item.source) == "string" and item.source:sub(1, 5) == "path:"
+
+  if not runtime.config_readonly and not is_local and not item.pin then
+    table.insert(actions, {
+      id = "update",
+      title = "Update " .. item.id,
+      subtitle = "Fetch latest matching version and regenerate manifest",
+      icon = "package",
+    })
+  end
+  if item.installed and not is_local then
+    table.insert(actions, {
+      id = "build",
+      title = "Build " .. item.id,
+      subtitle = item.needs_build and "Pending build required before loading" or "Run plugin build command",
+      icon = "terminal",
+      detail = item.needs_build and "pending" or nil,
+    })
+  end
+  if item.installed and type(item.plugin_dir) == "string" and #item.plugin_dir > 0 then
+    table.insert(actions, {
+      id = "open_dir",
+      title = "Open Plugin Directory",
+      subtitle = item.plugin_dir,
+      icon = "folder",
+    })
+  end
+  if not runtime.config_readonly then
+    table.insert(actions, {
+      id = "remove",
+      title = "Remove " .. item.id,
+      subtitle = "Delete from plugins.toml and sync",
+      icon = "gear",
+    })
+  end
+
+  if #actions == 0 then
+    return
+  end
+
+  local choice = rex.ui.pick{
+    title = item.id .. " (" .. format_plugin_detail(item) .. ")",
+    placeholder = "Choose action for " .. item.id .. "...",
+    items = actions,
+  }
+  if choice == nil then
+    return
+  end
+  if choice == "update" then
+    return run_update(runtime, item.id)
+  elseif choice == "build" then
+    return run_build_for_plugin(runtime, item.id)
+  elseif choice == "open_dir" then
+    return open_dir_window(item.plugin_dir)
+  elseif choice == "remove" then
+    return run_remove(runtime, item.id)
+  end
+end
+
+local function run_manage(runtime)
+  local plugins, err = exec_json(runtime, { "list" })
+  if not plugins then
+    error(err, 0)
+  end
+
+  local by_id = {}
+  local items = {
+    {
+      id = "__action:sync",
+      title = runtime.config_readonly and "Sync Plugins (--locked)" or "Sync Plugins",
+      subtitle = "Synchronize store, lockfile, and manifest.lua",
+      icon = "gear",
+    },
+  }
+
+  if not runtime.config_readonly then
+    table.insert(items, {
+      id = "__action:add",
+      title = "Install Plugin...",
+      subtitle = "Add a GitHub, Git, or local path plugin",
+      icon = "plus",
+    })
+    table.insert(items, {
+      id = "__action:update",
+      title = "Update Plugins...",
+      subtitle = "Update one or all unpinned plugins",
+      icon = "package",
+    })
+    table.insert(items, {
+      id = "__action:remove",
+      title = "Remove Plugins...",
+      subtitle = "Select plugins to remove from plugins.toml",
+      icon = "gear",
+    })
+  end
+
+  table.insert(items, {
+    id = "__action:doctor",
+    title = "Run Doctor",
+    subtitle = "Check config, lockfile, dependencies, and required binaries",
+    icon = "terminal",
+  })
+
+  for _, item in ipairs(plugins) do
+    by_id[item.id] = item
+    table.insert(items, {
+      id = "plugin:" .. item.id,
+      title = item.id,
+      subtitle = item.source,
+      icon = "package",
+      detail = format_plugin_detail(item),
+    })
+  end
+
+  local choice = rex.ui.pick{
+    title = "Rex Plugins",
+    placeholder = "Filter plugins or actions...",
+    items = items,
+  }
+  if choice == nil then
+    return
+  end
+
+  if choice == "__action:sync" then
+    return run_sync(runtime)
+  elseif choice == "__action:add" then
+    return run_add(runtime)
+  elseif choice == "__action:update" then
+    return run_update(runtime, nil)
+  elseif choice == "__action:remove" then
+    return run_remove(runtime, nil)
+  elseif choice == "__action:doctor" then
+    return run_doctor(runtime)
+  elseif choice:sub(1, 7) == "plugin:" then
+    local id = choice:sub(8)
+    local item = by_id[id]
+    if item then
+      return run_plugin_menu(runtime, item)
+    end
+  end
+end
+
+function M.register(runtime)
+  if type(rex) ~= "table" or type(rex.action) ~= "function" then
+    return false
+  end
+  if type(runtime) ~= "table" or runtime.ui_actions == false then
+    return false
+  end
+
+  rex.action{
+    name = "rexipe_manage",
+    title = "Plugins: Manage...",
+    description = "Browse installed Rex plugins and run plugin manager actions",
+    category = "Plugins",
+    keywords = "rexipe plugins manage list install update sync doctor",
+    run = function(_ctx, _args)
+      return run_manage(runtime)
+    end,
+  }
+
+  rex.action{
+    name = "rexipe_sync",
+    title = runtime.config_readonly and "Plugins: Sync (Locked)" or "Plugins: Sync",
+    description = "Synchronize declared Rex plugins and regenerate manifest.lua",
+    category = "Plugins",
+    keywords = "rexipe plugins sync locked",
+    run = function(_ctx, _args)
+      return run_sync(runtime)
+    end,
+  }
+
+  rex.action{
+    name = "rexipe_doctor",
+    title = "Plugins: Doctor",
+    description = "Inspect Rex plugin environment, dependency graph, and missing binaries",
+    category = "Plugins",
+    keywords = "rexipe plugins doctor check diagnostics",
+    run = function(_ctx, _args)
+      return run_doctor(runtime)
+    end,
+  }
+
+  rex.action{
+    name = "rexipe_build",
+    title = "Plugins: Build...",
+    description = "Confirm and run a plugin build command in a floating terminal",
+    category = "Plugins",
+    keywords = "rexipe plugins build compile",
+    run = function(_ctx, _args)
+      return run_build(runtime)
+    end,
+  }
+
+  if not runtime.config_readonly then
+    rex.action{
+      name = "rexipe_add",
+      title = "Plugins: Install...",
+      description = "Add a new plugin to plugins.toml and sync",
+      category = "Plugins",
+      keywords = "rexipe plugins add install",
+      run = function(_ctx, _args)
+        return run_add(runtime)
+      end,
+    }
+
+    rex.action{
+      name = "rexipe_update",
+      title = "Plugins: Update...",
+      description = "Update one or all unpinned Rex plugins",
+      category = "Plugins",
+      keywords = "rexipe plugins update upgrade",
+      run = function(_ctx, _args)
+        return run_update(runtime, nil)
+      end,
+    }
+
+    rex.action{
+      name = "rexipe_remove",
+      title = "Plugins: Remove...",
+      description = "Remove one or more plugins from plugins.toml",
+      category = "Plugins",
+      keywords = "rexipe plugins remove uninstall delete",
+      run = function(_ctx, _args)
+        return run_remove(runtime, nil)
+      end,
+    }
+  end
+
+  return true
+end
+
+return M

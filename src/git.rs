@@ -1,0 +1,233 @@
+use crate::model::source::VersionSpec;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum GitError {
+    #[error("failed to invoke git: {0}")]
+    Spawn(#[from] std::io::Error),
+
+    #[error("git command failed ({args}): {stderr}")]
+    CommandFailed { args: String, stderr: String },
+
+    #[error("checkout at {} has uncommitted or untracked changes", path.display())]
+    DirtyWorkingTree { path: PathBuf },
+
+    #[error("no tag matching semver requirement '{req}' in {}", path.display())]
+    NoMatchingTag { path: PathBuf, req: String },
+}
+
+pub fn compute_build_cmd_hash(cmd: Option<&str>) -> String {
+    match cmd {
+        Some(c) if !c.trim().is_empty() => {
+            let mut hasher = Sha256::new();
+            hasher.update(c.trim().as_bytes());
+            format!("sha256:{}", hex::encode(hasher.finalize()))
+        }
+        _ => String::new(),
+    }
+}
+
+pub fn compute_tree_hash(dir: &Path) -> Result<String, std::io::Error> {
+    let mut files = Vec::new();
+    collect_files(dir, dir, &mut files)?;
+    files.sort();
+
+    let mut hasher = Sha256::new();
+    for rel in files {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        let bytes = fs::read(dir.join(&rel))?;
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+fn collect_files(root: &Path, current: &Path, out: &mut Vec<String>) -> Result<(), std::io::Error> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let normalized = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push(normalized);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct GitRunner;
+
+impl GitRunner {
+    fn run(cwd: Option<&Path>, args: &[&str]) -> Result<String, GitError> {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.args(args);
+        let output = cmd.output()?;
+        if !output.status.success() {
+            return Err(GitError::CommandFailed {
+                args: args.join(" "),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    pub fn clone(url: &str, dest: &Path) -> Result<(), GitError> {
+        let dest_str = dest.to_string_lossy();
+        Self::run(
+            None,
+            &["clone", "--filter=blob:none", "--quiet", url, &dest_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn fetch(repo: &Path) -> Result<(), GitError> {
+        Self::run(Some(repo), &["fetch", "--tags", "--quiet", "origin"])?;
+        Ok(())
+    }
+
+    pub fn checkout(repo: &Path, target: &str) -> Result<(), GitError> {
+        if Self::is_dirty(repo)? {
+            return Err(GitError::DirtyWorkingTree {
+                path: repo.to_path_buf(),
+            });
+        }
+        Self::run(Some(repo), &["checkout", "--quiet", target])?;
+        Ok(())
+    }
+
+    pub fn rev_parse_head(repo: &Path) -> Result<String, GitError> {
+        Self::run(Some(repo), &["rev-parse", "HEAD"])
+    }
+
+    pub fn is_dirty(repo: &Path) -> Result<bool, GitError> {
+        let out = Self::run(Some(repo), &["status", "--porcelain"])?;
+        Ok(!out.is_empty())
+    }
+
+    pub fn list_tags(repo: &Path) -> Result<Vec<String>, GitError> {
+        let out = Self::run(Some(repo), &["tag", "-l"])?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect())
+    }
+
+    pub fn resolve_semver_tag(
+        repo: &Path,
+        req: &semver::VersionReq,
+    ) -> Result<Option<(String, semver::Version)>, GitError> {
+        let tags = Self::list_tags(repo)?;
+        let mut best: Option<(String, semver::Version)> = None;
+        for tag in tags {
+            let candidate = tag.strip_prefix('v').unwrap_or(&tag);
+            if let Ok(ver) = semver::Version::parse(candidate) {
+                if req.matches(&ver) {
+                    let replace = match &best {
+                        Some((_, cur)) => ver > *cur,
+                        None => true,
+                    };
+                    if replace {
+                        best = Some((tag, ver));
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    fn ref_exists(repo: &Path, full_ref: &str) -> bool {
+        Self::run(Some(repo), &["rev-parse", "--verify", "--quiet", full_ref]).is_ok()
+    }
+
+    pub fn default_remote_ref(repo: &Path) -> String {
+        if let Ok(sym) = Self::run(
+            Some(repo),
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        ) {
+            if !sym.is_empty() {
+                return sym;
+            }
+        }
+        for candidate in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
+            if Self::ref_exists(repo, candidate) {
+                return candidate
+                    .strip_prefix("refs/remotes/")
+                    .unwrap_or(candidate)
+                    .to_string();
+            }
+        }
+        "HEAD".to_string()
+    }
+
+    pub fn resolve_target(
+        repo: &Path,
+        version: Option<&VersionSpec>,
+    ) -> Result<(String, String), GitError> {
+        match version {
+            Some(VersionSpec::Semver(req)) => {
+                let Some((tag, ver)) = Self::resolve_semver_tag(repo, req)? else {
+                    return Err(GitError::NoMatchingTag {
+                        path: repo.to_path_buf(),
+                        req: req.to_string(),
+                    });
+                };
+                Ok((tag, ver.to_string()))
+            }
+            Some(VersionSpec::Ref(r)) => {
+                let remote_ref = format!("refs/remotes/origin/{r}");
+                if Self::ref_exists(repo, &remote_ref) {
+                    Ok((format!("origin/{r}"), r.clone()))
+                } else {
+                    Ok((r.clone(), r.clone()))
+                }
+            }
+            None => {
+                let default_ref = Self::default_remote_ref(repo);
+                let label = default_ref
+                    .strip_prefix("origin/")
+                    .unwrap_or(&default_ref)
+                    .to_string();
+                Ok((default_ref, label))
+            }
+        }
+    }
+
+    pub fn commit_summary(repo: &Path, from: &str, to: &str) -> Vec<String> {
+        if from.is_empty() || from == to {
+            return Vec::new();
+        }
+        let range = format!("{from}..{to}");
+        Self::run(Some(repo), &["log", "--oneline", "--max-count=10", &range])
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}

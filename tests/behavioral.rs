@@ -1,0 +1,733 @@
+use rexipe::adapter::{AdapterError, AdapterRegistry};
+use rexipe::commands::{cmd_build, cmd_list, cmd_sync, cmd_update, load_lockfile, RuntimePaths};
+use rexipe::config_edit::{add_plugin_to_toml, remove_plugin_from_toml};
+use rexipe::deps::{sort_resolved_plugins, DepsError};
+use rexipe::error::RexipeError;
+use rexipe::git::{compute_build_cmd_hash, compute_tree_hash};
+use rexipe::manifest_gen::render_manifest_lua;
+use rexipe::model::config::{AdapterPreference, UserConfig, UserPluginSpec};
+use rexipe::model::ir::{AdapterKind, ResolvedPlugin};
+use rexipe::model::lockfile::{LockedPlugin, Lockfile};
+use rexipe::model::source::{PluginId, PluginSource, SourceError, VersionSpec};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+fn dummy_spec(source: &str, adapter: AdapterPreference) -> UserPluginSpec {
+    UserPluginSpec {
+        source: source.parse().unwrap(),
+        version: None,
+        adapter,
+        enabled: true,
+        pin: false,
+        os: None,
+        main: None,
+        config: None,
+        build: None,
+        deps: Vec::new(),
+        opts: toml::Value::Table(toml::map::Map::new()),
+    }
+}
+
+fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
+    ResolvedPlugin {
+        id: PluginId::new(id).unwrap(),
+        adapter: AdapterKind::Raw,
+        lua_paths: vec![PathBuf::from(format!("/tmp/{id}"))],
+        entry: Some(id.to_string()),
+        module_prefixes: vec![id.to_string()],
+        opts: toml::Value::Table(toml::map::Map::new()),
+        config_file: None,
+        plugin_dir: PathBuf::from(format!("/tmp/{id}")),
+        data_dir: PathBuf::from(format!("/tmp/data/{id}")),
+        event_script: None,
+        build_cmd: None,
+        required_bins: Vec::new(),
+        deps: deps.iter().map(|d| PluginId::new(*d).unwrap()).collect(),
+        ready: true,
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .status()
+        .expect("git must be installed");
+    assert!(status.success(), "git {:?} failed", args);
+}
+
+fn init_local_git_repo(dir: &Path) {
+    run_git(dir, &["init", "-b", "main"]);
+    run_git(dir, &["config", "user.name", "Test"]);
+    run_git(dir, &["config", "user.email", "test@example.com"]);
+}
+
+#[test]
+fn plugin_id_and_source_boundary_validation() {
+    assert!(PluginId::new("smart-splits_2.0").is_ok());
+    assert!(matches!(
+        PluginId::new(""),
+        Err(SourceError::InvalidPluginId(_))
+    ));
+    assert!(matches!(
+        PluginId::new("BadUpper"),
+        Err(SourceError::InvalidPluginId(_))
+    ));
+    assert!(matches!(
+        PluginId::new("-leading-dash"),
+        Err(SourceError::InvalidPluginId(_))
+    ));
+
+    let gh: PluginSource = "github:alice/rex-pack@panes/picker".parse().unwrap();
+    assert_eq!(
+        gh,
+        PluginSource::GitHub {
+            owner: "alice".to_string(),
+            repo: "rex-pack".to_string(),
+            subdir: Some("panes/picker".to_string()),
+        }
+    );
+
+    assert!(matches!(
+        "github:alice/rex-pack@../escape".parse::<PluginSource>(),
+        Err(SourceError::InvalidSubdir(_))
+    ));
+    assert!(matches!(
+        "ftp:example.com/repo".parse::<PluginSource>(),
+        Err(SourceError::InvalidSourceFormat(_))
+    ));
+    assert!(matches!(
+        "github:only-owner".parse::<PluginSource>(),
+        Err(SourceError::InvalidSourceFormat(_))
+    ));
+}
+
+#[test]
+fn lockfile_round_trip_and_build_gating() {
+    let build_hash = compute_build_cmd_hash(Some("make release"));
+    let other_hash = compute_build_cmd_hash(Some("make evil"));
+
+    let mut locked = LockedPlugin {
+        id: PluginId::new("fast-tool").unwrap(),
+        source: "github:alice/fast-tool".parse().unwrap(),
+        subdir: String::new(),
+        adapter: AdapterKind::Native,
+        resolved_version: "1.0.0".to_string(),
+        rev: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        tree_hash: "sha256:1234".to_string(),
+        build_cmd_hash: build_hash.clone(),
+        built_rev: String::new(),
+    };
+
+    assert!(locked.needs_build(&build_hash));
+    assert!(!locked.is_ready(&build_hash));
+
+    locked.built_rev = locked.rev.clone();
+    assert!(locked.is_ready(&build_hash));
+    assert!(!locked.is_ready(&other_hash));
+
+    let mut lockfile = Lockfile::default();
+    lockfile.upsert(locked.clone());
+    let serialized = lockfile.to_toml_string().unwrap();
+    let parsed = Lockfile::parse_toml(&serialized).unwrap();
+    assert_eq!(parsed.find(&locked.id), Some(&locked));
+}
+
+#[test]
+fn adapter_registry_resolves_all_four_tiers_and_respects_overrides() {
+    let registry = AdapterRegistry::default();
+    let data = TempDir::new().unwrap();
+    let cfg_dir = TempDir::new().unwrap();
+
+    let native_dir = TempDir::new().unwrap();
+    fs::create_dir_all(native_dir.path().join("src")).unwrap();
+    fs::write(native_dir.path().join("src/init.lua"), "return {}").unwrap();
+    fs::write(
+        native_dir.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"demo\"\n[lua]\nentry = \"src/init.lua\"\npaths = [\"src\"]\n[requires]\nbins = [\"fzf\"]\n",
+    )
+    .unwrap();
+
+    let res = registry
+        .resolve(
+            &PluginId::new("demo").unwrap(),
+            &dummy_spec("path:./demo", AdapterPreference::Auto),
+            native_dir.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(res.adapter, AdapterKind::Native);
+    assert_eq!(res.entry.as_deref(), Some("init"));
+    assert_eq!(res.required_bins, vec!["fzf"]);
+
+    let amber_dir = TempDir::new().unwrap();
+    fs::create_dir_all(amber_dir.path().join("rex/lua/my-mod")).unwrap();
+    fs::create_dir_all(amber_dir.path().join("lua/fallback-mod")).unwrap();
+    fs::write(amber_dir.path().join("rex/lua/my-mod/init.lua"), "return {}").unwrap();
+    fs::write(
+        amber_dir.path().join("lua/fallback-mod/init.lua"),
+        "return {}",
+    )
+    .unwrap();
+
+    let amber_res = registry
+        .resolve(
+            &PluginId::new("my-mod").unwrap(),
+            &dummy_spec("github:alice/my-mod", AdapterPreference::Auto),
+            amber_dir.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(amber_res.adapter, AdapterKind::Amber);
+    assert_eq!(amber_res.lua_paths, vec![amber_dir.path().join("rex/lua")]);
+    assert_eq!(amber_res.entry.as_deref(), Some("my-mod"));
+
+    let raw_dir = TempDir::new().unwrap();
+    fs::write(raw_dir.path().join("init.lua"), "return function() end").unwrap();
+    let raw_res = registry
+        .resolve(
+            &PluginId::new("raw-one").unwrap(),
+            &dummy_spec("github:alice/raw-one", AdapterPreference::Auto),
+            raw_dir.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(raw_res.adapter, AdapterKind::Raw);
+    assert_eq!(raw_res.entry.as_deref(), Some("init"));
+
+    let script_dir = TempDir::new().unwrap();
+    fs::create_dir_all(script_dir.path().join("bin")).unwrap();
+    let script_res = registry
+        .resolve(
+            &PluginId::new("tool-only").unwrap(),
+            &dummy_spec("github:alice/tool-only", AdapterPreference::Auto),
+            script_dir.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(script_res.adapter, AdapterKind::Script);
+    assert!(script_res.entry.is_none());
+
+    let err = registry
+        .resolve(
+            &PluginId::new("raw-one").unwrap(),
+            &dummy_spec("github:alice/raw-one", AdapterPreference::Native),
+            raw_dir.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, AdapterError::Io { .. }));
+}
+
+#[test]
+fn manifest_lua_rendering_is_deterministic_and_escapes_correctly() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("init.lua"), "return {}").unwrap();
+
+    let mut spec = dummy_spec("path:./p", AdapterPreference::Auto);
+    let mut table = toml::map::Map::new();
+    table.insert("end".to_string(), toml::Value::Boolean(true));
+    table.insert(
+        "quote".to_string(),
+        toml::Value::String("a\"b\\c\nd".to_string()),
+    );
+    table.insert("ratio".to_string(), toml::Value::Integer(70));
+    spec.opts = toml::Value::Table(table);
+
+    let registry = AdapterRegistry::default();
+    let resolved = registry
+        .resolve(
+            &PluginId::new("p").unwrap(),
+            &spec,
+            dir.path(),
+            dir.path(),
+            dir.path(),
+        )
+        .unwrap();
+
+    let lua1 = render_manifest_lua(&[resolved.clone()]);
+    let lua2 = render_manifest_lua(&[resolved]);
+    assert_eq!(lua1, lua2);
+    assert!(lua1.contains("[\"end\"] = true,"));
+    assert!(lua1.contains("quote = \"a\\\"b\\\\c\\nd\","));
+    assert!(lua1.contains("ratio = 70,"));
+}
+
+#[test]
+fn tree_hash_is_deterministic_and_excludes_git_dir() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(dir.path().join("a.lua"), "return 1\n").unwrap();
+
+    let h1 = compute_tree_hash(dir.path()).unwrap();
+    fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
+    let h2 = compute_tree_hash(dir.path()).unwrap();
+    assert_eq!(h1, h2);
+
+    fs::write(dir.path().join("a.lua"), "return 2\n").unwrap();
+    let h3 = compute_tree_hash(dir.path()).unwrap();
+    assert_ne!(h1, h3);
+}
+
+#[test]
+fn toml_edit_preserves_comments_on_add_and_remove() {
+    let initial = "# Top comment\nschema = 1\n\n# Plugins section\n[plugins]\n";
+    let id = PluginId::new("demo").unwrap();
+    let src: PluginSource = "github:alice/demo".parse().unwrap();
+    let ver = VersionSpec::parse("^1.0").unwrap();
+
+    let added = add_plugin_to_toml(initial, &id, &src, Some(&ver)).unwrap();
+    assert!(added.contains("# Top comment"));
+    assert!(added.contains("# Plugins section"));
+    assert!(UserConfig::parse_toml(&added).unwrap().plugins.contains_key(&id));
+
+    let removed = remove_plugin_from_toml(&added, &id).unwrap();
+    assert!(removed.contains("# Top comment"));
+    assert!(!UserConfig::parse_toml(&removed).unwrap().plugins.contains_key(&id));
+}
+
+#[test]
+fn sync_locked_never_writes_config_or_lockfile_on_missing_lock() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("plugins.toml");
+    let lock_path = tmp.path().join("plugins.lock");
+    let data_dir = tmp.path().join("data");
+
+    fs::write(
+        &cfg_path,
+        "schema = 1\n[plugins.remote]\nsource = \"github:alice/remote\"\n",
+    )
+    .unwrap();
+
+    let paths = RuntimePaths {
+        config_path: cfg_path,
+        lockfile_path: lock_path.clone(),
+        data_dir,
+    };
+
+    let err = cmd_sync(&paths, true, true).unwrap_err();
+    assert!(matches!(err, RexipeError::Drift(_)));
+    assert_eq!(err.exit_code(), 3);
+    assert!(!lock_path.exists());
+}
+
+#[test]
+fn e2e_local_git_sync_locked_and_semver_update() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::create_dir_all(upstream.path().join("src/hello")).unwrap();
+    fs::write(
+        upstream.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"hello\"\n[lua]\nentry = \"src/hello/init.lua\"\npaths = [\"src\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        upstream.path().join("src/hello/init.lua"),
+        "return { setup = function() end }\n",
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "v0.1.0"]);
+    run_git(upstream.path(), &["tag", "v0.1.0"]);
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let data_dir = work.path().join("data");
+
+    let repo_url = format!("git:{}", upstream.path().display());
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.hello]\nsource = \"{repo_url}\"\nversion = \"^0.1.0\"\n"
+        ),
+    )
+    .unwrap();
+
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: data_dir.clone(),
+    };
+
+    let sync1 = cmd_sync(&paths, false, true).unwrap();
+    assert_eq!(sync1.synced, vec!["hello"]);
+    assert!(lock_path.is_file());
+    assert!(paths.manifest_path().is_file());
+    assert!(paths.loader_path().is_file());
+
+    let lock1 = load_lockfile(&lock_path).unwrap().unwrap();
+    let entry1 = lock1.find(&PluginId::new("hello").unwrap()).unwrap();
+    assert_eq!(entry1.resolved_version, "0.1.0");
+
+    // --locked passes when clean and unchanged
+    cmd_sync(&paths, true, true).unwrap();
+
+    // Publish v0.1.5 and v0.2.0 upstream; ^0.1.0 should land on v0.1.5
+    fs::write(
+        upstream.path().join("src/hello/init.lua"),
+        "return { setup = function() return '0.1.5' end }\n",
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "release 0.1.5"]);
+    run_git(upstream.path(), &["tag", "v0.1.5"]);
+
+    fs::write(
+        upstream.path().join("src/hello/init.lua"),
+        "return { setup = function() return '0.2.0' end }\n",
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "breaking 0.2.0"]);
+    run_git(upstream.path(), &["tag", "v0.2.0"]);
+
+    let upd = cmd_update(&paths, None, true).unwrap();
+    assert_eq!(upd.updated.len(), 1);
+    assert!(upd.updated[0].changed);
+    assert_eq!(upd.updated[0].resolved_version, "0.1.5");
+
+    // Pinning skips subsequent updates
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.hello]\nsource = \"{repo_url}\"\nversion = \"^0.2.0\"\npin = true\n"
+        ),
+    )
+    .unwrap();
+    let upd_pinned = cmd_update(&paths, None, true).unwrap();
+    assert!(upd_pinned.updated.is_empty());
+    assert_eq!(upd_pinned.skipped_pinned, vec!["hello"]);
+}
+
+#[test]
+fn e2e_build_safety_gate_and_manifest_readiness() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::create_dir_all(upstream.path().join("src/builder")).unwrap();
+    fs::write(
+        upstream.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"builder\"\n[lua]\nentry = \"src/builder/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"touch \\\"$REXIPE_DATA_DIR/built.marker\\\"\"\n",
+    )
+    .unwrap();
+    fs::write(
+        upstream.path().join("src/builder/init.lua"),
+        "return { setup = function() end }\n",
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "init builder"]);
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let data_dir = work.path().join("data");
+
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.builder]\nsource = \"git:{}\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+
+    let paths = RuntimePaths {
+        config_path: cfg_path,
+        lockfile_path: lock_path,
+        data_dir,
+    };
+
+    cmd_sync(&paths, false, true).unwrap();
+    let manifest_before = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(!manifest_before.contains("id = \"builder\""));
+
+    // Build without --yes is blocked with exit code 3
+    let err = cmd_build(&paths, None, false, false, true).unwrap_err();
+    assert!(matches!(err, RexipeError::Drift(_)));
+    assert_eq!(err.exit_code(), 3);
+
+    // Build with --yes runs and marks plugin ready in manifest.lua
+    let report = cmd_build(&paths, None, true, false, true).unwrap();
+    assert_eq!(report.built.len(), 1);
+    let marker = paths
+        .plugin_data_dir(&PluginId::new("builder").unwrap())
+        .join("built.marker");
+    assert!(marker.is_file());
+    let manifest_after = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest_after.contains("id = \"builder\""));
+
+    // Second build is idempotent and skips already-built commit
+    let report2 = cmd_build(&paths, None, true, false, true).unwrap();
+    assert!(report2.built.is_empty());
+    assert_eq!(report2.skipped, vec!["builder"]);
+}
+
+#[test]
+fn deps_topological_sort_orders_diamond_graph_deterministically() {
+    let plugins = vec![
+        dummy_resolved("app", &["ui", "net"]),
+        dummy_resolved("ui", &["core"]),
+        dummy_resolved("net", &["core"]),
+        dummy_resolved("core", &[]),
+    ];
+
+    let sorted = sort_resolved_plugins(plugins, &BTreeSet::new()).unwrap();
+    let order: Vec<&str> = sorted.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(order, vec!["core", "net", "ui", "app"]);
+
+    let lua = render_manifest_lua(&sorted);
+    let pos_core = lua.find("id = \"core\"").unwrap();
+    let pos_net = lua.find("id = \"net\"").unwrap();
+    let pos_ui = lua.find("id = \"ui\"").unwrap();
+    let pos_app = lua.find("id = \"app\"").unwrap();
+    assert!(pos_core < pos_net);
+    assert!(pos_net < pos_ui);
+    assert!(pos_ui < pos_app);
+}
+
+#[test]
+fn deps_detects_cycles_and_self_dependency() {
+    let cyclic = vec![
+        dummy_resolved("a", &["b"]),
+        dummy_resolved("b", &["c"]),
+        dummy_resolved("c", &["a"]),
+    ];
+
+    let err = sort_resolved_plugins(cyclic, &BTreeSet::new()).unwrap_err();
+    match &err {
+        DepsError::CycleDetected { cycle } => {
+            assert_eq!(cycle.first(), cycle.last());
+            assert_eq!(cycle.len(), 4);
+        }
+        other => panic!("expected CycleDetected, got {other:?}"),
+    }
+    assert_eq!(RexipeError::from(err).exit_code(), 3);
+
+    let self_dep = vec![dummy_resolved("solo", &["solo"])];
+    let self_err = sort_resolved_plugins(self_dep, &BTreeSet::new()).unwrap_err();
+    assert_eq!(
+        self_err,
+        DepsError::CycleDetected {
+            cycle: vec![
+                PluginId::new("solo").unwrap(),
+                PluginId::new("solo").unwrap(),
+            ],
+        }
+    );
+    assert_eq!(RexipeError::from(self_err).exit_code(), 3);
+}
+
+#[test]
+fn deps_distinguishes_missing_and_disabled_dependencies() {
+    let missing_err = sort_resolved_plugins(
+        vec![dummy_resolved("app", &["ghost"])],
+        &BTreeSet::new(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        missing_err,
+        DepsError::MissingDependency {
+            plugin: PluginId::new("app").unwrap(),
+            dependency: PluginId::new("ghost").unwrap(),
+        }
+    );
+    assert_eq!(RexipeError::from(missing_err).exit_code(), 3);
+
+    let mut disabled = BTreeSet::new();
+    disabled.insert(PluginId::new("off").unwrap());
+    let disabled_err =
+        sort_resolved_plugins(vec![dummy_resolved("app", &["off"])], &disabled).unwrap_err();
+    assert_eq!(
+        disabled_err,
+        DepsError::DisabledDependency {
+            plugin: PluginId::new("app").unwrap(),
+            dependency: PluginId::new("off").unwrap(),
+        }
+    );
+    assert_eq!(RexipeError::from(disabled_err).exit_code(), 3);
+}
+
+#[test]
+fn e2e_sync_merges_manifest_and_user_deps_into_manifest_load_order() {
+    let work = TempDir::new().unwrap();
+
+    let base_dir = work.path().join("z-base");
+    fs::create_dir_all(&base_dir).unwrap();
+    fs::write(base_dir.join("init.lua"), "return {}\n").unwrap();
+
+    let middle_dir = work.path().join("m-middle");
+    fs::create_dir_all(&middle_dir).unwrap();
+    fs::write(middle_dir.join("init.lua"), "return {}\n").unwrap();
+
+    let consumer_dir = work.path().join("a-consumer");
+    fs::create_dir_all(consumer_dir.join("src")).unwrap();
+    fs::write(consumer_dir.join("src/init.lua"), "return {}\n").unwrap();
+    fs::write(
+        consumer_dir.join("rex-plugin.toml"),
+        "schema = 1\nname = \"a-consumer\"\n[lua]\nentry = \"src/init.lua\"\npaths = [\"src\"]\n[requires]\nplugins = [\"z-base\"]\n",
+    )
+    .unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let data_dir = work.path().join("data");
+
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n\
+             [plugins.a-consumer]\n\
+             source = \"path:{}\"\n\
+             deps = [\"m-middle\"]\n\
+             [plugins.m-middle]\n\
+             source = \"path:{}\"\n\
+             deps = [\"z-base\"]\n\
+             [plugins.z-base]\n\
+             source = \"path:{}\"\n",
+            consumer_dir.display(),
+            middle_dir.display(),
+            base_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let paths = RuntimePaths {
+        config_path: cfg_path,
+        lockfile_path: lock_path,
+        data_dir,
+    };
+
+    cmd_sync(&paths, false, true).unwrap();
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+
+    let pos_base = manifest.find("id = \"z-base\"").unwrap();
+    let pos_middle = manifest.find("id = \"m-middle\"").unwrap();
+    let pos_consumer = manifest.find("id = \"a-consumer\"").unwrap();
+    assert!(pos_base < pos_middle);
+    assert!(pos_middle < pos_consumer);
+}
+
+#[test]
+fn sync_emits_ui_lua_and_runtime_meta_with_readonly_detection() {
+    let work = TempDir::new().unwrap();
+    let plugin_dir = work.path().join("demo");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(plugin_dir.join("init.lua"), "return {}\n").unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let data_dir = work.path().join("data");
+
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[settings]\nui_actions = false\n[plugins.demo]\nsource = \"path:{}\"\n",
+            plugin_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: data_dir.clone(),
+    };
+
+    cmd_sync(&paths, false, true).unwrap();
+    assert!(paths.ui_path().is_file());
+    let ui_src = fs::read_to_string(paths.ui_path()).unwrap();
+    assert!(ui_src.contains("name = \"rexipe_manage\""));
+
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest.contains("runtime = {"));
+    assert!(manifest.contains("rexipe_bin ="));
+    assert!(manifest.contains("ui_actions = false,"));
+    assert!(manifest.contains("config_readonly = false,"));
+
+    #[cfg(unix)]
+    {
+        let target_cfg = work.path().join("nix-store-plugins.toml");
+        fs::write(
+            &target_cfg,
+            format!(
+                "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\n",
+                plugin_dir.display()
+            ),
+        )
+        .unwrap();
+        let link_cfg = work.path().join("linked-plugins.toml");
+        std::os::unix::fs::symlink(&target_cfg, &link_cfg).unwrap();
+
+        let linked_paths = RuntimePaths {
+            config_path: link_cfg,
+            lockfile_path: lock_path,
+            data_dir,
+        };
+        cmd_sync(&linked_paths, false, true).unwrap();
+        let linked_manifest = fs::read_to_string(linked_paths.manifest_path()).unwrap();
+        assert!(linked_manifest.contains("ui_actions = true,"));
+        assert!(linked_manifest.contains("config_readonly = true,"));
+    }
+}
+
+#[test]
+fn cmd_list_returns_enriched_ui_metadata_for_picker() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::create_dir_all(upstream.path().join("src/app")).unwrap();
+    fs::write(
+        upstream.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[requires]\nplugins = [\"base\"]\n[build]\ncmd = \"echo build\"\n",
+    )
+    .unwrap();
+    fs::write(upstream.path().join("src/app/init.lua"), "return {}\n").unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "v1.0.0"]);
+    run_git(upstream.path(), &["tag", "v1.0.0"]);
+
+    let work = TempDir::new().unwrap();
+    let base_dir = work.path().join("base");
+    fs::create_dir_all(&base_dir).unwrap();
+    fs::write(base_dir.join("init.lua"), "return {}\n").unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let data_dir = work.path().join("data");
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.base]\nsource = \"path:{}\"\n[plugins.app]\nsource = \"git:{}\"\nversion = \"^1.0.0\"\n",
+            base_dir.display(),
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+
+    let paths = RuntimePaths {
+        config_path: cfg_path,
+        lockfile_path: lock_path,
+        data_dir,
+    };
+
+    cmd_sync(&paths, false, true).unwrap();
+    let items = cmd_list(&paths).unwrap();
+    let app = items.iter().find(|i| i.id == "app").unwrap();
+    assert!(app.installed);
+    assert!(app.needs_build);
+    assert_eq!(app.adapter.as_deref(), Some("native"));
+    assert_eq!(app.locked_version.as_deref(), Some("1.0.0"));
+    assert!(app.locked_rev.is_some());
+    assert_eq!(app.deps, vec!["base"]);
+    assert!(app.plugin_dir.is_dir());
+}

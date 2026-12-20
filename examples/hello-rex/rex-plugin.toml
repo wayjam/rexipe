@@ -1,0 +1,8 @@
+schema = 1
+name = "hello-rex"
+version = "0.1.0"
+rex_api = ">=24"
+
+[lua]
+entry = "src/hello_rex/init.lua"
+paths = ["src"]

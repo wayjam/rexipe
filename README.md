@@ -1,0 +1,104 @@
+# rexipe
+
+`rexipe` is a Rust CLI plugin manager for Superlogical Rex. It separates offline package operations from Rex's Lua 5.1 configuration load so `rex config check` and `rex config reload` never touch the network or spawn subprocesses.
+
+## How it works
+
+1. Declare plugins in `~/.config/rex/plugins.toml`.
+2. Run `rexipe sync` to fetch Git repositories, resolve adapters, verify `plugins.lock`, and generate `manifest.lua` plus `loader.lua` under `$XDG_DATA_HOME/rex/rexipe`.
+3. Load the generated loader from `~/.config/rex/init.lua`:
+
+```lua
+local pm = dofile(os.getenv("HOME") .. "/.local/share/rex/rexipe/loader.lua")
+pm.load()
+```
+
+## Quick start
+
+Build from source:
+
+```sh
+cargo build --release
+```
+
+On macOS with Nix clang or a global `RUSTFLAGS` that sets `-fuse-ld=lld`, override the linker when building:
+
+```sh
+RUSTFLAGS="" CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc cargo test
+```
+
+Create `~/.config/rex/plugins.toml`:
+
+```toml
+schema = 1
+
+[plugins.smart-splits]
+source = "github:rawnly/smart-splits-backend-rex"
+version = "^0.2"
+opts = { resize_amount = 3 }
+
+[plugins.hello-rex]
+source = "path:~/Code/rexipe/examples/hello-rex"
+opts = { greeting = "Welcome to Rex!" }
+```
+
+Sync plugins and reload Rex:
+
+```sh
+rexipe sync
+```
+
+## Nix Home Manager and read-only dotfiles
+
+`rexipe` separates read-only configuration (`plugins.toml` and `plugins.lock`) from writable runtime state (`$XDG_DATA_HOME/rex/rexipe`).
+
+Update the lockfile inside your dotfiles or flake repository:
+
+```sh
+rexipe lock --config ./rex/plugins.toml --lockfile ./rex/plugins.lock
+```
+
+Link both files into `~/.config/rex/` with Home Manager, then run `sync --locked` in your activation script or shell:
+
+```sh
+rexipe sync --locked
+```
+
+Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Missing lock entries or `tree_hash` drift exit with code 3.
+
+## Commands
+
+| Command | Purpose |
+| :--- | :--- |
+| `rexipe sync [--locked] [--no-reload]` | Clone missing plugins, verify lockfile, write `manifest.lua` and `loader.lua`, reload Rex |
+| `rexipe lock` | Resolve missing lock entries into `plugins.lock` without reloading Rex |
+| `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, skip `pin = true` plugins |
+| `rexipe build [id] [--yes] [--force]` | Run gated plugin build commands and record `built_rev` plus `build_cmd_hash` |
+| `rexipe add <source> [--id <id>] [--version <ver>]` | Add a plugin to `plugins.toml` (preserving comments) and sync |
+| `rexipe remove <id>` | Remove a plugin from `plugins.toml` and `plugins.lock`, then sync |
+| `rexipe list` | Print declared plugins, enabled state, and locked revision |
+| `rexipe doctor` | Check config, Git, Rex binary, checkout presence, and `requires.bins` |
+| `rexipe clean [--lock] [--dry-run]` | Remove undeclared plugin directories and optional stale lock entries |
+
+Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.
+
+## Adapters
+
+`rexipe` normalizes external plugin ecosystems into one internal representation via an ordered adapter chain:
+
+1. `native` reads `rex-plugin.toml` and calls `M.setup(ctx, opts)` plus optional `M.teardown(ctx)`.
+2. `amber` detects `rex/lua/<mod>/init.lua` or `lua/<mod>/init.lua` and calls `M.setup(opts, ctx)`.
+3. `raw` loads root `init.lua` or a configured `main` module.
+4. `script` manages buildable or `bin/` repositories with no Lua module entry.
+
+## Rex Command Palette UI
+
+When `pm.load()` runs inside Rex, `loader.lua` automatically loads `ui.lua` and registers native `rex.action` commands under the `Plugins` category in the Command Palette:
+
+- `rexipe_manage` (`Plugins: Manage...`) opens an interactive `rex.ui.pick` overview of all declared plugins and quick actions.
+- `rexipe_sync` (`Plugins: Sync`), `rexipe_doctor` (`Plugins: Doctor`), and `rexipe_build` (`Plugins: Build...`) run directly from the palette.
+- `rexipe_add` (`Plugins: Install...`), `rexipe_update` (`Plugins: Update...`), and `rexipe_remove` (`Plugins: Remove...`) are registered when `plugins.toml` is writable, and automatically hidden when `plugins.toml` is a symlink or read-only file (such as Nix Home Manager).
+
+Long-running operations (`sync`, `update`, `build`, `add`, `remove`) open in a Rex floating terminal layer (`rex.session.new_layer`) so they never hit Rex's 30-second action timeout or `rex config reload` conflicts. Set `ui_actions = false` under `[settings]` in `plugins.toml` to disable UI action registration.
+
+See `docs/SPEC.md` for full schemas and exit codes.

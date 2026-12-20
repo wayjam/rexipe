@@ -1,0 +1,104 @@
+# rexipe v1 specification
+
+This document defines the four data contracts and CLI guarantees implemented in `rexipe`.
+
+## 1. User configuration (`plugins.toml`)
+
+Default path is `$XDG_CONFIG_HOME/rex/plugins.toml` (fallback `~/.config/rex/plugins.toml`).
+
+```toml
+schema = 1
+
+[settings]
+data_dir = "~/.local/share/rex/rexipe"
+lockfile = "~/.config/rex/plugins.lock"
+auto_reload = true
+ui_actions = true
+
+[plugins.<id>]
+source = "github:<owner>/<repo>[@<subdir>]"
+version = "^1.0.0"
+adapter = "auto"
+enabled = true
+pin = false
+os = ["macos", "linux"]
+main = "optional_module"
+config = "hooks/optional.lua"
+build = "optional shell override"
+deps = ["base-plugin"]
+opts = {}
+```
+
+Validation rules:
+- `<id>` must start with ASCII lowercase alphanumeric and contain only `[a-z0-9._-]`.
+- `source` accepts `github:<owner>/<repo>[@<subdir>]`, `git:<url>[@<subdir>]`, or `path:<dir>`.
+- `@<subdir>` rejects `..`, absolute paths, and empty segments.
+- `path:` sources never enter `plugins.lock` and never execute `build`.
+
+## 2. Lockfile (`plugins.lock`)
+
+```toml
+schema = 1
+
+[[plugin]]
+id = "smart-splits"
+source = "github:rawnly/smart-splits-backend-rex"
+subdir = ""
+adapter = "amber"
+resolved_version = "0.2.4"
+rev = "a1b2c3d4e5f6789012345678901234567890abcd"
+tree_hash = "sha256:..."
+build_cmd_hash = ""
+built_rev = ""
+```
+
+Invariants:
+- `tree_hash` hashes sorted relative paths and file contents while excluding `.git`.
+- `build_cmd_hash` hashes the trimmed build command string with SHA-256.
+- A plugin with a build command is ready only when `built_rev == rev` and `build_cmd_hash` matches the current command hash.
+- Unbuilt plugins are omitted from `manifest.lua` until `rexipe build --yes` succeeds.
+
+## 3. Native plugin manifest (`rex-plugin.toml`)
+
+```toml
+schema = 1
+name = "hello-rex"
+version = "0.1.0"
+rex_api = ">=24"
+
+[lua]
+entry = "src/hello_rex/init.lua"
+paths = ["src"]
+
+[events]
+entry = "events/main.lua"
+
+[requires]
+bins = ["fzf", "jq"]
+plugins = ["base-plugin"]
+
+[build]
+cmd = "make release"
+```
+
+Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.teardown(ctx)`. The `ctx` table provides `id`, `adapter`, `plugin_dir`, `data_dir`, and `rex`.
+
+## 4. Runtime loader (`manifest.lua`, `loader.lua`, and `ui.lua`)
+
+`rexipe` writes all three files atomically (temporary file then rename) into `<data_dir>`.
+
+`manifest.lua` includes a `runtime` table with `rexipe_bin`, `config_path`, `lockfile_path`, `data_dir`, `config_readonly`, and `ui_actions`.
+
+`loader.lua` and `ui.lua` guarantee:
+- Pure Lua 5.1 compatibility.
+- Loaded plugin state persists in `_G.__rexipe_loaded_plugins` across `dofile` reloads so `M.teardown()` runs on `rex config reload`.
+- `package.loaded` entries matching `module_prefixes` are cleared before `require`.
+- Each plugin load and `config_file` hook runs inside `pcall`; failures log via `rex.log("error", ...)` without breaking the rest of `init.lua`.
+- When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers Command Palette actions (`rexipe_manage`, `rexipe_sync`, `rexipe_doctor`, `rexipe_build`, plus `rexipe_add`, `rexipe_update`, `rexipe_remove` when `config_readonly` is false), invoking `rex.ui.pick` / `rex.ui.input` directly outside `pcall` and launching long-running commands in `rex.session.new_layer`.
+
+## 5. Exit codes
+
+- `0`: success.
+- `1`: runtime, Git, adapter, or I/O error.
+- `2`: CLI argument parsing error (handled by `clap`).
+- `3`: config validation error, lockfile drift, missing lock entry under `--locked`, unapproved build command, or failing `doctor` check.
