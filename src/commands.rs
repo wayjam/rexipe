@@ -2,8 +2,8 @@ use crate::adapter::AdapterRegistry;
 use crate::config_edit::{add_plugin_to_toml, remove_plugin_from_toml};
 use crate::deps::sort_resolved_plugins;
 use crate::error::RexipeError;
-use crate::git::{compute_build_cmd_hash, compute_tree_hash, GitRunner};
-use crate::manifest_gen::{render_manifest_lua_with_meta, ManifestRuntimeMeta};
+use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
+use crate::manifest_gen::{escape_lua_string, render_manifest_lua_with_meta, ManifestRuntimeMeta};
 use crate::model::config::{TargetOs, UserConfig, UserPluginSpec};
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
@@ -193,6 +193,7 @@ fn write_runtime_files(
         data_dir: paths.data_dir.clone(),
         config_readonly: is_config_readonly(&paths.config_path),
         ui_actions: cfg.settings.ui_actions,
+        strict: cfg.settings.strict,
     };
     let manifest_lua = render_manifest_lua_with_meta(&sorted, Some(&meta));
     write_file_atomic(&paths.manifest_path(), &manifest_lua)?;
@@ -307,10 +308,7 @@ pub fn cmd_sync(
         if !spec.source.is_local() {
             let repo_dir = paths.store_dir().join(id.as_str());
             let rev = GitRunner::rev_parse_head(&repo_dir)?;
-            let tree_hash = compute_tree_hash(&root).map_err(|source| RexipeError::Io {
-                path: root.clone(),
-                source,
-            })?;
+            let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
 
             if let Some(entry) = lockfile.find(id) {
                 if locked && entry.tree_hash != tree_hash {
@@ -484,10 +482,7 @@ pub fn cmd_update(
         let root = resolve_plugin_root(paths, id, spec);
         let mut resolved = registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
         let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-        let tree_hash = compute_tree_hash(&root).map_err(|source| RexipeError::Io {
-            path: root.clone(),
-            source,
-        })?;
+        let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
 
         let built_rev = if build_hash.is_empty() {
             new_rev.clone()
@@ -725,6 +720,7 @@ pub fn cmd_add(
     source_raw: &str,
     id_override: Option<&str>,
     version_raw: Option<&str>,
+    build_raw: Option<&str>,
     no_reload: bool,
 ) -> Result<SyncReport, RexipeError> {
     let source: PluginSource = source_raw.parse()?;
@@ -746,9 +742,115 @@ pub fn cmd_add(
         "schema = 1\n".to_string()
     };
 
-    let updated = add_plugin_to_toml(&existing, &id, &source, version.as_ref())?;
+    let updated = add_plugin_to_toml(&existing, &id, &source, version.as_ref(), build_raw)?;
     write_file_atomic(&paths.config_path, &updated)?;
     cmd_sync(paths, false, no_reload)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitLuaStatus {
+    Created,
+    Updated,
+    AlreadyConfigured,
+    ReadonlySkipped,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitReport {
+    pub config_path: PathBuf,
+    pub config_created: bool,
+    pub init_lua_path: PathBuf,
+    pub init_lua_status: InitLuaStatus,
+    pub loader_path: PathBuf,
+    pub snippet: String,
+    pub synced: bool,
+}
+
+const INIT_MARKER_START: &str = "-- >>> rexipe >>>";
+const INIT_MARKER_END: &str = "-- <<< rexipe <<<";
+
+const STARTER_PLUGINS_TOML: &str = "\
+schema = 1
+
+[settings]
+auto_reload = true
+ui_actions = true
+strict = false
+";
+
+fn format_loader_snippet(loader_path: &Path) -> String {
+    let dofile_expr = home_dir()
+        .and_then(|home| loader_path.strip_prefix(&home).ok().map(Path::to_path_buf))
+        .map(|rel| {
+            let normalized = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("os.getenv(\"HOME\") .. {}", escape_lua_string(&format!("/{normalized}")))
+        })
+        .unwrap_or_else(|| escape_lua_string(&loader_path.to_string_lossy()));
+
+    format!(
+        "{INIT_MARKER_START}\nlocal pm = dofile({dofile_expr})\npm.load()\n{INIT_MARKER_END}"
+    )
+}
+
+pub fn cmd_init(paths: &RuntimePaths, no_sync: bool) -> Result<InitReport, RexipeError> {
+    let config_created = if !paths.config_path.exists() {
+        write_file_atomic(&paths.config_path, STARTER_PLUGINS_TOML)?;
+        true
+    } else {
+        false
+    };
+
+    let loader_path = paths.loader_path();
+    let snippet = format_loader_snippet(&loader_path);
+    let init_lua_path = paths.config_dir().join("init.lua");
+
+    let init_lua_status = if is_config_readonly(&init_lua_path) {
+        InitLuaStatus::ReadonlySkipped
+    } else if init_lua_path.exists() {
+        let existing = fs::read_to_string(&init_lua_path).map_err(|source| RexipeError::Io {
+            path: init_lua_path.clone(),
+            source,
+        })?;
+        if existing.contains(INIT_MARKER_START) || existing.contains("rexipe/loader.lua") {
+            InitLuaStatus::AlreadyConfigured
+        } else {
+            let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+                ""
+            } else if existing.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            let updated = format!("{existing}{sep}{snippet}\n");
+            write_file_atomic(&init_lua_path, &updated)?;
+            InitLuaStatus::Updated
+        }
+    } else {
+        write_file_atomic(&init_lua_path, &format!("{snippet}\n"))?;
+        InitLuaStatus::Created
+    };
+
+    let synced = if no_sync {
+        false
+    } else {
+        cmd_sync(paths, false, true)?;
+        true
+    };
+
+    Ok(InitReport {
+        config_path: paths.config_path.clone(),
+        config_created,
+        init_lua_path,
+        init_lua_status,
+        loader_path,
+        snippet,
+        synced,
+    })
 }
 
 pub fn cmd_remove(
@@ -868,7 +970,11 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
     if !git_available {
         issues.push("git executable not found in PATH".to_string());
     }
+    if !rex_available {
+        issues.push("rex executable not found in PATH".to_string());
+    }
 
+    let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
     let mut missing_bins = BTreeSet::new();
     if config_exists {
         match load_user_config(&paths.config_path) {
@@ -894,6 +1000,43 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                                 missing_bins.insert(bin.clone());
                             }
                         }
+
+                        if !spec.source.is_local() {
+                            let build_hash =
+                                compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                            let needs_build = lock
+                                .find(id)
+                                .map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
+                            if needs_build {
+                                issues.push(format!(
+                                    "plugin '{id}' requires build: run 'rexipe build {id} --yes'"
+                                ));
+                            }
+                        }
+
+                        let package_json_path = root.join("package.json");
+                        if package_json_path.is_file() {
+                            if !bin_in_path("node") {
+                                missing_bins.insert("node".to_string());
+                            }
+                            if let Ok(raw) = fs::read_to_string(&package_json_path) {
+                                if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                    let has_deps = pkg
+                                        .get("dependencies")
+                                        .and_then(|d| d.as_object())
+                                        .is_some_and(|m| !m.is_empty());
+                                    if has_deps
+                                        && !root.join("node_modules").is_dir()
+                                        && resolved.build_cmd.is_none()
+                                    {
+                                        issues.push(format!(
+                                            "plugin '{id}' has package.json dependencies without node_modules; set build = \"npm ci\" in plugins.toml and run 'rexipe build {id} --yes'"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
                         resolved_all.push(resolved);
                     }
                 }

@@ -11,6 +11,7 @@ pub struct ManifestRuntimeMeta {
     pub data_dir: PathBuf,
     pub config_readonly: bool,
     pub ui_actions: bool,
+    pub strict: bool,
 }
 
 const LUA51_KEYWORDS: &[&str] = &[
@@ -140,6 +141,7 @@ pub fn render_manifest_lua_with_meta(
         let _ = writeln!(out, "    data_dir = {},", path_to_lua(&m.data_dir));
         let _ = writeln!(out, "    config_readonly = {},", m.config_readonly);
         let _ = writeln!(out, "    ui_actions = {},", m.ui_actions);
+        let _ = writeln!(out, "    strict = {},", m.strict);
         out.push_str("  },\n");
     }
 

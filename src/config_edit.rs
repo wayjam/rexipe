@@ -7,6 +7,7 @@ pub fn add_plugin_to_toml(
     id: &PluginId,
     source: &PluginSource,
     version: Option<&VersionSpec>,
+    build: Option<&str>,
 ) -> Result<String, RexipeError> {
     let mut doc: DocumentMut = raw
         .parse()
@@ -36,6 +37,9 @@ pub fn add_plugin_to_toml(
     entry["source"] = value(source.canonical_string());
     if let Some(ver) = version {
         entry["version"] = value(ver.to_string());
+    }
+    if let Some(cmd) = build.map(str::trim).filter(|c| !c.is_empty()) {
+        entry["build"] = value(cmd);
     }
     plugins.insert(id.as_str(), Item::Table(entry));
 

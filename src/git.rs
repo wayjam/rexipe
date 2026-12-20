@@ -47,6 +47,65 @@ pub fn compute_tree_hash(dir: &Path) -> Result<String, std::io::Error> {
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Hash only Git-tracked files under `repo` (or `repo/subdir`), so untracked or
+/// gitignored build outputs such as `node_modules/` do not trigger lockfile drift.
+pub fn compute_git_tree_hash(repo: &Path, subdir: Option<&str>) -> Result<String, GitError> {
+    let mut args = vec!["ls-files", "-z"];
+    let clean_subdir = subdir
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty());
+    if let Some(sub) = clean_subdir {
+        args.push("--");
+        args.push(sub);
+    }
+
+    let output = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(repo)
+        .args(&args)
+        .output()?;
+    if !output.status.success() {
+        return Err(GitError::CommandFailed {
+            args: args.join(" "),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+
+    let prefix = clean_subdir.map(|s| format!("{s}/"));
+    let root = match clean_subdir {
+        Some(sub) => repo.join(sub),
+        None => repo.to_path_buf(),
+    };
+
+    let mut files = Vec::new();
+    for chunk in output.stdout.split(|b| *b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(chunk).into_owned();
+        let rel = match &prefix {
+            Some(p) => raw.strip_prefix(p).unwrap_or(&raw).to_string(),
+            None => raw,
+        };
+        files.push(rel);
+    }
+    files.sort();
+
+    let mut hasher = Sha256::new();
+    for rel in files {
+        let full_path = root.join(&rel);
+        let bytes = fs::read(&full_path).map_err(|e| GitError::CommandFailed {
+            args: format!("read {}", full_path.display()),
+            stderr: e.to_string(),
+        })?;
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
 fn collect_files(root: &Path, current: &Path, out: &mut Vec<String>) -> Result<(), std::io::Error> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;

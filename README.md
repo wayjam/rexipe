@@ -4,14 +4,26 @@
 
 ## How it works
 
+For non-Nix setups, bootstrap `~/.config/rex/plugins.toml`, `~/.config/rex/init.lua`, and the runtime loader in one command:
+
+```sh
+rexipe init
+```
+
+`rexipe init` creates a starter `plugins.toml` if missing, adds a marked `dofile` block to `init.lua` (preserving existing content and skipping symlinks or read-only files), and runs an initial sync.
+
+Or configure manually:
+
 1. Declare plugins in `~/.config/rex/plugins.toml`.
-2. Run `rexipe sync` to fetch Git repositories, resolve adapters, verify `plugins.lock`, and generate `manifest.lua` plus `loader.lua` under `$XDG_DATA_HOME/rex/rexipe`.
+2. Run `rexipe sync` to fetch Git repositories, resolve adapters, verify `plugins.lock`, and generate `manifest.lua`, `loader.lua`, and `ui.lua` under `$XDG_DATA_HOME/rex/rexipe`.
 3. Load the generated loader from `~/.config/rex/init.lua`:
 
 ```lua
 local pm = dofile(os.getenv("HOME") .. "/.local/share/rex/rexipe/loader.lua")
 pm.load()
 ```
+
+Set `strict = true` under `[settings]` in `plugins.toml` (or call `pm.load(nil, { strict = true })`) to make `rex config check` and `rex config reload` fail loudly when any plugin, `config_file`, or `ui.lua` fails to load.
 
 ## Quick start
 
@@ -70,14 +82,15 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 
 | Command | Purpose |
 | :--- | :--- |
-| `rexipe sync [--locked] [--no-reload]` | Clone missing plugins, verify lockfile, write `manifest.lua` and `loader.lua`, reload Rex |
+| `rexipe init [--no-sync]` | Create starter `plugins.toml`, add the marked loader block to `init.lua` (unless read-only), and run initial sync |
+| `rexipe sync [--locked] [--no-reload]` | Clone missing plugins, verify lockfile, write `manifest.lua`, `loader.lua`, and `ui.lua`, reload Rex |
 | `rexipe lock` | Resolve missing lock entries into `plugins.lock` without reloading Rex |
 | `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, skip `pin = true` plugins |
-| `rexipe build [id] [--yes] [--force]` | Run gated plugin build commands and record `built_rev` plus `build_cmd_hash` |
-| `rexipe add <source> [--id <id>] [--version <ver>]` | Add a plugin to `plugins.toml` (preserving comments) and sync |
+| `rexipe build [id] [--yes] [--force]` | Run gated plugin build commands (including user `build` overrides such as `npm ci`) and record `built_rev` plus `build_cmd_hash` |
+| `rexipe add <source> [--id <id>] [--version <ver>] [--build <cmd>]` | Add a plugin to `plugins.toml` (preserving comments) and sync |
 | `rexipe remove <id>` | Remove a plugin from `plugins.toml` and `plugins.lock`, then sync |
 | `rexipe list` | Print declared plugins, enabled state, and locked revision |
-| `rexipe doctor` | Check config, Git, Rex binary, checkout presence, and `requires.bins` |
+| `rexipe doctor` | Check config, Git, Rex binary, checkout presence, pending builds, `package.json` deps, and `requires.bins` |
 | `rexipe clean [--lock] [--dry-run]` | Remove undeclared plugin directories and optional stale lock entries |
 
 Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.

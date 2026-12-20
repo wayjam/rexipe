@@ -14,6 +14,7 @@ data_dir = "~/.local/share/rex/rexipe"
 lockfile = "~/.config/rex/plugins.lock"
 auto_reload = true
 ui_actions = true
+strict = false
 
 [plugins.<id>]
 source = "github:<owner>/<repo>[@<subdir>]"
@@ -53,7 +54,7 @@ built_rev = ""
 ```
 
 Invariants:
-- `tree_hash` hashes sorted relative paths and file contents while excluding `.git`.
+- `tree_hash` hashes sorted Git-tracked relative paths and file contents (via `git ls-files -z`), so untracked or gitignored build artifacts such as `node_modules/` created by `build = "npm ci"` do not trigger drift under `--locked`.
 - `build_cmd_hash` hashes the trimmed build command string with SHA-256.
 - A plugin with a build command is ready only when `built_rev == rev` and `build_cmd_hash` matches the current command hash.
 - Unbuilt plugins are omitted from `manifest.lua` until `rexipe build --yes` succeeds.
@@ -87,13 +88,15 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 
 `rexipe` writes all three files atomically (temporary file then rename) into `<data_dir>`.
 
-`manifest.lua` includes a `runtime` table with `rexipe_bin`, `config_path`, `lockfile_path`, `data_dir`, `config_readonly`, and `ui_actions`.
+`manifest.lua` includes a `runtime` table with `rexipe_bin`, `config_path`, `lockfile_path`, `data_dir`, `config_readonly`, `ui_actions`, and `strict`.
 
 `loader.lua` and `ui.lua` guarantee:
 - Pure Lua 5.1 compatibility.
+- `script_dir()` handles both `@<path>` and Rex Lua VM paths without a leading `@`.
 - Loaded plugin state persists in `_G.__rexipe_loaded_plugins` across `dofile` reloads so `M.teardown()` runs on `rex config reload`.
 - `package.loaded` entries matching `module_prefixes` are cleared before `require`.
-- Each plugin load and `config_file` hook runs inside `pcall`; failures log via `rex.log("error", ...)` without breaking the rest of `init.lua`.
+- Each plugin `ctx` provides both `dir` (for Amber compatibility) and `plugin_dir`.
+- Each plugin load and `config_file` hook runs inside `pcall`; when `runtime.strict` is `false` (default), failures log via `rex.log("error", ...)` without breaking the rest of `init.lua`. When `runtime.strict` is `true` or `pm.load(path, { strict = true })` is called, failures raise errors so `rex config check` and `rex config reload` report them.
 - When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers Command Palette actions (`rexipe_manage`, `rexipe_sync`, `rexipe_doctor`, `rexipe_build`, plus `rexipe_add`, `rexipe_update`, `rexipe_remove` when `config_readonly` is false), invoking `rex.ui.pick` / `rex.ui.input` directly outside `pcall` and launching long-running commands in `rex.session.new_layer`.
 
 ## 5. Exit codes

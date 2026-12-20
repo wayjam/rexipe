@@ -70,6 +70,8 @@ pub struct Settings {
     pub auto_reload: bool,
     #[serde(default = "default_true")]
     pub ui_actions: bool,
+    #[serde(default)]
+    pub strict: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +81,7 @@ impl Default for Settings {
             lockfile: None,
             auto_reload: true,
             ui_actions: true,
+            strict: false,
         }
     }
 }

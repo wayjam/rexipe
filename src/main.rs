@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use rexipe::commands::{
-    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_list, cmd_remove, cmd_sync, cmd_update,
-    load_user_config, RuntimePaths,
+    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_remove, cmd_sync,
+    cmd_update, load_user_config, InitLuaStatus, RuntimePaths,
 };
 use rexipe::error::RexipeError;
 use std::path::PathBuf;
@@ -28,6 +28,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    Init {
+        #[arg(long)]
+        no_sync: bool,
+    },
     Sync {
         #[arg(long)]
         locked: bool,
@@ -55,6 +59,8 @@ enum Commands {
         id: Option<String>,
         #[arg(long)]
         version: Option<String>,
+        #[arg(long)]
+        build: Option<String>,
         #[arg(long)]
         no_reload: bool,
     },
@@ -92,6 +98,39 @@ fn run(cli: Cli) -> Result<(), RexipeError> {
     let paths = RuntimePaths::resolve(cli.config, cli.lockfile, cli.data_dir, cfg_opt.as_ref());
 
     match cli.command {
+        Commands::Init { no_sync } => {
+            let report = cmd_init(&paths, no_sync)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "config: {} ({})",
+                    report.config_path.display(),
+                    if report.config_created {
+                        "created"
+                    } else {
+                        "existing"
+                    }
+                );
+                let status = match report.init_lua_status {
+                    InitLuaStatus::Created => "created",
+                    InitLuaStatus::Updated => "updated",
+                    InitLuaStatus::AlreadyConfigured => "already configured",
+                    InitLuaStatus::ReadonlySkipped => "read-only, skipped",
+                };
+                println!("init.lua: {} ({status})", report.init_lua_path.display());
+                if report.init_lua_status == InitLuaStatus::ReadonlySkipped {
+                    println!("add this snippet to your Rex config:\n{}", report.snippet);
+                }
+                if report.synced {
+                    println!("loader ready: {}", report.loader_path.display());
+                }
+                println!("next: rexipe add github:owner/repo");
+            }
+        }
         Commands::Sync { locked, no_reload } => {
             let report = cmd_sync(&paths, locked, no_reload)?;
             if cli.json {
@@ -180,9 +219,17 @@ fn run(cli: Cli) -> Result<(), RexipeError> {
             source,
             id,
             version,
+            build,
             no_reload,
         } => {
-            let report = cmd_add(&paths, &source, id.as_deref(), version.as_deref(), no_reload)?;
+            let report = cmd_add(
+                &paths,
+                &source,
+                id.as_deref(),
+                version.as_deref(),
+                build.as_deref(),
+                no_reload,
+            )?;
             if cli.json {
                 println!(
                     "{}",

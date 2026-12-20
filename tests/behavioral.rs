@@ -1,5 +1,8 @@
 use rexipe::adapter::{AdapterError, AdapterRegistry};
-use rexipe::commands::{cmd_build, cmd_list, cmd_sync, cmd_update, load_lockfile, RuntimePaths};
+use rexipe::commands::{
+    cmd_build, cmd_doctor, cmd_init, cmd_list, cmd_sync, cmd_update, load_lockfile, InitLuaStatus,
+    RuntimePaths,
+};
 use rexipe::config_edit::{add_plugin_to_toml, remove_plugin_from_toml};
 use rexipe::deps::{sort_resolved_plugins, DepsError};
 use rexipe::error::RexipeError;
@@ -286,10 +289,12 @@ fn toml_edit_preserves_comments_on_add_and_remove() {
     let src: PluginSource = "github:alice/demo".parse().unwrap();
     let ver = VersionSpec::parse("^1.0").unwrap();
 
-    let added = add_plugin_to_toml(initial, &id, &src, Some(&ver)).unwrap();
+    let added = add_plugin_to_toml(initial, &id, &src, Some(&ver), Some("npm ci")).unwrap();
     assert!(added.contains("# Top comment"));
     assert!(added.contains("# Plugins section"));
-    assert!(UserConfig::parse_toml(&added).unwrap().plugins.contains_key(&id));
+    let parsed = UserConfig::parse_toml(&added).unwrap();
+    let demo = parsed.plugins.get(&id).unwrap();
+    assert_eq!(demo.build.as_deref(), Some("npm ci"));
 
     let removed = remove_plugin_from_toml(&added, &id).unwrap();
     assert!(removed.contains("# Top comment"));
@@ -653,6 +658,7 @@ fn sync_emits_ui_lua_and_runtime_meta_with_readonly_detection() {
     assert!(manifest.contains("runtime = {"));
     assert!(manifest.contains("rexipe_bin ="));
     assert!(manifest.contains("ui_actions = false,"));
+    assert!(manifest.contains("strict = false,"));
     assert!(manifest.contains("config_readonly = false,"));
 
     #[cfg(unix)]
@@ -730,4 +736,194 @@ fn cmd_list_returns_enriched_ui_metadata_for_picker() {
     assert!(app.locked_rev.is_some());
     assert_eq!(app.deps, vec!["base"]);
     assert!(app.plugin_dir.is_dir());
+}
+
+#[test]
+fn strict_setting_emits_true_in_manifest_runtime() {
+    let work = TempDir::new().unwrap();
+    let plugin_dir = work.path().join("demo");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(plugin_dir.join("init.lua"), "return {}\n").unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[settings]\nstrict = true\n[plugins.demo]\nsource = \"path:{}\"\n",
+            plugin_dir.display()
+        ),
+    )
+    .unwrap();
+
+    cmd_sync(&paths, false, true).unwrap();
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest.contains("strict = true,"));
+}
+
+#[test]
+fn build_override_gitignored_artifacts_do_not_drift_locked_sync() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::write(upstream.path().join(".gitignore"), "node_modules/\n").unwrap();
+    fs::create_dir_all(upstream.path().join("lua/node-plugin")).unwrap();
+    fs::write(
+        upstream.path().join("lua/node-plugin/init.lua"),
+        "return { setup = function() end }\n",
+    )
+    .unwrap();
+    fs::write(
+        upstream.path().join("package.json"),
+        "{\"name\":\"node-plugin\",\"dependencies\":{\"sharp\":\"^0.34.5\"}}\n",
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "init"]);
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+
+    // First without build override: doctor flags missing node_modules.
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    let doc_before = cmd_doctor(&paths).unwrap();
+    assert!(doc_before
+        .issues
+        .iter()
+        .any(|i| i.contains("package.json dependencies without node_modules")));
+
+    // Add build override creating gitignored node_modules/.
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\nbuild = \"mkdir -p node_modules && touch node_modules/.ok\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    let doc_pending = cmd_doctor(&paths).unwrap();
+    assert!(doc_pending
+        .issues
+        .iter()
+        .any(|i| i.contains("requires build: run 'rexipe build node-plugin --yes'")));
+
+    let build_report = cmd_build(&paths, Some("node-plugin"), true, false, true).unwrap();
+    assert_eq!(build_report.built.len(), 1);
+
+    // Untracked/gitignored build output must NOT cause locked sync drift.
+    cmd_sync(&paths, true, true).unwrap();
+    let doc_after = cmd_doctor(&paths).unwrap();
+    assert!(!doc_after.issues.iter().any(|i| i.contains("node-plugin")));
+
+    // Modifying a tracked file MUST still fail locked sync.
+    let checkout_init = paths
+        .store_dir()
+        .join("node-plugin/lua/node-plugin/init.lua");
+    fs::write(&checkout_init, "return { tampered = true }\n").unwrap();
+    assert!(matches!(
+        cmd_sync(&paths, true, true),
+        Err(RexipeError::Drift(msg)) if msg.contains("tree_hash mismatch")
+    ));
+}
+
+#[test]
+fn init_is_idempotent_and_respects_readonly_init_lua() {
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+
+    let first = cmd_init(&paths, false).unwrap();
+    assert!(first.config_created);
+    assert_eq!(first.init_lua_status, InitLuaStatus::Created);
+    assert!(first.synced);
+    assert!(paths.config_path.is_file());
+    assert!(first.init_lua_path.is_file());
+    assert!(paths.loader_path().is_file());
+    let init_content = fs::read_to_string(&first.init_lua_path).unwrap();
+    assert!(init_content.contains("-- >>> rexipe >>>"));
+    assert!(init_content.contains("pm.load()"));
+
+    let second = cmd_init(&paths, false).unwrap();
+    assert!(!second.config_created);
+    assert_eq!(second.init_lua_status, InitLuaStatus::AlreadyConfigured);
+    assert_eq!(fs::read_to_string(&first.init_lua_path).unwrap(), init_content);
+
+    // Appending to existing init.lua without rexipe snippet preserves existing code.
+    let work2 = TempDir::new().unwrap();
+    let paths2 = RuntimePaths {
+        config_path: work2.path().join("plugins.toml"),
+        lockfile_path: work2.path().join("plugins.lock"),
+        data_dir: work2.path().join("data"),
+    };
+    let existing_init = work2.path().join("init.lua");
+    fs::write(&existing_init, "rex.bind(\"cmd+t\", \"tab.new\")\n").unwrap();
+    let updated = cmd_init(&paths2, true).unwrap();
+    assert_eq!(updated.init_lua_status, InitLuaStatus::Updated);
+    let merged = fs::read_to_string(&existing_init).unwrap();
+    assert!(merged.contains("rex.bind(\"cmd+t\", \"tab.new\")"));
+    assert!(merged.contains("-- >>> rexipe >>>"));
+
+    #[cfg(unix)]
+    {
+        let work3 = TempDir::new().unwrap();
+        let target_init = work3.path().join("store-init.lua");
+        fs::write(&target_init, "-- managed by nix\n").unwrap();
+        let linked_init = work3.path().join("init.lua");
+        std::os::unix::fs::symlink(&target_init, &linked_init).unwrap();
+        let paths3 = RuntimePaths {
+            config_path: work3.path().join("plugins.toml"),
+            lockfile_path: work3.path().join("plugins.lock"),
+            data_dir: work3.path().join("data"),
+        };
+        let ro = cmd_init(&paths3, true).unwrap();
+        assert_eq!(ro.init_lua_status, InitLuaStatus::ReadonlySkipped);
+        assert_eq!(fs::read_to_string(&target_init).unwrap(), "-- managed by nix\n");
+    }
+}
+
+#[test]
+fn doctor_reports_missing_rex_executable_when_absent_from_path() {
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(&paths.config_path, "schema = 1\n").unwrap();
+
+    // Save/restore PATH carefully; cmd_doctor only reads PATH.
+    let original_path = std::env::var_os("PATH");
+    std::env::set_var("PATH", work.path());
+    let report = cmd_doctor(&paths).unwrap();
+    if let Some(p) = original_path {
+        std::env::set_var("PATH", p);
+    } else {
+        std::env::remove_var("PATH");
+    }
+
+    assert!(!report.rex_available);
+    assert!(report
+        .issues
+        .iter()
+        .any(|i| i == "rex executable not found in PATH"));
 }

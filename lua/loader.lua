@@ -19,8 +19,8 @@ end
 local function script_dir()
   if type(debug) == "table" and type(debug.getinfo) == "function" then
     local info = debug.getinfo(1, "S")
-    if info and type(info.source) == "string" and info.source:sub(1, 1) == "@" then
-      local path = info.source:sub(2)
+    if info and type(info.source) == "string" and #info.source > 0 and info.source:sub(1, 1) ~= "=" then
+      local path = info.source:gsub("^@", "")
       local dir = path:match("^(.*)[/\\][^/\\]+$")
       if dir and #dir > 0 then
         return dir
@@ -123,7 +123,7 @@ function M.teardown()
   _G.__rexipe_loaded_plugins = {}
 end
 
-local function load_single_plugin(plugin)
+local function load_single_plugin(plugin, strict)
   clear_module_prefixes(plugin.module_prefixes)
   add_lua_paths(plugin.lua_paths)
 
@@ -136,6 +136,7 @@ local function load_single_plugin(plugin)
   local ctx = {
     id = plugin.id,
     adapter = adapter,
+    dir = plugin.plugin_dir,
     plugin_dir = plugin.plugin_dir,
     data_dir = plugin.data_dir,
     rex = rex,
@@ -158,32 +159,50 @@ local function load_single_plugin(plugin)
   if type(plugin.config_file) == "string" and #plugin.config_file > 0 then
     local cfg_ok, cfg_err = pcall(dofile, plugin.config_file)
     if not cfg_ok then
-      log_error("config_file failed for '" .. tostring(plugin.id) .. "': " .. tostring(cfg_err))
+      local msg = "config_file failed for '" .. tostring(plugin.id) .. "': " .. tostring(cfg_err)
+      if strict then
+        error("[rexipe] " .. msg, 0)
+      end
+      log_error(msg)
     end
   end
 end
 
-function M.load(manifest_path)
+function M.load(manifest_path, load_opts)
   M.teardown()
 
+  local force_strict = type(load_opts) == "table" and load_opts.strict == true
   local path = manifest_path or (script_dir() .. "/manifest.lua")
   local ok, manifest = pcall(dofile, path)
   if not ok then
-    log_error("failed to load manifest '" .. tostring(path) .. "': " .. tostring(manifest))
+    local msg = "failed to load manifest '" .. tostring(path) .. "': " .. tostring(manifest)
+    if force_strict then
+      error("[rexipe] " .. msg, 0)
+    end
+    log_error(msg)
     return false
   end
 
   if type(manifest) ~= "table" or type(manifest.plugins) ~= "table" then
-    log_error("invalid manifest format in '" .. tostring(path) .. "'")
+    local msg = "invalid manifest format in '" .. tostring(path) .. "'"
+    if force_strict then
+      error("[rexipe] " .. msg, 0)
+    end
+    log_error(msg)
     return false
   end
 
+  local strict = force_strict or (type(manifest.runtime) == "table" and manifest.runtime.strict == true)
   local all_ok = true
   for _, plugin in ipairs(manifest.plugins) do
-    local p_ok, p_err = pcall(load_single_plugin, plugin)
+    local p_ok, p_err = pcall(load_single_plugin, plugin, strict)
     if not p_ok then
       all_ok = false
-      log_error("failed to load plugin '" .. tostring(plugin.id) .. "': " .. tostring(p_err))
+      local msg = "failed to load plugin '" .. tostring(plugin.id) .. "': " .. tostring(p_err)
+      log_error(msg)
+      if strict then
+        error("[rexipe] " .. msg, 0)
+      end
     end
   end
 
@@ -191,10 +210,20 @@ function M.load(manifest_path)
     if type(rex) == "table" and type(rex.action) == "function" then
       local ui_path = script_dir() .. "/ui.lua"
       local ui_ok, ui_mod = pcall(dofile, ui_path)
-      if ui_ok and type(ui_mod) == "table" and type(ui_mod.register) == "function" then
+      if not ui_ok then
+        local msg = "failed to load ui.lua '" .. tostring(ui_path) .. "': " .. tostring(ui_mod)
+        log_error(msg)
+        if strict then
+          error("[rexipe] " .. msg, 0)
+        end
+      elseif type(ui_mod) == "table" and type(ui_mod.register) == "function" then
         local reg_ok, reg_err = pcall(ui_mod.register, manifest.runtime)
         if not reg_ok then
-          log_error("failed to register UI actions: " .. tostring(reg_err))
+          local msg = "failed to register UI actions: " .. tostring(reg_err)
+          log_error(msg)
+          if strict then
+            error("[rexipe] " .. msg, 0)
+          end
         end
       end
     end
