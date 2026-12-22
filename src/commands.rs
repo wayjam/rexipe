@@ -90,6 +90,18 @@ impl RuntimePaths {
     pub fn ui_path(&self) -> PathBuf {
         self.data_dir.join("ui.lua")
     }
+
+    pub fn previous_dir(&self) -> PathBuf {
+        self.data_dir.join("previous")
+    }
+
+    pub fn previous_manifest_path(&self) -> PathBuf {
+        self.previous_dir().join("manifest.lua")
+    }
+
+    pub fn previous_lockfile_path(&self) -> PathBuf {
+        self.previous_dir().join("plugins.lock")
+    }
 }
 
 fn default_config_path() -> PathBuf {
@@ -262,16 +274,19 @@ where
     Ok(())
 }
 
-pub fn load_lockfile(path: &Path) -> Result<Option<Lockfile>, RexipeError> {
-    if !path.exists() {
-        return Ok(None);
+fn read_optional(path: &Path) -> Result<Option<String>, RexipeError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(RexipeError::Io { path: path.into(), source }),
     }
-    let raw = fs::read_to_string(path).map_err(|source| RexipeError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Lockfile::parse_toml(&raw)
-        .map(Some)
+}
+
+pub fn load_lockfile(path: &Path) -> Result<Option<Lockfile>, RexipeError> {
+    read_optional(path)?
+        .as_deref()
+        .map(Lockfile::parse_toml)
+        .transpose()
         .map_err(RexipeError::Drift)
 }
 
@@ -354,12 +369,88 @@ fn is_config_readonly(path: &Path) -> bool {
     }
 }
 
-fn write_runtime_files(
+fn restore_file(path: &Path, text: Option<&str>) -> Result<(), RexipeError> {
+    if let Some(text) = text {
+        return write_file_atomic(path, text);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RexipeError::Io { path: path.into(), source }),
+    }
+}
+
+#[derive(Default)]
+struct GenerationBackup {
+    files: Vec<(PathBuf, Option<String>)>,
+    checkouts: Vec<(PathBuf, String)>,
+}
+
+impl GenerationBackup {
+    fn checkout(&mut self, repo: &Path, target: &str) -> Result<(), RexipeError> {
+        let head = GitRunner::rev_parse_head(repo)?;
+        if head != target {
+            self.checkouts.push((repo.into(), head));
+            GitRunner::checkout(repo, target)?;
+        }
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        path: PathBuf,
+        text: Option<&str>,
+        previous: Option<PathBuf>,
+    ) -> Result<(), RexipeError> {
+        let old = read_optional(&path)?;
+        if let Some(previous) = previous {
+            self.replace(previous, old.as_deref(), None)?;
+        }
+        if old.is_some() || text.is_some() {
+            restore_file(&path, text)?;
+            self.files.push((path, old));
+        }
+        Ok(())
+    }
+
+    fn rollback(self, err: RexipeError) -> RexipeError {
+        let mut errors = Vec::new();
+        let wrote_files = !self.files.is_empty();
+        for (path, old) in self.files.into_iter().rev() {
+            if let Err(e) = restore_file(&path, old.as_deref()) {
+                errors.push(e.to_string());
+            }
+        }
+        for (repo, head) in self.checkouts.into_iter().rev() {
+            if GitRunner::rev_parse_head(&repo).as_ref().ok() != Some(&head) {
+                if let Err(e) = GitRunner::checkout(&repo, &head) {
+                    errors.push(format!("{}: {e}", repo.display()));
+                }
+            }
+        }
+        let outcome = if !errors.is_empty() {
+            format!("rollback failed: {}", errors.join("; "))
+        } else if wrote_files {
+            "rolled back previous generation".to_owned()
+        } else {
+            return err;
+        };
+        match err {
+            RexipeError::Drift(reason) => RexipeError::Drift(format!("{reason} ({outcome})")),
+            other => RexipeError::Drift(format!("{other} ({outcome})")),
+        }
+    }
+}
+
+fn commit_generation_and_reload(
+    backup: &mut GenerationBackup,
     paths: &RuntimePaths,
     cfg: &UserConfig,
     resolved_plugins: Vec<ResolvedPlugin>,
     skipped_ids: &BTreeSet<PluginId>,
-) -> Result<(), RexipeError> {
+    new_lock_text: Option<&str>,
+    no_reload: bool,
+) -> Result<bool, RexipeError> {
     let sorted = sort_resolved_plugins(resolved_plugins, skipped_ids)?;
     let meta = ManifestRuntimeMeta {
         rexipe_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rexipe")),
@@ -371,10 +462,212 @@ fn write_runtime_files(
         strict: cfg.settings.strict,
     };
     let manifest_lua = render_manifest_lua_with_meta(&sorted, Some(&meta));
-    write_file_atomic(&paths.manifest_path(), &manifest_lua)?;
-    write_file_atomic(&paths.loader_path(), LOADER_LUA)?;
-    write_file_atomic(&paths.ui_path(), UI_LUA)?;
-    Ok(())
+    let previous_lock = paths.previous_lockfile_path();
+    if let Some(text) = new_lock_text {
+        backup.replace(paths.lockfile_path.clone(), Some(text), Some(previous_lock))?;
+    } else {
+        let current_lock = read_optional(&paths.lockfile_path)?;
+        backup.replace(previous_lock, current_lock.as_deref(), None)?;
+    }
+    backup.replace(
+        paths.manifest_path(),
+        Some(&manifest_lua),
+        Some(paths.previous_manifest_path()),
+    )?;
+    backup.replace(paths.loader_path(), Some(LOADER_LUA), None)?;
+    backup.replace(paths.ui_path(), Some(UI_LUA), None)?;
+    if !no_reload && cfg.settings.auto_reload {
+        reload_rex_if_present()
+    } else {
+        Ok(false)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RollbackReport {
+    pub manifest_restored: bool,
+    pub lockfile_restored: bool,
+    pub checkouts_restored: Vec<String>,
+    pub reloaded: bool,
+}
+
+pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackReport, RexipeError> {
+    let prev_manifest_path = paths.previous_manifest_path();
+    let prev_manifest = read_optional(&prev_manifest_path)?.ok_or_else(|| {
+        RexipeError::Drift(format!(
+            "no previous generation available at {}",
+            prev_manifest_path.display()
+        ))
+    })?;
+    let prev_lock = read_optional(&paths.previous_lockfile_path())?;
+    let lock = prev_lock
+        .as_deref()
+        .map(Lockfile::parse_toml)
+        .transpose()
+        .map_err(RexipeError::Drift)?;
+    let auto_reload = !no_reload && load_user_config(&paths.config_path)?.settings.auto_reload;
+    let restore_lock = prev_lock.is_some() && read_optional(&paths.lockfile_path)? != prev_lock;
+    if restore_lock && is_config_readonly(&paths.lockfile_path) {
+        return Err(RexipeError::Config(format!(
+            "{} is read-only or a symlink", paths.lockfile_path.display()
+        )));
+    }
+    let mut errors = Vec::new();
+    let mut checkouts_restored = Vec::new();
+    if let Err(e) = write_file_atomic(&paths.manifest_path(), &prev_manifest) {
+        errors.push(e.to_string());
+    }
+    if let (Some(text), Some(lock)) = (&prev_lock, lock) {
+        if restore_lock {
+            if let Err(e) = write_file_atomic(&paths.lockfile_path, text) {
+                errors.push(e.to_string());
+            }
+        }
+        for entry in lock.plugin {
+            let repo = paths.store_dir().join(entry.id.as_str());
+            if entry.source.is_local() {
+                continue;
+            }
+            match GitRunner::rev_parse_head(&repo) {
+                Ok(head) if head == entry.rev => continue,
+                Err(e) => errors.push(format!("{}: {e}", repo.display())),
+                Ok(_) => {
+                    if let Err(first) = GitRunner::checkout(&repo, &entry.rev) {
+                        if let Err(e) = GitRunner::fetch(&repo)
+                            .and_then(|_| GitRunner::checkout(&repo, &entry.rev))
+                        {
+                            errors.push(format!("{}: {first}; {e}", repo.display()));
+                            continue;
+                        }
+                    }
+                    checkouts_restored.push(entry.id.to_string());
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(RexipeError::Drift(format!("rollback failed: {}", errors.join("; "))));
+    }
+    let lockfile_restored = prev_lock.is_some();
+    let reloaded = if auto_reload {
+        reload_rex_if_present()?
+    } else {
+        false
+    };
+
+    Ok(RollbackReport {
+        manifest_restored: true,
+        lockfile_restored,
+        checkouts_restored,
+        reloaded,
+    })
+}
+
+fn transitive_dep_to_user_spec(
+    dep_spec: &crate::model::plugin_manifest::DependencySpec,
+) -> UserPluginSpec {
+    UserPluginSpec {
+        source: dep_spec.source.clone(),
+        version: dep_spec.version.clone(),
+        adapter: AdapterPreference::Auto,
+        enabled: true,
+        pin: false,
+        dev: None,
+        os: None,
+        main: None,
+        config: None,
+        build: None,
+        deps: Vec::new(),
+        opts: toml::Value::Table(toml::map::Map::new()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Discovery {
+    BestEffort,
+    RequireComplete,
+}
+
+fn collect_active_specs(
+    paths: &RuntimePaths,
+    cfg: &UserConfig,
+    current_os: Option<TargetOs>,
+    discovery: Discovery,
+) -> Result<BTreeMap<PluginId, (UserPluginSpec, bool)>, RexipeError> {
+    let mut specs: BTreeMap<PluginId, (UserPluginSpec, bool)> = cfg
+        .plugins
+        .iter()
+        .map(|(id, spec)| (id.clone(), (spec.clone(), false)))
+        .collect();
+    let mut queue: VecDeque<PluginId> = specs.keys().cloned().collect();
+    let registry = AdapterRegistry::default();
+    let config_dir = paths.config_dir();
+
+    while let Some(id) = queue.pop_front() {
+        let (spec, _) = &specs[&id];
+        if !spec.enabled || !spec.applies_to_os(current_os) {
+            continue;
+        }
+        let result = resolve_effective_plugin_root(paths, cfg, &id, spec).and_then(|(root, _)| {
+            if !root.is_dir() {
+                return Err(RexipeError::Drift(format!(
+                    "plugin '{id}' not installed at {}", root.display()
+                )));
+            }
+            Ok(registry.resolve(&id, spec, &root, &paths.plugin_data_dir(&id), &config_dir)?)
+        });
+        let resolved = match result {
+            Ok(plugin) => plugin,
+            Err(_) if matches!(discovery, Discovery::BestEffort) => continue,
+            Err(err) => return Err(err),
+        };
+        for (dep_id, dep_spec) in resolved.transitive_deps {
+            if !specs.contains_key(&dep_id) {
+                specs.insert(
+                    dep_id.clone(),
+                    (transitive_dep_to_user_spec(&dep_spec), true),
+                );
+                queue.push_back(dep_id);
+            }
+        }
+    }
+
+    Ok(specs)
+}
+
+fn find_plugin_declaration_file(config_path: &Path, id: &PluginId) -> Result<PathBuf, RexipeError> {
+    let raw = fs::read_to_string(config_path).map_err(|source| RexipeError::Io {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
+    let cfg = UserConfig::parse_toml(&raw).map_err(RexipeError::Config)?;
+    if cfg.plugins.contains_key(id) {
+        return Ok(config_path.to_path_buf());
+    }
+
+    let config_dir = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    for pattern in &cfg.include {
+        for frag_path in expand_include_pattern(&config_dir, pattern)? {
+            let frag_raw = fs::read_to_string(&frag_path).map_err(|source| RexipeError::Io {
+                path: frag_path.clone(),
+                source,
+            })?;
+            let frag = PluginFragment::parse_toml(&frag_raw).map_err(|e| {
+                RexipeError::Config(format!("invalid fragment {}: {e}", frag_path.display()))
+            })?;
+            if frag.plugins.contains_key(id) {
+                return Ok(frag_path);
+            }
+        }
+    }
+
+    Err(RexipeError::Config(format!(
+        "plugin '{id}' not found in {} or included fragments",
+        config_path.display()
+    )))
 }
 
 #[derive(Debug, Serialize)]
@@ -389,6 +682,16 @@ pub fn cmd_sync(
     paths: &RuntimePaths,
     locked: bool,
     no_reload: bool,
+) -> Result<SyncReport, RexipeError> {
+    let mut backup = GenerationBackup::default();
+    sync(paths, locked, no_reload, &mut backup).map_err(|err| backup.rollback(err))
+}
+
+fn sync(
+    paths: &RuntimePaths,
+    locked: bool,
+    no_reload: bool,
+    backup: &mut GenerationBackup,
 ) -> Result<SyncReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
     let existing_lock = load_lockfile(&paths.lockfile_path)?;
@@ -507,15 +810,12 @@ pub fn cmd_sync(
                 let locked_entry = lockfile.find(&id).cloned();
 
                 if let Some(ref entry) = locked_entry {
-                    let head = GitRunner::rev_parse_head(&repo_dir)?;
-                    if head != entry.rev {
-                        GitRunner::checkout(&repo_dir, &entry.rev)?;
-                    }
+                    backup.checkout(&repo_dir, &entry.rev)?;
                     resolved_version_label = entry.resolved_version.clone();
                 } else {
                     let (target_ref, label) =
                         GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-                    GitRunner::checkout(&repo_dir, &target_ref)?;
+                    backup.checkout(&repo_dir, &target_ref)?;
                     resolved_version_label = label;
                 }
 
@@ -584,23 +884,7 @@ pub fn cmd_sync(
                     }
                     continue;
                 }
-                next_discovered.push((
-                    dep_id.clone(),
-                    UserPluginSpec {
-                        source: dep_spec.source.clone(),
-                        version: dep_spec.version.clone(),
-                        adapter: AdapterPreference::Auto,
-                        enabled: true,
-                        pin: false,
-                        dev: None,
-                        os: None,
-                        main: None,
-                        config: None,
-                        build: None,
-                        deps: Vec::new(),
-                        opts: toml::Value::Table(toml::map::Map::new()),
-                    },
-                ));
+                next_discovered.push((dep_id.clone(), transitive_dep_to_user_spec(dep_spec)));
             }
 
             processed.insert(id.clone());
@@ -613,19 +897,22 @@ pub fn cmd_sync(
         }
     }
 
-    if lock_dirty && !locked {
-        let lock_text = lockfile.to_toml_string().map_err(RexipeError::Runtime)?;
-        write_file_atomic(&paths.lockfile_path, &lock_text)?;
-    }
+    let new_lock_text = if lock_dirty && !locked {
+        Some(lockfile.to_toml_string().map_err(RexipeError::Runtime)?)
+    } else {
+        None
+    };
 
     let skipped_ids = skipped_plugin_ids(&cfg, current_os);
-    write_runtime_files(paths, &cfg, resolved_plugins, &skipped_ids)?;
-
-    let reloaded = if !no_reload && cfg.settings.auto_reload {
-        reload_rex_if_present()?
-    } else {
-        false
-    };
+    let reloaded = commit_generation_and_reload(
+        backup,
+        paths,
+        &cfg,
+        resolved_plugins,
+        &skipped_ids,
+        new_lock_text.as_deref(),
+        no_reload,
+    )?;
 
     Ok(SyncReport {
         synced,
@@ -658,11 +945,24 @@ pub fn cmd_update(
     target_id: Option<&str>,
     no_reload: bool,
 ) -> Result<UpdateReport, RexipeError> {
+    let mut backup = GenerationBackup::default();
+    update(paths, target_id, no_reload, &mut backup).map_err(|err| backup.rollback(err))
+}
+
+fn update(
+    paths: &RuntimePaths,
+    target_id: Option<&str>,
+    no_reload: bool,
+    backup: &mut GenerationBackup,
+) -> Result<UpdateReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
     let filter_id = match target_id {
         Some(raw) => {
             let id = PluginId::new(raw)?;
-            if !cfg.plugins.contains_key(&id) {
+            if !cfg.plugins.contains_key(&id)
+                && !collect_active_specs(paths, &cfg, TargetOs::current(), Discovery::BestEffort)?
+                    .contains_key(&id)
+            {
                 return Err(RexipeError::Config(format!(
                     "plugin '{id}' is not declared in {}",
                     paths.config_path.display()
@@ -687,154 +987,211 @@ pub fn cmd_update(
     let mut updated = Vec::new();
     let mut skipped_pinned = Vec::new();
     let mut resolved_plugins = Vec::new();
+    let mut effective_specs: BTreeMap<PluginId, UserPluginSpec> = cfg.plugins.clone();
+    let mut processed: BTreeSet<PluginId> = BTreeSet::new();
 
-    // Pre-clone/fetch all unpinned remote targets concurrently.
-    let mut fetch_tasks: Vec<(String, PathBuf, bool)> = Vec::new();
-    for (id, spec) in &cfg.plugins {
-        if !spec.enabled || !spec.applies_to_os(current_os) {
-            continue;
+    loop {
+        let mut wave: Vec<(PluginId, UserPluginSpec)> = Vec::new();
+        for (id, spec) in &effective_specs {
+            if processed.contains(id) {
+                continue;
+            }
+            if !spec.enabled || !spec.applies_to_os(current_os) {
+                processed.insert(id.clone());
+                continue;
+            }
+            wave.push((id.clone(), spec.clone()));
         }
-        let is_target = filter_id.as_ref().map_or(true, |t| t == id);
-        if !is_target || spec.pin {
-            continue;
+        if wave.is_empty() {
+            break;
         }
-        let (_, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
-        if is_dev || spec.source.is_local() {
-            continue;
+
+        let mut fetch_tasks: Vec<(String, PathBuf, bool)> = Vec::new();
+        for (id, spec) in &wave {
+            let is_target = filter_id.as_ref().map_or(true, |t| t == id);
+            if !is_target || spec.pin {
+                continue;
+            }
+            let (_, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
+            if is_dev || spec.source.is_local() {
+                continue;
+            }
+            let repo_dir = paths.store_dir().join(id.as_str());
+            if !repo_dir.exists() {
+                let url = spec.source.clone_url().ok_or_else(|| {
+                    RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
+                })?;
+                fetch_tasks.push((url, repo_dir, false));
+            } else {
+                fetch_tasks.push((String::new(), repo_dir, true));
+            }
         }
-        let repo_dir = paths.store_dir().join(id.as_str());
-        if !repo_dir.exists() {
-            let url = spec.source.clone_url().ok_or_else(|| {
-                RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
+        run_git_tasks_parallel(
+            fetch_tasks,
+            MAX_PARALLEL_GIT_WORKERS,
+            |(url, repo_dir, is_fetch)| {
+                if is_fetch {
+                    GitRunner::fetch(&repo_dir)?;
+                } else {
+                    GitRunner::clone(&url, &repo_dir)?;
+                }
+                Ok(())
+            },
+        )?;
+
+        let mut next_discovered: Vec<(PluginId, UserPluginSpec)> = Vec::new();
+        for (id, spec) in wave {
+            let plugin_data_dir = paths.plugin_data_dir(&id);
+            fs::create_dir_all(&plugin_data_dir).map_err(|source| RexipeError::Io {
+                path: plugin_data_dir.clone(),
+                source,
             })?;
-            fetch_tasks.push((url, repo_dir, false));
-        } else {
-            fetch_tasks.push((String::new(), repo_dir, true));
-        }
-    }
-    run_git_tasks_parallel(fetch_tasks, MAX_PARALLEL_GIT_WORKERS, |(url, repo_dir, is_fetch)| {
-        if is_fetch {
-            GitRunner::fetch(&repo_dir)?;
-        } else {
-            GitRunner::clone(&url, &repo_dir)?;
-        }
-        Ok(())
-    })?;
 
-    for (id, spec) in &cfg.plugins {
-        if !spec.enabled || !spec.applies_to_os(current_os) {
-            continue;
-        }
+            let is_target = filter_id.as_ref().map_or(true, |t| t == &id);
+            let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, &id, &spec)?;
+            let is_local = is_dev || spec.source.is_local();
 
-        let plugin_data_dir = paths.plugin_data_dir(id);
-        fs::create_dir_all(&plugin_data_dir).map_err(|source| RexipeError::Io {
-            path: plugin_data_dir.clone(),
-            source,
-        })?;
+            let maybe_resolved = if is_local {
+                if effective_root.is_dir() {
+                    Some(registry.resolve(
+                        &id,
+                        &spec,
+                        &effective_root,
+                        &plugin_data_dir,
+                        &config_dir,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                let repo_dir = paths.store_dir().join(id.as_str());
+                if !is_target || spec.pin {
+                    if is_target && spec.pin {
+                        skipped_pinned.push(id.to_string());
+                    }
+                    if repo_dir.is_dir() {
+                        let root = resolve_plugin_root(paths, &id, &spec);
+                        let mut resolved =
+                            registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
+                        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                        if let Some(entry) = lockfile.find(&id) {
+                            resolved.ready = entry.is_ready(&build_hash);
+                        }
+                        Some(resolved)
+                    } else {
+                        None
+                    }
+                } else {
+                    let old_entry = lockfile.find(&id).cloned();
+                    let old_rev = old_entry
+                        .as_ref()
+                        .map(|e| e.rev.clone())
+                        .unwrap_or_default();
 
-        let is_target = filter_id.as_ref().map_or(true, |t| t == id);
-        let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
-        let is_local = is_dev || spec.source.is_local();
+                    let (target_ref, resolved_version) =
+                        GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                    backup.checkout(&repo_dir, &target_ref)?;
 
-        if is_local {
-            if effective_root.is_dir() {
-                let resolved =
-                    registry.resolve(id, spec, &effective_root, &plugin_data_dir, &config_dir)?;
-                resolved_plugins.push(resolved);
-            }
-            continue;
-        }
+                    let new_rev = GitRunner::rev_parse_head(&repo_dir)?;
+                    let root = resolve_plugin_root(paths, &id, &spec);
+                    let mut resolved =
+                        registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
+                    check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
+                    let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                    let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
 
-        let repo_dir = paths.store_dir().join(id.as_str());
-        if !is_target || spec.pin {
-            if is_target && spec.pin {
-                skipped_pinned.push(id.to_string());
-            }
-            if repo_dir.is_dir() {
-                let root = resolve_plugin_root(paths, id, spec);
-                let mut resolved =
-                    registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
-                let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                if let Some(entry) = lockfile.find(id) {
-                    resolved.ready = entry.is_ready(&build_hash);
+                    let built_rev = if build_hash.is_empty() {
+                        new_rev.clone()
+                    } else if let Some(ref prev) = old_entry {
+                        if prev.rev == new_rev
+                            && prev.build_cmd_hash == build_hash
+                            && prev.built_rev == new_rev
+                        {
+                            new_rev.clone()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+
+                    let new_entry = LockedPlugin {
+                        id: id.clone(),
+                        source: spec.source.clone(),
+                        subdir: spec.source.subdir().unwrap_or("").to_string(),
+                        adapter: resolved.adapter,
+                        resolved_version: resolved_version.clone(),
+                        rev: new_rev.clone(),
+                        tree_hash,
+                        build_cmd_hash: build_hash.clone(),
+                        built_rev,
+                    };
+
+                    let needs_build = new_entry.needs_build(&build_hash);
+                    resolved.ready = !needs_build;
+                    let commits = GitRunner::commit_summary(&repo_dir, &old_rev, &new_rev);
+                    let changed = old_rev != new_rev;
+
+                    lockfile.upsert(new_entry);
+                    updated.push(UpdateEntry {
+                        id: id.to_string(),
+                        old_rev,
+                        new_rev,
+                        resolved_version,
+                        changed,
+                        commits,
+                        needs_build,
+                    });
+                    Some(resolved)
+                }
+            };
+
+            if let Some(resolved) = maybe_resolved {
+                for (dep_id, dep_spec) in &resolved.transitive_deps {
+                    if let Some(existing_spec) = effective_specs.get(dep_id) {
+                        if existing_spec.source != dep_spec.source {
+                            return Err(RexipeError::Config(format!(
+                                "dependency conflict for '{dep_id}': '{}' vs '{}' (required by '{id}')",
+                                existing_spec.source, dep_spec.source
+                            )));
+                        }
+                        continue;
+                    }
+                    if let Some((_, pending_spec)) =
+                        next_discovered.iter().find(|(p, _)| p == dep_id)
+                    {
+                        if pending_spec.source != dep_spec.source {
+                            return Err(RexipeError::Config(format!(
+                                "dependency conflict for '{dep_id}': '{}' vs '{}' (required by '{id}')",
+                                pending_spec.source, dep_spec.source
+                            )));
+                        }
+                        continue;
+                    }
+                    next_discovered
+                        .push((dep_id.clone(), transitive_dep_to_user_spec(dep_spec)));
                 }
                 resolved_plugins.push(resolved);
             }
-            continue;
+            processed.insert(id);
         }
 
-        let old_entry = lockfile.find(id).cloned();
-        let old_rev = old_entry
-            .as_ref()
-            .map(|e| e.rev.clone())
-            .unwrap_or_default();
-
-        let (target_ref, resolved_version) =
-            GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-        GitRunner::checkout(&repo_dir, &target_ref)?;
-
-        let new_rev = GitRunner::rev_parse_head(&repo_dir)?;
-        let root = resolve_plugin_root(paths, id, spec);
-        let mut resolved = registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
-        check_plugin_rex_api(id, resolved.rex_api.as_deref(), current_api)?;
-        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-        let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
-
-        let built_rev = if build_hash.is_empty() {
-            new_rev.clone()
-        } else if let Some(ref prev) = old_entry {
-            if prev.rev == new_rev
-                && prev.build_cmd_hash == build_hash
-                && prev.built_rev == new_rev
-            {
-                new_rev.clone()
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-
-        let new_entry = LockedPlugin {
-            id: id.clone(),
-            source: spec.source.clone(),
-            subdir: spec.source.subdir().unwrap_or("").to_string(),
-            adapter: resolved.adapter,
-            resolved_version: resolved_version.clone(),
-            rev: new_rev.clone(),
-            tree_hash,
-            build_cmd_hash: build_hash.clone(),
-            built_rev,
-        };
-
-        let needs_build = new_entry.needs_build(&build_hash);
-        resolved.ready = !needs_build;
-        let commits = GitRunner::commit_summary(&repo_dir, &old_rev, &new_rev);
-        let changed = old_rev != new_rev;
-
-        lockfile.upsert(new_entry);
-        resolved_plugins.push(resolved);
-        updated.push(UpdateEntry {
-            id: id.to_string(),
-            old_rev,
-            new_rev,
-            resolved_version,
-            changed,
-            commits,
-            needs_build,
-        });
+        for (dep_id, dep_spec) in next_discovered {
+            effective_specs.insert(dep_id, dep_spec);
+        }
     }
 
     let lock_text = lockfile.to_toml_string().map_err(RexipeError::Runtime)?;
-    write_file_atomic(&paths.lockfile_path, &lock_text)?;
     let skipped_ids = skipped_plugin_ids(&cfg, current_os);
-    write_runtime_files(paths, &cfg, resolved_plugins, &skipped_ids)?;
-
-    let reloaded = if !no_reload && cfg.settings.auto_reload {
-        reload_rex_if_present()?
-    } else {
-        false
-    };
+    let reloaded = commit_generation_and_reload(
+        backup,
+        paths,
+        &cfg,
+        resolved_plugins,
+        &skipped_ids,
+        Some(&lock_text),
+        no_reload,
+    )?;
 
     Ok(UpdateReport {
         updated,
@@ -991,15 +1348,20 @@ pub fn cmd_build(
         });
     }
 
-    if !built.is_empty() {
+    let reloaded = if !built.is_empty() {
         let lock_text = lockfile.to_toml_string().map_err(RexipeError::Runtime)?;
-        write_file_atomic(&paths.lockfile_path, &lock_text)?;
         let skipped_ids = skipped_plugin_ids(&cfg, current_os);
-        write_runtime_files(paths, &cfg, resolved_plugins, &skipped_ids)?;
-    }
-
-    let reloaded = if !built.is_empty() && !no_reload && cfg.settings.auto_reload {
-        reload_rex_if_present()?
+        let mut backup = GenerationBackup::default();
+        commit_generation_and_reload(
+            &mut backup,
+            paths,
+            &cfg,
+            resolved_plugins,
+            &skipped_ids,
+            Some(&lock_text),
+            no_reload,
+        )
+        .map_err(|err| backup.rollback(err))?
     } else {
         false
     };
@@ -1155,12 +1517,19 @@ pub fn cmd_remove(
     no_reload: bool,
 ) -> Result<SyncReport, RexipeError> {
     let id = PluginId::new(id_raw)?;
-    let existing = fs::read_to_string(&paths.config_path).map_err(|source| RexipeError::Io {
-        path: paths.config_path.clone(),
+    let target_file = find_plugin_declaration_file(&paths.config_path, &id)?;
+    if is_config_readonly(&target_file) {
+        return Err(RexipeError::Config(format!(
+            "cannot remove '{id}': {} is read-only or a symlink",
+            target_file.display()
+        )));
+    }
+    let existing = fs::read_to_string(&target_file).map_err(|source| RexipeError::Io {
+        path: target_file.clone(),
         source,
     })?;
     let updated = remove_plugin_from_toml(&existing, &id)?;
-    write_file_atomic(&paths.config_path, &updated)?;
+    write_file_atomic(&target_file, &updated)?;
 
     if let Some(mut lock) = load_lockfile(&paths.lockfile_path)? {
         if lock.remove(&id) {
@@ -1179,6 +1548,7 @@ pub struct PluginListItem {
     pub enabled: bool,
     pub pin: bool,
     pub dev: bool,
+    pub transitive: bool,
     pub version: Option<String>,
     pub locked_version: Option<String>,
     pub locked_rev: Option<String>,
@@ -1194,9 +1564,10 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
     let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
     let registry = AdapterRegistry::default();
     let config_dir = paths.config_dir();
+    let active_specs = collect_active_specs(paths, &cfg, TargetOs::current(), Discovery::BestEffort)?;
 
     let mut items = Vec::new();
-    for (id, spec) in &cfg.plugins {
+    for (id, (spec, is_transitive)) in &active_specs {
         let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
         let installed = root.is_dir();
         let locked = lock.find(id);
@@ -1232,6 +1603,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             enabled: spec.enabled,
             pin: spec.pin,
             dev: is_dev,
+            transitive: *is_transitive,
             version: spec.version.as_ref().map(ToString::to_string),
             locked_version,
             locked_rev,
@@ -1286,8 +1658,9 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                 let registry = AdapterRegistry::default();
                 let config_dir = paths.config_dir();
                 let current_os = TargetOs::current();
+                let active_specs = collect_active_specs(paths, &cfg, current_os, Discovery::BestEffort)?;
                 let mut resolved_all = Vec::new();
-                for (id, spec) in &cfg.plugins {
+                for (id, (spec, _is_transitive)) in &active_specs {
                     if !spec.enabled || !spec.applies_to_os(current_os) {
                         continue;
                     }
@@ -1398,7 +1771,14 @@ pub fn cmd_clean(
     dry_run: bool,
 ) -> Result<CleanReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
-    let declared: BTreeSet<String> = cfg.plugins.keys().map(ToString::to_string).collect();
+    let active_specs =
+        collect_active_specs(paths, &cfg, TargetOs::current(), Discovery::RequireComplete)?;
+    let declared: BTreeSet<&str> = active_specs.keys().map(PluginId::as_str).collect();
+    let lock = if prune_lock {
+        load_lockfile(&paths.lockfile_path)?
+    } else {
+        None
+    };
 
     let mut removed_dirs = Vec::new();
     let store = paths.store_dir();
@@ -1412,7 +1792,7 @@ pub fn cmd_clean(
                 source,
             })?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !declared.contains(&name) {
+            if !declared.contains(name.as_str()) {
                 let path = entry.path();
                 if !dry_run {
                     fs::remove_dir_all(&path).map_err(|source| RexipeError::Io {
@@ -1426,18 +1806,17 @@ pub fn cmd_clean(
     }
 
     let mut pruned_lock_entries = Vec::new();
-    if prune_lock {
-        if let Some(mut lock) = load_lockfile(&paths.lockfile_path)? {
-            for p in &lock.plugin {
-                if !declared.contains(p.id.as_str()) {
-                    pruned_lock_entries.push(p.id.to_string());
-                }
+    if let Some(mut lock) = lock {
+        lock.plugin.retain(|p| {
+            let keep = active_specs.contains_key(&p.id);
+            if !keep {
+                pruned_lock_entries.push(p.id.to_string());
             }
-            if !pruned_lock_entries.is_empty() && !dry_run {
-                lock.plugin.retain(|p| declared.contains(p.id.as_str()));
-                let text = lock.to_toml_string().map_err(RexipeError::Runtime)?;
-                write_file_atomic(&paths.lockfile_path, &text)?;
-            }
+            keep
+        });
+        if !pruned_lock_entries.is_empty() && !dry_run {
+            let text = lock.to_toml_string().map_err(RexipeError::Runtime)?;
+            write_file_atomic(&paths.lockfile_path, &text)?;
         }
     }
 
@@ -1637,6 +2016,6 @@ fn reload_rex_if_present() -> Result<bool, RexipeError> {
             "rex config check failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))),
-        Err(_) => Ok(false),
+        Err(e) => Err(RexipeError::Runtime(format!("failed to run rex config check: {e}"))),
     }
 }

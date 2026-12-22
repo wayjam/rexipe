@@ -83,16 +83,17 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 | Command | Purpose |
 | :--- | :--- |
 | `rexipe init [--no-sync]` | Create starter `plugins.toml`, add the marked loader block to `init.lua` (unless read-only), and run initial sync |
-| `rexipe sync [--locked] [--no-reload]` | Clone missing plugins, verify lockfile, write `manifest.lua`, `loader.lua`, and `ui.lua`, reload Rex |
+| `rexipe sync [--locked] [--no-reload]` | Clone missing plugins, verify lockfile, write `manifest.lua`, `loader.lua`, and `ui.lua`, reload Rex (auto-rolls back on failed `rex config check`) |
 | `rexipe lock` | Resolve missing lock entries into `plugins.lock` without reloading Rex |
-| `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, skip `pin = true` plugins |
+| `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, skip `pin = true` plugins, preserve transitive dependencies |
+| `rexipe rollback [--no-reload]` | Restore the previous `manifest.lua`, `plugins.lock`, and locked Git checkouts |
 | `rexipe build [id] [--yes] [--force]` | Run gated plugin build commands (including user `build` overrides such as `npm ci`) and record `built_rev` plus `build_cmd_hash` |
 | `rexipe add <source> [--id <id>] [--version <ver>] [--build <cmd>]` | Add a plugin to `plugins.toml` (preserving comments) and sync |
-| `rexipe remove <id>` | Remove a plugin from `plugins.toml` and `plugins.lock`, then sync |
-| `rexipe list` | Print declared plugins, enabled state, and locked revision |
+| `rexipe remove <id>` | Remove a plugin from `plugins.toml` or its included fragment file and `plugins.lock`, then sync |
+| `rexipe list` | Show declared plugins and discovered dependencies. Use `--json` to see the `transitive` flag. |
 | `rexipe doctor` | Check config, Git, Rex binary and API revision, checkout presence, pending builds, `package.json` deps, and `requires.bins` |
 | `rexipe service <enable\|disable\|status\|run> [id]` | Opt-in OS-native service management (`systemd --user` / `launchd`) or foreground runner for `[service]` / `[events]` plugins |
-| `rexipe clean [--lock] [--dry-run]` | Remove undeclared plugin directories and optional stale lock entries |
+| `rexipe clean [--lock] [--dry-run]` | Remove unused plugin directories and optionally prune stale lock entries. If an active plugin is missing or fails to resolve, cleanup stops before deletion. |
 
 Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.
 

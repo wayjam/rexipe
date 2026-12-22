@@ -118,7 +118,7 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 
 ## 4. Runtime loader (`manifest.lua`, `loader.lua`, and `ui.lua`)
 
-`rexipe` writes all three files atomically (temporary file then rename) into `<data_dir>`.
+`rexipe` writes each runtime file atomically into `<data_dir>`. After a successful `sync`, `update`, or `build` that writes the manifest, `<data_dir>/previous/` holds the previous generation for `rexipe rollback`. If `rex config check` fails during reload, rexipe restores the previous manifest, any lockfile it changed, and Git revisions it switched during the operation. If recovery fails, rexipe reports both errors. Rollback does not undo user configuration edits or build script side effects.
 
 `manifest.lua` includes a `runtime` table with `rexipe_bin`, `config_path`, `lockfile_path`, `data_dir`, `config_readonly`, `ui_actions`, and `strict`.
 

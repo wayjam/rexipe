@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use rexipe::commands::{
-    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_remove,
+    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_remove, cmd_rollback,
     cmd_service_disable, cmd_service_enable, cmd_service_run, cmd_service_status, cmd_sync,
     cmd_update, load_user_config, InitLuaStatus, RuntimePaths,
 };
@@ -77,6 +77,10 @@ enum Commands {
         lock: bool,
         #[arg(long)]
         dry_run: bool,
+    },
+    Rollback {
+        #[arg(long)]
+        no_reload: bool,
     },
     Service {
         #[command(subcommand)]
@@ -322,6 +326,23 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                     report.removed_dirs.len(),
                     report.pruned_lock_entries.len(),
                     report.dry_run
+                );
+            }
+        }
+        Commands::Rollback { no_reload } => {
+            let report = cmd_rollback(&paths, no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "rolled back manifest={} lockfile={} checkouts={} reloaded={}",
+                    report.manifest_restored,
+                    report.lockfile_restored,
+                    report.checkouts_restored.len(),
+                    report.reloaded
                 );
             }
         }
