@@ -41,13 +41,29 @@ local function build_argv(runtime, subargs)
   return argv
 end
 
+local function execute(runtime, argv)
+  if not runtime.host_id then
+    return rex.exec(argv, { timeout = 15 })
+  end
+  local res, err = rex.exec.session(argv, { timeout = 15 })
+  if not res then
+    return nil, err
+  end
+  if res.truncated or res.timed_out then
+    return nil, res.timed_out and "rexipe timed out" or "rexipe output was truncated"
+  end
+  res.stdout = res.output
+  res.stderr = res.output
+  return res
+end
+
 local function exec_json(runtime, subargs)
   local args_with_json = { "--json" }
   for _, arg in ipairs(subargs) do
     table.insert(args_with_json, arg)
   end
   local argv = build_argv(runtime, args_with_json)
-  local res, err = rex.exec(argv, { timeout = 15 })
+  local res, err = execute(runtime, argv)
   if not res then
     return nil, err or "failed to execute rexipe", nil
   end
@@ -58,7 +74,12 @@ local function exec_json(runtime, subargs)
     end
     return nil, msg, res
   end
-  local data, decode_err = rex.json.decode(res.stdout)
+  local text = res.stdout
+  if runtime.host_id and subargs[1] == "doctor" and not res.ok then
+    -- A session terminal combines the JSON report and the CLI's stderr diagnostic.
+    text = text:match("^(.*\n})\nerror:") or text
+  end
+  local data, decode_err = rex.json.decode(text)
   if data == nil then
     return nil, decode_err or "failed to decode rexipe JSON output", res
   end
@@ -74,7 +95,10 @@ local function run_in_layer(argv)
       exit = { on_completion = false },
     },
   }
-  local res, err = rex.session.new_layer{ layout = layout }
+  local res, err = rex.session.new_layer{
+    layout = layout,
+    bounds = { 0.1, 0.15, 0.8, 0.7 },
+  }
   if res == nil then
     res, err = rex.session.new_window{ layout = layout }
   end
@@ -312,7 +336,7 @@ local function run_remove(runtime, preselected_id)
   end
 
   for _, id in ipairs(selected) do
-    local res, exec_err = rex.exec(build_argv(runtime, { "remove", id, "--no-reload" }), { timeout = 15 })
+    local res, exec_err = execute(runtime, build_argv(runtime, { "remove", id, "--no-reload" }))
     if not res then
       error(exec_err or ("failed to remove " .. id), 0)
     end
@@ -338,7 +362,7 @@ local function run_doctor(runtime)
     },
     {
       id = "__env__",
-      title = "Environment Status",
+      title = "Environment Status · Rex API " .. tostring(report.rex_api_revision or "unknown"),
       subtitle = "config=" .. tostring(report.config_exists) .. " lockfile=" .. tostring(report.lockfile_exists) .. " git=" .. tostring(report.git_available) .. " rex=" .. tostring(report.rex_available),
       icon = "gear",
       detail = (#(report.issues or {}) == 0 and #(report.missing_bins or {}) == 0) and "ok" or "issues",
@@ -525,7 +549,24 @@ function M.register(runtime)
     return false
   end
 
-  rex.action{
+  local function register(action)
+    if runtime.host_id then
+      local run = action.run
+      action.run = function(ctx, args)
+        local status, err = rex.call("server.status")
+        if not status then
+          error(err, 0)
+        end
+        if not ctx.session_id or status.host_id ~= runtime.host_id then
+          error("Select a session on " .. (runtime.host_label or runtime.host_id) .. " to manage its plugins", 0)
+        end
+        return run(ctx, args)
+      end
+    end
+    rex.action(action)
+  end
+
+  register{
     name = "rexipe_manage",
     title = "Plugins: Manage...",
     description = "Browse installed Rex plugins and run plugin manager actions",
@@ -536,7 +577,7 @@ function M.register(runtime)
     end,
   }
 
-  rex.action{
+  register{
     name = "rexipe_sync",
     title = runtime.config_readonly and "Plugins: Sync (Locked)" or "Plugins: Sync",
     description = "Synchronize declared Rex plugins and regenerate manifest.lua",
@@ -547,7 +588,7 @@ function M.register(runtime)
     end,
   }
 
-  rex.action{
+  register{
     name = "rexipe_doctor",
     title = "Plugins: Doctor",
     description = "Inspect Rex plugin environment, dependency graph, and missing binaries",
@@ -558,7 +599,7 @@ function M.register(runtime)
     end,
   }
 
-  rex.action{
+  register{
     name = "rexipe_build",
     title = "Plugins: Build...",
     description = "Confirm and run a plugin build command in a floating terminal",
@@ -570,7 +611,7 @@ function M.register(runtime)
   }
 
   if not runtime.config_readonly then
-    rex.action{
+    register{
       name = "rexipe_add",
       title = "Plugins: Install...",
       description = "Add a new plugin to plugins.toml and sync",
@@ -581,7 +622,7 @@ function M.register(runtime)
       end,
     }
 
-    rex.action{
+    register{
       name = "rexipe_update",
       title = "Plugins: Update...",
       description = "Update one or all unpinned Rex plugins",
@@ -592,7 +633,7 @@ function M.register(runtime)
       end,
     }
 
-    rex.action{
+    register{
       name = "rexipe_remove",
       title = "Plugins: Remove...",
       description = "Remove one or more plugins from plugins.toml",

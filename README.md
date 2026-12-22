@@ -118,4 +118,17 @@ When `pm.load()` runs inside Rex, `loader.lua` automatically loads `ui.lua` and 
 
 Long-running operations (`sync`, `update`, `build`, `add`, `remove`) open in a Rex floating terminal layer (`rex.session.new_layer`) so they never hit Rex's 30-second action timeout or `rex config reload` conflicts. Set `ui_actions = false` under `[settings]` in `plugins.toml` to disable UI action registration.
 
+### Manage a remote host from Rex for Mac
+
+[Rex for Mac loads palette actions from the Mac's configuration](https://www.superlogical.com/rex/docs/reference/lua#where-lua-runs), even in a remote session. If you only run rexipe on the remote host, copy `lua/ui.lua` to `~/.local/share/rex/rexipe-client/ui.lua` on the Mac. Add the following to the Mac's `~/.config/rex/init.lua` instead of loading a second set of local rexipe actions.
+
+```lua
+dofile(os.getenv("HOME") .. "/.local/share/rex/rexipe-client/ui.lua").register{
+  host_id = "REPLACE_WITH_SERVER_HOST_ID",
+  host_label = "studio",
+  rexipe_bin = "/home/user/.local/bin/rexipe",
+}
+```
+
+Use the `host` UUID from `rex -S studio whoami`. Set `host_label` to your host name and `rexipe_bin` to the absolute path on that host. For a read-only plugin configuration, add `config_readonly = true`. Run `rex config check` and `rex config reload` on the Mac. Select a session on that host and search for `Plugins` in the palette. The actions check the session's host ID before running commands. They require `rex.exec.session` on the Mac.
 See `docs/SPEC.md` for full schemas and exit codes.
