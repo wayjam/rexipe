@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
 use rexipe::commands::{
-    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_remove, cmd_rollback,
-    cmd_service_disable, cmd_service_enable, cmd_service_run, cmd_service_status, cmd_sync,
-    cmd_update, load_user_config, InitLuaStatus, RuntimePaths,
+    cmd_add, cmd_build_with_options, cmd_clean, cmd_client_setup, cmd_doctor, cmd_init, cmd_list,
+    cmd_outdated, cmd_remove, cmd_rollback, cmd_service_disable, cmd_service_enable,
+    cmd_service_run, cmd_service_status, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_options,
+    cmd_update, load_user_config, InitLuaStatus, PluginBoolField, RuntimePaths,
 };
 use rexipe::error::RexipeError;
 use std::path::PathBuf;
@@ -38,6 +39,8 @@ enum Commands {
         locked: bool,
         #[arg(long)]
         no_reload: bool,
+        #[arg(long)]
+        dry_run: bool,
     },
     Lock,
     Update {
@@ -70,7 +73,28 @@ enum Commands {
         #[arg(long)]
         no_reload: bool,
     },
+    Enable {
+        id: String,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    Disable {
+        id: String,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    Pin {
+        id: String,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    Unpin {
+        id: String,
+        #[arg(long)]
+        no_reload: bool,
+    },
     List,
+    Outdated,
     Doctor,
     Clean {
         #[arg(long)]
@@ -86,6 +110,10 @@ enum Commands {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    Client {
+        #[command(subcommand)]
+        action: ClientAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -94,6 +122,22 @@ enum ServiceAction {
     Disable { id: String },
     Status { id: Option<String> },
     Run { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClientAction {
+    Setup {
+        #[arg(long = "host")]
+        hosts: Vec<String>,
+        #[arg(long)]
+        rexipe_bin: Option<String>,
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        #[arg(long)]
+        include_local: bool,
+        #[arg(long)]
+        write_init: bool,
+    },
 }
 
 fn short_rev(rev: &str) -> &str {
@@ -148,12 +192,25 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                 println!("next: rexipe add github:owner/repo");
             }
         }
-        Commands::Sync { locked, no_reload } => {
-            let report = cmd_sync(&paths, locked, no_reload)?;
+        Commands::Sync {
+            locked,
+            no_reload,
+            dry_run,
+        } => {
+            let report = cmd_sync_with_options(&paths, locked, no_reload, dry_run)?;
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else if dry_run {
+                for item in &report.planned {
+                    println!("{}\t{}\t{}", item.id, item.action, item.detail);
+                }
+                println!(
+                    "dry-run: {} active, {} skipped (no files modified)",
+                    report.synced.len(),
+                    report.skipped.len()
                 );
             } else {
                 println!(
@@ -217,7 +274,8 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
             force,
             no_reload,
         } => {
-            let report = cmd_build(&paths, id.as_deref(), yes, force, no_reload)?;
+            let report =
+                cmd_build_with_options(&paths, id.as_deref(), yes, force, no_reload, !cli.json)?;
             if cli.json {
                 println!(
                     "{}",
@@ -267,6 +325,50 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                 println!("removed '{id}'; synced {} plugin(s)", report.synced.len());
             }
         }
+        Commands::Enable { id, no_reload } => {
+            let report = cmd_set_plugin_flag(&paths, &id, PluginBoolField::Enabled, true, no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!("enabled '{id}'; synced {} plugin(s)", report.synced.len());
+            }
+        }
+        Commands::Disable { id, no_reload } => {
+            let report = cmd_set_plugin_flag(&paths, &id, PluginBoolField::Enabled, false, no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!("disabled '{id}'; synced {} plugin(s)", report.synced.len());
+            }
+        }
+        Commands::Pin { id, no_reload } => {
+            let report = cmd_set_plugin_flag(&paths, &id, PluginBoolField::Pin, true, no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!("pinned '{id}'; synced {} plugin(s)", report.synced.len());
+            }
+        }
+        Commands::Unpin { id, no_reload } => {
+            let report = cmd_set_plugin_flag(&paths, &id, PluginBoolField::Pin, false, no_reload)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!("unpinned '{id}'; synced {} plugin(s)", report.synced.len());
+            }
+        }
         Commands::List => {
             let items = cmd_list(&paths)?;
             if cli.json {
@@ -276,11 +378,80 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                 );
             } else {
                 for item in items {
-                    let rev = item.locked_rev.as_deref().unwrap_or("unlocked");
-                    println!(
-                        "{}\t{}\tenabled={}\t{}",
-                        item.id, item.source, item.enabled, rev
-                    );
+                    let ver = item
+                        .locked_version
+                        .as_deref()
+                        .or_else(|| item.locked_rev.as_deref().map(short_rev))
+                        .unwrap_or("local");
+                    let mut flags = Vec::new();
+                    if !item.enabled {
+                        flags.push("disabled");
+                    }
+                    if !item.installed {
+                        flags.push("not-installed");
+                    }
+                    if item.dev {
+                        flags.push("dev");
+                    }
+                    if item.transitive {
+                        flags.push("transitive");
+                    }
+                    if item.pin {
+                        flags.push("pinned");
+                    }
+                    if item.needs_build {
+                        flags.push("needs-build");
+                    }
+                    if item.has_service {
+                        flags.push("service");
+                    }
+                    let status = if flags.is_empty() {
+                        "ok".to_string()
+                    } else {
+                        flags.join(",")
+                    };
+                    println!("{}\t{}\t{}\t[{}]", item.id, item.source, ver, status);
+                }
+            }
+        }
+        Commands::Outdated => {
+            let items = cmd_outdated(&paths)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_default()
+                );
+            } else {
+                let mut any_outdated = false;
+                for item in &items {
+                    if item.outdated {
+                        any_outdated = true;
+                        let cur = item
+                            .current_version
+                            .as_deref()
+                            .or_else(|| item.current_rev.as_deref().map(short_rev))
+                            .unwrap_or("unlocked");
+                        let latest = item
+                            .latest_version
+                            .as_deref()
+                            .or_else(|| item.latest_rev.as_deref().map(short_rev))
+                            .unwrap_or("unknown");
+                        let tag = if item.pinned { " [pinned]" } else { "" };
+                        println!(
+                            "{}\t{} -> {} ({} -> {}){tag}",
+                            item.id,
+                            cur,
+                            latest,
+                            item.current_rev.as_deref().map(short_rev).unwrap_or("-"),
+                            item.latest_rev.as_deref().map(short_rev).unwrap_or("-"),
+                        );
+                        for commit in &item.commits {
+                            println!("  {commit}");
+                        }
+                    }
+                }
+                if !any_outdated {
+                    println!("all {} active plugin(s) are up to date", items.len());
                 }
             }
         }
@@ -394,6 +565,70 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
             ServiceAction::Run { id } => {
                 let code = cmd_service_run(&paths, &id)?;
                 return Ok(ExitCode::from(code as u8));
+            }
+        },
+        Commands::Client { action } => match action {
+            ClientAction::Setup {
+                hosts,
+                rexipe_bin,
+                install_dir,
+                include_local,
+                write_init,
+            } => {
+                let report = cmd_client_setup(
+                    &paths,
+                    &hosts,
+                    rexipe_bin.as_deref(),
+                    install_dir.as_deref(),
+                    include_local,
+                    write_init,
+                )?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else {
+                    println!("installed ui.lua: {}", report.ui_path.display());
+                    println!("discovered {} host(s):", report.hosts.len());
+                    for h in &report.hosts {
+                        println!(
+                            "  {}\t{}\t{}{}",
+                            h.host_label,
+                            h.host_id,
+                            h.rexipe_bin,
+                            if h.local_exec { " (local)" } else { "" }
+                        );
+                    }
+                    match report.init_lua_status {
+                        Some(InitLuaStatus::Created) => {
+                            println!("init.lua: {} (created)", report.init_lua_path.display());
+                        }
+                        Some(InitLuaStatus::Updated) => {
+                            println!("init.lua: {} (updated)", report.init_lua_path.display());
+                        }
+                        Some(InitLuaStatus::AlreadyConfigured) => {
+                            println!(
+                                "init.lua: {} (already configured)",
+                                report.init_lua_path.display()
+                            );
+                        }
+                        Some(InitLuaStatus::ReadonlySkipped) => {
+                            println!(
+                                "init.lua: {} (read-only, skipped)\nadd this snippet:\n{}",
+                                report.init_lua_path.display(),
+                                report.snippet
+                            );
+                        }
+                        None => {
+                            println!(
+                                "add this snippet to {} (or re-run with --write-init):\n{}",
+                                report.init_lua_path.display(),
+                                report.snippet
+                            );
+                        }
+                    }
+                }
             }
         },
     }

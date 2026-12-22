@@ -1,4 +1,5 @@
 use crate::error::RexipeError;
+use crate::fs_util::write_file_atomic;
 use crate::model::ir::ResolvedService;
 use crate::model::plugin_manifest::ServiceKind;
 use crate::model::source::{home_dir, PluginId};
@@ -194,6 +195,17 @@ pub fn render_launchd_plist(
         "    <key>REXIPE_DATA_DIR</key>\n    <string>{}</string>",
         escape_xml(&data_dir.to_string_lossy())
     );
+    if !svc.env.contains_key("PATH") {
+        let inherited_path = std::env::var("PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string());
+        let _ = writeln!(
+            out,
+            "    <key>PATH</key>\n    <string>{}</string>",
+            escape_xml(&inherited_path)
+        );
+    }
     for (k, v) in &svc.env {
         let _ = writeln!(
             out,
@@ -209,22 +221,22 @@ pub fn render_launchd_plist(
     out
 }
 
-fn write_unit_atomic(path: &Path, content: &str) -> Result<(), RexipeError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| RexipeError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+pub fn parse_launchctl_print_active(stdout: &str) -> bool {
+    let mut saw_running = false;
+    let mut saw_pid = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == "state = running" {
+            saw_running = true;
+        } else if trimmed == "state = not running" || trimmed == "state = waiting" {
+            return false;
+        } else if let Some(rest) = trimmed.strip_prefix("pid = ") {
+            if rest.trim().parse::<u32>().is_ok_and(|pid| pid > 0) {
+                saw_pid = true;
+            }
+        }
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content).map_err(|source| RexipeError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    fs::rename(&tmp, path).map_err(|source| RexipeError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    saw_running || saw_pid
 }
 
 #[cfg(target_os = "macos")]
@@ -249,7 +261,7 @@ pub fn enable_service(
     #[cfg(target_os = "macos")]
     {
         let content = render_launchd_plist(id, svc, data_dir, rex_bin);
-        write_unit_atomic(&unit_path, &content)?;
+        write_file_atomic(&unit_path, &content)?;
         let domain = format!("gui/{}", current_uid());
         let target = format!("{domain}/{}", launchd_label(id));
         let _ = Command::new("launchctl")
@@ -270,7 +282,7 @@ pub fn enable_service(
     #[cfg(not(target_os = "macos"))]
     {
         let content = render_systemd_unit(id, svc, data_dir, rex_bin);
-        write_unit_atomic(&unit_path, &content)?;
+        write_file_atomic(&unit_path, &content)?;
         let reload = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .output()
@@ -336,7 +348,10 @@ pub fn is_service_active(id: &PluginId) -> bool {
         Command::new("launchctl")
             .args(["print", &target])
             .output()
-            .is_ok_and(|o| o.status.success())
+            .is_ok_and(|o| {
+                o.status.success()
+                    && parse_launchctl_print_active(&String::from_utf8_lossy(&o.stdout))
+            })
     }
     #[cfg(not(target_os = "macos"))]
     {

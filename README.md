@@ -98,16 +98,19 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 | Command | Purpose |
 | :--- | :--- |
 | `rexipe init [--no-sync]` | Create starter `plugins.toml`, add the marked loader block to `init.lua` (unless read-only), and run initial sync |
-| `rexipe sync [--locked] [--no-reload]` | Clone missing plugins, verify lockfile, write `manifest.lua`, `loader.lua`, and `ui.lua`, reload Rex (auto-rolls back on failed `rex config check`) |
+| `rexipe sync [--locked] [--dry-run] [--no-reload]` | Clone missing plugins, verify lockfile and release asset hashes, write `manifest.lua`, `loader.lua`, and `ui.lua`, reload Rex (auto-rolls back on failed `rex config check`) |
 | `rexipe lock` | Resolve missing lock entries into `plugins.lock` without reloading Rex |
-| `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, skip `pin = true` plugins, preserve transitive dependencies |
+| `rexipe outdated` | Fetch remote repositories in parallel and report available updates without modifying disk |
+| `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, download updated release assets, skip `pin = true` plugins, preserve transitive dependencies |
 | `rexipe rollback [--no-reload]` | Restore the previous `manifest.lua`, `plugins.lock`, and locked Git checkouts |
-| `rexipe build [id] [--yes] [--force]` | Run gated plugin build commands (including user `build` overrides such as `npm ci`) and record `built_rev` plus `build_cmd_hash` |
-| `rexipe add <source> [--id <id>] [--version <ver>] [--build <cmd>]` | Add a plugin to `plugins.toml` (preserving comments) and sync |
-| `rexipe remove <id>` | Remove a plugin from `plugins.toml` or its included fragment file and `plugins.lock`, then sync |
-| `rexipe list` | Show declared plugins and discovered dependencies. Use `--json` to see the `transitive` flag. |
-| `rexipe doctor` | Check config, Git, Rex binary and API revision, checkout presence, pending builds, `package.json` deps, and `requires.bins` |
+| `rexipe build [id] [--yes] [--force]` | Stream gated plugin build commands (direct or transitive) and record `built_rev` plus `build_cmd_hash` |
+| `rexipe add <source> [--id <id>] [--version <ver>] [--build <cmd>]` | Transactionally add a plugin to `plugins.toml` (preserving comments) and sync; rolls back `plugins.toml` if sync/check fails |
+| `rexipe remove <id>` | Transactionally remove a plugin from `plugins.toml` or its included fragment file and `plugins.lock`, sync, and disable its installed service unit if present |
+| `rexipe enable\|disable\|pin\|unpin <id>` | Transactionally toggle `enabled` or `pin` in `plugins.toml` (or its fragment) and sync |
+| `rexipe list` | Show declared and transitive plugins with version and status tags (`dev`, `transitive`, `pinned`, `needs-build`, `service`, `disabled`); `--json` also includes `build_cmd` and `has_service` |
+| `rexipe doctor` | Check config, Git, Rex binary and API revision, checkout presence, pending builds, release asset lock drift, `package.json` deps, and `requires.bins` |
 | `rexipe service <enable\|disable\|status\|run> [id]` | Opt-in OS-native service management (`systemd --user` / `launchd`) or foreground runner for `[service]` / `[events]` plugins |
+| `rexipe client setup [--host <label>...] [--include-local] [--write-init]` | Install `ui.lua` on a local Rex client (e.g. Mac), discover server host UUIDs from `rex hosts`, and generate or write the multi-host palette snippet |
 | `rexipe clean [--lock] [--dry-run]` | Remove unused plugin directories and optionally prune stale lock entries. If an active plugin is missing or fails to resolve, cleanup stops before deletion. |
 
 Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.
@@ -127,15 +130,21 @@ Config files support splitting via `include = ["plugins.d/*.toml"]`, and `config
 
 When `pm.load()` runs inside Rex, `loader.lua` automatically loads `ui.lua` and registers native `rex.action` commands under the `Plugins` category in the Command Palette:
 
-- `rexipe_manage` (`Plugins: Manage...`) opens an interactive `rex.ui.pick` overview of all declared and transitive plugins (showing `dev`, `transitive`, `needs build`, and `pinned` states), quick actions including rollback, and per-plugin menus with optional `Service: Status`, `Service: Enable`, and `Service: Disable` entries.
-- `rexipe_sync` (`Plugins: Sync`), `rexipe_doctor` (`Plugins: Doctor`), and `rexipe_build` (`Plugins: Build...`) run directly from the palette.
+- `rexipe_manage` (`Plugins: Manage...`) opens an interactive `rex.ui.pick` overview of all declared and transitive plugins (showing `dev`, `transitive`, `needs build`, and `pinned` states), quick actions (`Sync`, `Preview Sync (Dry Run)`, `Check Outdated Plugins`, `Rollback`, `Doctor`), and per-plugin menus with `Enable`/`Disable`, `Pin`/`Unpin`, exact-command `Build` confirmation, and optional `Service: Status`/`Enable`/`Disable` entries.
+- `rexipe_sync` (`Plugins: Sync`), `rexipe_doctor` (`Plugins: Doctor`, with click-to-fix jumps for pending builds and sync issues), and `rexipe_build` (`Plugins: Build...`, filtered to plugins declaring a build command and displaying the exact shell command before confirmation) run directly from the palette.
 - `rexipe_add` (`Plugins: Install...`), `rexipe_update` (`Plugins: Update...`), and `rexipe_remove` (`Plugins: Remove...`) are registered when `plugins.toml` is writable, and automatically hidden when `plugins.toml` is a symlink or read-only file (such as Nix Home Manager).
 
 Long-running operations (`sync`, `update`, `build`, `add`, `remove`) open in a Rex floating terminal layer (`rex.session.new_layer`) so they never hit Rex's 30-second action timeout or `rex config reload` conflicts. Set `ui_actions = false` under `[settings]` in `plugins.toml` to disable UI action registration.
 
 ### Manage a remote host from Rex for Mac
 
-[Rex for Mac loads palette actions from the Mac's configuration](https://www.superlogical.com/rex/docs/reference/lua#where-lua-runs), even in a remote session. If you only run rexipe on the remote host, copy `lua/ui.lua` to `~/.local/share/rex/rexipe-client/ui.lua` on the Mac. Add the following to the Mac's `~/.config/rex/init.lua` instead of loading a second set of local rexipe actions.
+[Rex for Mac loads palette actions from the Mac's configuration](https://www.superlogical.com/rex/docs/reference/lua#where-lua-runs), even in a remote session. On the Mac, run `rexipe client setup` (or `rexipe client setup --write-init`) to install `ui.lua` into `~/.local/share/rex/rexipe-client/ui.lua` and generate the `hosts` map automatically from `rex hosts`:
+
+```sh
+rexipe client setup --host studio --write-init
+```
+
+Or configure `~/.config/rex/init.lua` manually:
 
 ```lua
 dofile(os.getenv("HOME") .. "/.local/share/rex/rexipe-client/ui.lua").register{
@@ -148,5 +157,5 @@ dofile(os.getenv("HOME") .. "/.local/share/rex/rexipe-client/ui.lua").register{
 }
 ```
 
-Add one entry under `hosts` per server you manage, using the `host` UUID from `rex -S <host> whoami`. Set `host_label` to your host name, `rexipe_bin` to the absolute path on that host, `config_readonly = true` for read-only plugin configs, or `local_exec = true` for the Mac itself. A single-host table with top-level `host_id` is also supported. Run `rex config check` and `rex config reload` on the Mac, select a session on a configured host, and search for `Plugins` in the palette. Remote entries run commands through `rex.exec.session`.
+Add one entry under `hosts` per server you manage, using the `host_id` UUID from `rex -S <host> whoami --json`. Set `host_label` to your host name, `rexipe_bin` to the absolute path on that host, `config_readonly = true` for read-only plugin configs, or `local_exec = true` for the Mac itself. A single-host table with top-level `host_id` is also supported. Run `rex config check` and `rex config reload` on the Mac, select a session on a configured host, and search for `Plugins` in the palette. Remote entries run commands through `rex.exec.session`.
 See `docs/SPEC.md` for full schemas and exit codes.

@@ -64,3 +64,27 @@ pub fn remove_plugin_from_toml(raw: &str, id: &PluginId) -> Result<String, Rexip
 
     Ok(doc.to_string())
 }
+
+pub fn set_plugin_bool_field(
+    raw: &str,
+    id: &PluginId,
+    field: &str,
+    val: bool,
+) -> Result<String, RexipeError> {
+    let mut doc: DocumentMut = raw
+        .parse()
+        .map_err(|e| RexipeError::Config(format!("failed to parse plugins.toml: {e}")))?;
+
+    let plugins = doc
+        .get_mut("plugins")
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| RexipeError::Config(format!("plugin '{id}' not found in plugins.toml")))?;
+
+    let entry = plugins
+        .get_mut(id.as_str())
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| RexipeError::Config(format!("plugin '{id}' not found in plugins.toml")))?;
+
+    entry[field] = value(val);
+    Ok(doc.to_string())
+}

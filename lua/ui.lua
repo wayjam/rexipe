@@ -57,6 +57,74 @@ local function execute(runtime, argv)
   return res
 end
 
+local function strip_terminal_noise(text)
+  if type(text) ~= "string" then
+    return ""
+  end
+  local clean = text:gsub("\r", "")
+  clean = clean:gsub("\27%[[0-9;?]*[ -/]*[@-~]", "")
+  clean = clean:gsub("\27%][^\7\27]*[\7]", "")
+  return clean
+end
+
+local function extract_json_document(text)
+  local len = #text
+  local pos = 1
+  while pos <= len do
+    local start_idx = text:find("[%{%[]", pos)
+    if not start_idx then
+      return nil
+    end
+    local at_line_start = (start_idx == 1) or (text:sub(start_idx - 1, start_idx - 1) == "\n")
+    if at_line_start then
+      local open_ch = text:sub(start_idx, start_idx)
+      local close_ch = (open_ch == "{") and "}" or "]"
+      local depth = 0
+      local in_str = false
+      local escaped = false
+      local i = start_idx
+      while i <= len do
+        local ch = text:sub(i, i)
+        if in_str then
+          if escaped then
+            escaped = false
+          elseif ch == "\\" then
+            escaped = true
+          elseif ch == "\"" then
+            in_str = false
+          end
+        else
+          if ch == "\"" then
+            in_str = true
+          elseif ch == open_ch then
+            depth = depth + 1
+          elseif ch == close_ch then
+            depth = depth - 1
+            if depth == 0 then
+              local candidate = text:sub(start_idx, i)
+              local decoded = rex.json.decode(candidate)
+              if decoded ~= nil then
+                return decoded
+              end
+              break
+            end
+          end
+        end
+        i = i + 1
+      end
+    end
+    pos = start_idx + 1
+  end
+  return nil
+end
+
+local function title_with_host(runtime, base)
+  if type(runtime.host_label) == "string" and #runtime.host_label > 0 then
+    return base .. " [" .. runtime.host_label .. "]"
+  end
+  return base
+end
+
 local function exec_json(runtime, subargs)
   local args_with_json = { "--json" }
   for _, arg in ipairs(subargs) do
@@ -74,12 +142,11 @@ local function exec_json(runtime, subargs)
     end
     return nil, msg, res
   end
-  local text = res.stdout
-  if runtime.use_session_exec and subargs[1] == "doctor" and not res.ok then
-    -- A session terminal combines the JSON report and the CLI's stderr diagnostic.
-    text = text:match("^(.*\n})\nerror:") or text
+  local clean = strip_terminal_noise(res.stdout)
+  local data, decode_err = rex.json.decode(clean)
+  if data == nil then
+    data = extract_json_document(clean)
   end
-  local data, decode_err = rex.json.decode(text)
   if data == nil then
     return nil, decode_err or "failed to decode rexipe JSON output", res
   end
@@ -166,9 +233,47 @@ local function run_sync(runtime)
   return run_in_layer(build_argv(runtime, { "sync" }))
 end
 
+local function run_sync_dry_run(runtime)
+  local args = { "sync", "--dry-run" }
+  if runtime.config_readonly then
+    table.insert(args, "--locked")
+  end
+  local report = exec_json(runtime, args)
+  if not report or type(report.planned) ~= "table" then
+    return run_in_layer(build_argv(runtime, args))
+  end
+
+  local items = {
+    {
+      id = "__run_sync__",
+      title = runtime.config_readonly and "Run Sync (Locked)" or "Run Sync Now",
+      subtitle = tostring(#(report.synced or {})) .. " active, " .. tostring(#(report.skipped or {})) .. " skipped",
+      icon = "terminal",
+    },
+  }
+  for _, entry in ipairs(report.planned) do
+    table.insert(items, {
+      id = "plan:" .. tostring(entry.id),
+      title = tostring(entry.id),
+      subtitle = tostring(entry.detail or ""),
+      icon = "package",
+      detail = tostring(entry.action or ""),
+    })
+  end
+
+  local choice = rex.ui.pick{
+    title = title_with_host(runtime, "Sync Preview (Dry Run)"),
+    placeholder = "Inspect planned changes or run sync...",
+    items = items,
+  }
+  if choice == "__run_sync__" then
+    return run_sync(runtime)
+  end
+end
+
 local function run_add(runtime)
   local source = rex.ui.input{
-    title = "Install Rex Plugin",
+    title = title_with_host(runtime, "Install Rex Plugin"),
     placeholder = "github:owner/repo, git:https://..., or path:./dir",
     confirm = "Next",
   }
@@ -229,7 +334,7 @@ local function run_update(runtime, target_id)
   end
 
   local choice = rex.ui.pick{
-    title = "Update Rex Plugins",
+    title = title_with_host(runtime, "Update Rex Plugins"),
     placeholder = "Choose a plugin or Update All...",
     items = items,
   }
@@ -242,15 +347,36 @@ local function run_update(runtime, target_id)
   return run_in_layer(build_argv(runtime, { "update", choice }))
 end
 
-local function run_build_for_plugin(runtime, plugin_id)
+local function has_build_cmd(item)
+  return type(item.build_cmd) == "string" and #trim(item.build_cmd) > 0
+end
+
+local function run_build_for_plugin(runtime, plugin_id, build_cmd)
+  local cmd_text = build_cmd
+  if type(cmd_text) ~= "string" or #trim(cmd_text) == 0 then
+    local plugins = exec_json(runtime, { "list" })
+    if type(plugins) == "table" then
+      for _, item in ipairs(plugins) do
+        if item.id == plugin_id and has_build_cmd(item) then
+          cmd_text = item.build_cmd
+          break
+        end
+      end
+    end
+  end
+
+  local cmd_subtitle = (type(cmd_text) == "string" and #trim(cmd_text) > 0)
+    and ("Command: " .. cmd_text)
+    or "Execute build command in a floating terminal"
+
   local confirm = rex.ui.pick{
-    title = "Confirm Build for " .. plugin_id,
-    placeholder = "Approve running this plugin's build command?",
+    title = title_with_host(runtime, "Confirm Build: " .. plugin_id),
+    placeholder = cmd_subtitle,
     items = {
       {
         id = "yes",
         title = "Run Build (--yes)",
-        subtitle = "Execute build command in a floating terminal",
+        subtitle = cmd_subtitle,
         icon = "terminal",
       },
       {
@@ -274,30 +400,33 @@ local function run_build(runtime)
   end
 
   local items = {}
+  local by_id = {}
   for _, item in ipairs(plugins) do
-    if item.enabled and item.installed and not is_local_item(item) then
+    if item.enabled and item.installed and not is_local_item(item) and has_build_cmd(item) then
+      by_id[item.id] = item
       table.insert(items, {
         id = item.id,
         title = item.id,
-        subtitle = item.source,
+        subtitle = item.build_cmd,
         icon = "terminal",
         detail = item.needs_build and "needs build" or format_plugin_detail(item),
       })
     end
   end
   if #items == 0 then
-    error("no installed plugins found", 0)
+    error("no buildable plugins found", 0)
   end
 
   local choice = rex.ui.pick{
-    title = "Build Rex Plugin",
+    title = title_with_host(runtime, "Build Rex Plugin"),
     placeholder = "Select plugin to build...",
     items = items,
   }
   if choice == nil then
     return
   end
-  return run_build_for_plugin(runtime, choice)
+  local chosen = by_id[choice]
+  return run_build_for_plugin(runtime, choice, chosen and chosen.build_cmd or nil)
 end
 
 local function run_remove(runtime, preselected_id)
@@ -340,7 +469,7 @@ local function run_remove(runtime, preselected_id)
   end
 
   local selected = rex.ui.pick{
-    title = "Remove Rex Plugins",
+    title = title_with_host(runtime, "Remove Rex Plugins"),
     placeholder = "Select one or more plugins to remove...",
     multiple = true,
     confirm = "Remove",
@@ -388,11 +517,22 @@ local function run_doctor(runtime)
     },
   }
 
+  local fix_actions = {}
   for i, issue in ipairs(report.issues or {}) do
+    local item_id = "issue:" .. tostring(i)
+    local subtitle = "Issue"
+    local build_target = issue:match("rexipe build ([a-z0-9%.%_%-]+) %-%-yes")
+    if build_target then
+      subtitle = "Select to review and build " .. build_target
+      fix_actions[item_id] = { kind = "build", id = build_target }
+    elseif issue:find("rexipe sync", 1, true) or issue:find("not installed at ", 1, true) then
+      subtitle = "Select to run rexipe sync"
+      fix_actions[item_id] = { kind = "sync" }
+    end
     table.insert(items, {
-      id = "issue:" .. tostring(i),
+      id = item_id,
       title = issue,
-      subtitle = "Issue",
+      subtitle = subtitle,
       icon = "tag",
     })
   end
@@ -407,18 +547,90 @@ local function run_doctor(runtime)
   end
 
   local choice = rex.ui.pick{
-    title = "Rex Plugins Doctor",
-    placeholder = "Inspect diagnostics...",
+    title = title_with_host(runtime, "Rex Plugins Doctor"),
+    placeholder = "Inspect diagnostics or select a fixable issue...",
     items = items,
   }
   if choice == "__terminal__" then
     return run_in_layer(build_argv(runtime, { "doctor" }))
   end
+  local fix = choice and fix_actions[choice]
+  if fix then
+    if fix.kind == "build" then
+      return run_build_for_plugin(runtime, fix.id, nil)
+    elseif fix.kind == "sync" then
+      return run_sync(runtime)
+    end
+  end
+end
+
+local function run_outdated(runtime)
+  local entries = exec_json(runtime, { "outdated" })
+  if type(entries) ~= "table" then
+    return run_in_layer(build_argv(runtime, { "outdated" }))
+  end
+
+  local items = {}
+  local outdated_count = 0
+  for _, entry in ipairs(entries) do
+    if entry.outdated then
+      outdated_count = outdated_count + 1
+      local cur = (type(entry.current_version) == "string" and #entry.current_version > 0)
+        and entry.current_version
+        or short_rev(entry.current_rev)
+      local latest = (type(entry.latest_version) == "string" and #entry.latest_version > 0)
+        and entry.latest_version
+        or short_rev(entry.latest_rev)
+      local detail = cur .. " -> " .. latest
+      if entry.pinned then
+        detail = detail .. " · pinned"
+      end
+      table.insert(items, {
+        id = "plugin:" .. entry.id,
+        title = entry.id,
+        subtitle = (entry.commits and entry.commits[1]) or entry.source,
+        icon = "package",
+        detail = detail,
+      })
+    end
+  end
+
+  if outdated_count == 0 then
+    table.insert(items, {
+      id = "__none__",
+      title = "All plugins are up to date",
+      subtitle = tostring(#entries) .. " active plugin(s) checked",
+      icon = "gear",
+    })
+  elseif not runtime.config_readonly then
+    table.insert(items, 1, {
+      id = "__update_all__",
+      title = "Update All Outdated Plugins",
+      subtitle = tostring(outdated_count) .. " plugin(s) have updates",
+      icon = "package",
+    })
+  end
+
+  local choice = rex.ui.pick{
+    title = title_with_host(runtime, "Outdated Rex Plugins"),
+    placeholder = "Select a plugin to update...",
+    items = items,
+  }
+  if choice == nil or choice == "__none__" or runtime.config_readonly then
+    return
+  end
+  if choice == "__update_all__" then
+    return run_in_layer(build_argv(runtime, { "update" }))
+  end
+  local id = choice:match("^plugin:(.+)$")
+  if id then
+    return run_update(runtime, id)
+  end
 end
 
 local function run_rollback(runtime)
   local confirm = rex.ui.pick{
-    title = "Rollback Previous Plugin Generation?",
+    title = title_with_host(runtime, "Rollback Previous Plugin Generation?"),
     placeholder = "Restore previous manifest, lockfile, and Git checkouts?",
     items = {
       {
@@ -450,7 +662,7 @@ local function run_service_status(runtime, plugin_id)
   local entry = statuses[1]
   local state = entry.active and "active" or (entry.installed and "installed" or "not installed")
   local choice = rex.ui.pick{
-    title = "Service Status: " .. plugin_id,
+    title = title_with_host(runtime, "Service Status: " .. plugin_id),
     placeholder = "Inspect or toggle service...",
     items = {
       {
@@ -501,14 +713,30 @@ local function run_plugin_menu(runtime, item)
       icon = "package",
     })
   end
-  if item.installed and not is_local then
+  if item.installed and not is_local and has_build_cmd(item) then
     table.insert(actions, {
       id = "build",
       title = "Build " .. item.id,
-      subtitle = item.needs_build and "Pending build required before loading" or "Run plugin build command",
+      subtitle = "Command: " .. item.build_cmd,
       icon = "terminal",
       detail = item.needs_build and "pending" or nil,
     })
+  end
+  if not runtime.config_readonly and not item.transitive then
+    table.insert(actions, {
+      id = item.enabled and "disable" or "enable",
+      title = (item.enabled and "Disable " or "Enable ") .. item.id,
+      subtitle = item.enabled and "Set enabled = false and sync" or "Set enabled = true and sync",
+      icon = "gear",
+    })
+    if not is_local then
+      table.insert(actions, {
+        id = item.pin and "unpin" or "pin",
+        title = (item.pin and "Unpin " or "Pin ") .. item.id,
+        subtitle = item.pin and "Allow future updates for " .. item.id or "Freeze " .. item.id .. " at locked revision",
+        icon = "tag",
+      })
+    end
   end
   if item.has_service and item.enabled and item.installed then
     table.insert(actions, {
@@ -552,7 +780,7 @@ local function run_plugin_menu(runtime, item)
   end
 
   local choice = rex.ui.pick{
-    title = item.id .. " (" .. format_plugin_detail(item) .. ")",
+    title = title_with_host(runtime, item.id .. " (" .. format_plugin_detail(item) .. ")"),
     placeholder = "Choose action for " .. item.id .. "...",
     items = actions,
   }
@@ -562,7 +790,15 @@ local function run_plugin_menu(runtime, item)
   if choice == "update" then
     return run_update(runtime, item.id)
   elseif choice == "build" then
-    return run_build_for_plugin(runtime, item.id)
+    return run_build_for_plugin(runtime, item.id, item.build_cmd)
+  elseif choice == "enable" then
+    return run_in_layer(build_argv(runtime, { "enable", item.id }))
+  elseif choice == "disable" then
+    return run_in_layer(build_argv(runtime, { "disable", item.id }))
+  elseif choice == "pin" then
+    return run_in_layer(build_argv(runtime, { "pin", item.id }))
+  elseif choice == "unpin" then
+    return run_in_layer(build_argv(runtime, { "unpin", item.id }))
   elseif choice == "service_status" then
     return run_service_status(runtime, item.id)
   elseif choice == "service_enable" then
@@ -589,6 +825,18 @@ local function run_manage(runtime)
       title = runtime.config_readonly and "Sync Plugins (--locked)" or "Sync Plugins",
       subtitle = "Synchronize store, lockfile, and manifest.lua",
       icon = "gear",
+    },
+    {
+      id = "__action:sync_dry_run",
+      title = "Preview Sync (Dry Run)",
+      subtitle = "Inspect planned plugin changes without modifying disk",
+      icon = "gear",
+    },
+    {
+      id = "__action:outdated",
+      title = "Check Outdated Plugins",
+      subtitle = "Fetch remote repositories and inspect available updates",
+      icon = "package",
     },
   }
 
@@ -638,7 +886,7 @@ local function run_manage(runtime)
   end
 
   local choice = rex.ui.pick{
-    title = "Rex Plugins",
+    title = title_with_host(runtime, "Rex Plugins"),
     placeholder = "Filter plugins or actions...",
     items = items,
   }
@@ -648,6 +896,10 @@ local function run_manage(runtime)
 
   if choice == "__action:sync" then
     return run_sync(runtime)
+  elseif choice == "__action:sync_dry_run" then
+    return run_sync_dry_run(runtime)
+  elseif choice == "__action:outdated" then
+    return run_outdated(runtime)
   elseif choice == "__action:add" then
     return run_add(runtime)
   elseif choice == "__action:update" then

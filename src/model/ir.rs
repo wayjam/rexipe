@@ -71,6 +71,7 @@ pub struct ResolvedPlugin {
     pub block_plugin: Option<ResolvedBlockPlugin>,
     pub service: Option<ResolvedService>,
     pub release_asset: Option<ResolvedReleaseAsset>,
+    pub release_asset_hashes: BTreeMap<String, String>,
     pub transitive_deps: BTreeMap<PluginId, DependencySpec>,
     pub build_cmd: Option<String>,
     pub required_bins: Vec<String>,

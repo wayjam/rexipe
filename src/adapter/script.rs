@@ -51,6 +51,7 @@ impl PluginAdapter for ScriptAdapter {
             block_plugin: None,
             service: None,
             release_asset: None,
+            release_asset_hashes: std::collections::BTreeMap::new(),
             transitive_deps: std::collections::BTreeMap::new(),
             build_cmd: effective_build_cmd(spec, None),
             required_bins: Vec::new(),

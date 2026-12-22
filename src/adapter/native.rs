@@ -259,6 +259,19 @@ impl PluginAdapter for NativeAdapter {
             }),
         };
 
+        let mut release_asset_hashes = BTreeMap::new();
+        for (plat, asset) in &manifest.release.assets {
+            let norm = normalize_sha256(&asset.sha256).map_err(|reason| {
+                AdapterError::ResolutionFailed {
+                    id: id.clone(),
+                    adapter: AdapterKind::Native,
+                    root: root.to_path_buf(),
+                    reason,
+                }
+            })?;
+            release_asset_hashes.insert(plat.clone(), format!("sha256:{norm}"));
+        }
+
         let platform = current_platform_key();
         let release_asset = match manifest.release.assets.get(&platform) {
             Some(asset) => {
@@ -328,6 +341,7 @@ impl PluginAdapter for NativeAdapter {
             block_plugin,
             service,
             release_asset,
+            release_asset_hashes,
             transitive_deps: manifest.dependencies,
             build_cmd,
             required_bins: manifest.requires.bins,

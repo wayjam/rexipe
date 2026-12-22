@@ -1,4 +1,5 @@
 use crate::error::RexipeError;
+use crate::fs_util::unique_temp_path;
 use crate::model::ir::ResolvedReleaseAsset;
 use crate::model::source::PluginId;
 use sha2::{Digest, Sha256};
@@ -94,10 +95,13 @@ pub fn ensure_release_asset(
         })?;
     }
 
-    let tmp = asset.dest.with_extension("tmp");
+    let tmp = unique_temp_path(&asset.dest);
     if asset.url.starts_with("file://") {
         let src = file_url_to_path(&asset.url)?;
-        fs::copy(&src, &tmp).map_err(|source| RexipeError::Io { path: src, source })?;
+        if let Err(source) = fs::copy(&src, &tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(RexipeError::Io { path: src, source });
+        }
     } else {
         let output = Command::new("curl")
             .args([
@@ -111,6 +115,7 @@ pub fn ensure_release_asset(
             ])
             .output()
             .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
                 RexipeError::Runtime(format!(
                     "failed to invoke curl for plugin '{id}' release asset: {e}"
                 ))
@@ -125,9 +130,12 @@ pub fn ensure_release_asset(
         }
     }
 
-    let actual = sha256_file(&tmp).map_err(|source| RexipeError::Io {
-        path: tmp.clone(),
-        source,
+    let actual = sha256_file(&tmp).map_err(|source| {
+        let _ = fs::remove_file(&tmp);
+        RexipeError::Io {
+            path: tmp.clone(),
+            source,
+        }
     })?;
     if actual != expected {
         let _ = fs::remove_file(&tmp);
@@ -136,14 +144,21 @@ pub fn ensure_release_asset(
         )));
     }
 
-    set_executable(&tmp).map_err(|source| RexipeError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    fs::rename(&tmp, &asset.dest).map_err(|source| RexipeError::Io {
-        path: asset.dest.clone(),
-        source,
-    })?;
+    if let Err(source) = set_executable(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RexipeError::Io { path: tmp, source });
+    }
+    if let Err(source) = fs::File::open(&tmp).and_then(|f| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RexipeError::Io { path: tmp, source });
+    }
+    if let Err(source) = fs::rename(&tmp, &asset.dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RexipeError::Io {
+            path: asset.dest.clone(),
+            source,
+        });
+    }
 
     Ok(true)
 }

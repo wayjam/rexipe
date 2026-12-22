@@ -54,11 +54,15 @@ rev = "a1b2c3d4e5f6789012345678901234567890abcd"
 tree_hash = "sha256:..."
 build_cmd_hash = ""
 built_rev = ""
+
+[plugin.release_assets]
+"linux-x86_64" = "sha256:..."
 ```
 
 Invariants:
 - `tree_hash` hashes sorted Git-tracked relative paths and file contents (via `git ls-files -z`), so untracked or gitignored build artifacts such as `node_modules/` created by `build = "npm ci"` do not trigger drift under `--locked`.
 - `build_cmd_hash` hashes the trimmed build command string with SHA-256.
+- `release_assets` records normalized `sha256:<hex>` digests declared in `rex-plugin.toml`; `--locked` sync and `doctor` flag drift if manifest asset hashes diverge from the lockfile.
 - A plugin with a build command is ready only when `built_rev == rev` and `build_cmd_hash` matches the current command hash.
 - Unbuilt plugins are omitted from `manifest.lua` until `rexipe build --yes` succeeds.
 
@@ -113,12 +117,12 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 - `rex_api` constraints (for example `>=24` or `>=24, <60`) are checked against `api: revision N` from `rex version` during `sync`, `update`, and `doctor`.
 - `[block_plugin]` resolves relative or `$BIN_DIR/` / `$DATA_DIR/` paths against the plugin root or data dir and registers `rex.plugin{ name, command, env, enabled }` inside `loader.lua` once built.
 - `[release.assets."<os>-<arch>"]` downloads `https://` or `file://` binaries, verifies SHA-256 before moving into place, and marks them executable.
-- `[dependencies.<id>]` resolves transitive Git dependencies across sync waves, rejects conflicting source URLs, locks them, and orders them before dependents in `manifest.lua`.
+- `[dependencies.<id>]` resolves transitive Git dependencies across sync/update/build waves, rejects conflicting source URLs or incompatible version constraints, locks them, and orders them before dependents in `manifest.lua`.
 - `[service]` (and legacy `[events]`) are opt-in and never start automatically; use `rexipe service enable/disable/status/run <id>`.
 
 ## 4. Runtime loader (`manifest.lua`, `loader.lua`, and `ui.lua`)
 
-`rexipe` writes each runtime file atomically into `<data_dir>`. After a successful `sync`, `update`, or `build` that writes the manifest, `<data_dir>/previous/` holds the previous generation for `rexipe rollback`. If `rex config check` fails during reload, rexipe restores the previous manifest, any lockfile it changed, and Git revisions it switched during the operation. If recovery fails, rexipe reports both errors. Rollback does not undo user configuration edits or build script side effects.
+`rexipe` acquires an exclusive process lock (`<data_dir>/.lock`) for mutating operations and writes files atomically using unique `fsync`'d temporary files. After a successful `sync`, `update`, or `build` that writes the manifest, `<data_dir>/previous/` holds the previous generation for `rexipe rollback`. If `rex config check` or an earlier step fails, rexipe restores any config files edited by `add`/`remove`/`enable`/`disable`/`pin`/`unpin`, the previous manifest, any lockfile it changed, and Git revisions it switched during the operation. If recovery fails, rexipe reports both errors. Rollback does not undo external build script side effects.
 
 `manifest.lua` includes a `runtime` table with `rexipe_bin`, `config_path`, `lockfile_path`, `data_dir`, `config_readonly`, `ui_actions`, and `strict`.
 
@@ -126,7 +130,7 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 - Pure Lua 5.1 compatibility.
 - `script_dir()` handles both `@<path>` and Rex Lua VM paths without a leading `@`.
 - Loaded plugin state persists in `_G.__rexipe_loaded_plugins` across `dofile` reloads so `M.teardown()` runs on `rex config reload`.
-- `package.loaded` entries matching `module_prefixes` are cleared before `require`.
+- `package.loaded` entries matching `module_prefixes` are cleared before `require`, `package.path` entries added by `loader.lua` are removed on `teardown()` before reloading, and `raw` plugins with root `init.lua` are loaded via `loadfile` to avoid global `"init"` module collisions.
 - Each plugin `ctx` provides both `dir` (for Amber compatibility) and `plugin_dir`.
 - Each plugin load and `config_file` hook runs inside `pcall`; when `runtime.strict` is `false` (default), failures log via `rex.log("error", ...)` without breaking the rest of `init.lua`. When `runtime.strict` is `true` or `pm.load(path, { strict = true })` is called, failures raise errors so `rex config check` and `rex config reload` report them.
 - When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers Command Palette actions (`rexipe_manage`, `rexipe_sync`, `rexipe_doctor`, `rexipe_build`, plus `rexipe_add`, `rexipe_update`, `rexipe_remove` when `config_readonly` is false), invoking `rex.ui.pick` / `rex.ui.input` directly outside `pcall` and launching long-running commands in `rex.session.new_layer`.

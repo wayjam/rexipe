@@ -1,6 +1,7 @@
 use crate::model::ir::AdapterKind;
 use crate::model::source::{PluginId, PluginSource};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const LOCKFILE_SCHEMA_VERSION: u32 = 1;
 
@@ -23,6 +24,8 @@ pub struct LockedPlugin {
     pub build_cmd_hash: String,
     #[serde(default)]
     pub built_rev: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub release_assets: BTreeMap<String, String>,
 }
 
 impl LockedPlugin {

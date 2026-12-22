@@ -280,6 +280,31 @@ pub enum VersionSpec {
     Ref(String),
 }
 
+fn semver_reqs_compatible(combined: &semver::VersionReq) -> bool {
+    let mut candidates = vec![
+        semver::Version::new(0, 0, 0),
+        semver::Version::new(0, 0, 1),
+        semver::Version::new(0, 1, 0),
+        semver::Version::new(1, 0, 0),
+    ];
+    for comp in &combined.comparators {
+        let major = comp.major;
+        let minor = comp.minor.unwrap_or(0);
+        let patch = comp.patch.unwrap_or(0);
+        candidates.push(semver::Version::new(major, minor, patch));
+        if let Some(p) = patch.checked_add(1) {
+            candidates.push(semver::Version::new(major, minor, p));
+        }
+        if let Some(m) = minor.checked_add(1) {
+            candidates.push(semver::Version::new(major, m, 0));
+        }
+        if let Some(maj) = major.checked_add(1) {
+            candidates.push(semver::Version::new(maj, 0, 0));
+        }
+    }
+    candidates.iter().any(|v| combined.matches(v))
+}
+
 impl VersionSpec {
     pub fn parse(raw: &str) -> Result<Self, SourceError> {
         let trimmed = raw.trim();
@@ -297,6 +322,59 @@ impl VersionSpec {
             }
         }
         Ok(VersionSpec::Ref(trimmed.to_string()))
+    }
+
+    pub fn combine(&self, other: &VersionSpec) -> Result<VersionSpec, String> {
+        match (self, other) {
+            (VersionSpec::Ref(a), VersionSpec::Ref(b)) => {
+                if a == b {
+                    Ok(VersionSpec::Ref(a.clone()))
+                } else {
+                    Err(format!("incompatible refs '{a}' vs '{b}'"))
+                }
+            }
+            (VersionSpec::Semver(a), VersionSpec::Semver(b)) => {
+                let mut comparators = a.comparators.clone();
+                for comp in &b.comparators {
+                    if !comparators.contains(comp) {
+                        comparators.push(comp.clone());
+                    }
+                }
+                let combined = semver::VersionReq { comparators };
+                if !semver_reqs_compatible(&combined) {
+                    return Err(format!("incompatible semver constraints '{a}' vs '{b}'"));
+                }
+                Ok(VersionSpec::Semver(combined))
+            }
+            (VersionSpec::Ref(r), VersionSpec::Semver(req))
+            | (VersionSpec::Semver(req), VersionSpec::Ref(r)) => {
+                let candidate = r.strip_prefix('v').unwrap_or(r);
+                if let Ok(ver) = semver::Version::parse(candidate) {
+                    if req.matches(&ver) {
+                        return Ok(VersionSpec::Ref(r.clone()));
+                    }
+                    return Err(format!("version '{r}' does not satisfy '{req}'"));
+                }
+                Err(format!("incompatible version constraints '{r}' vs '{req}'"))
+            }
+        }
+    }
+
+    pub fn matches_resolved_version(&self, resolved_version: &str) -> Result<bool, String> {
+        let trimmed = resolved_version.trim();
+        if trimmed.is_empty() {
+            return Ok(true);
+        }
+        match self {
+            VersionSpec::Ref(r) => Ok(r == trimmed || r.strip_prefix('v') == trimmed.strip_prefix('v')),
+            VersionSpec::Semver(req) => {
+                let candidate = trimmed.strip_prefix('v').unwrap_or(trimmed);
+                let Ok(ver) = semver::Version::parse(candidate) else {
+                    return Ok(false);
+                };
+                Ok(req.matches(&ver))
+            }
+        }
     }
 }
 

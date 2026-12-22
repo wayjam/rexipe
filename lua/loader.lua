@@ -7,6 +7,9 @@ local M = {}
 if type(_G.__rexipe_loaded_plugins) ~= "table" then
   _G.__rexipe_loaded_plugins = {}
 end
+if type(_G.__rexipe_added_package_paths) ~= "table" then
+  _G.__rexipe_added_package_paths = {}
+end
 
 local function log_error(msg)
   if type(rex) == "table" and type(rex.log) == "function" then
@@ -40,18 +43,36 @@ local function has_package_path_entry(entry)
   return false
 end
 
+local function remove_added_lua_paths()
+  local added = _G.__rexipe_added_package_paths
+  if type(added) ~= "table" or next(added) == nil then
+    return
+  end
+  local kept = {}
+  for part in (package.path or ""):gmatch("[^;]+") do
+    if not added[part] then
+      table.insert(kept, part)
+    end
+  end
+  package.path = table.concat(kept, ";")
+  _G.__rexipe_added_package_paths = {}
+end
+
 local function add_lua_paths(paths)
   if type(paths) ~= "table" then
     return
   end
+  local added = _G.__rexipe_added_package_paths
   for _, dir in ipairs(paths) do
     local p1 = dir .. "/?.lua"
     local p2 = dir .. "/?/init.lua"
     if not has_package_path_entry(p1) then
       package.path = p1 .. ";" .. (package.path or "")
+      added[p1] = true
     end
     if not has_package_path_entry(p2) then
       package.path = p2 .. ";" .. (package.path or "")
+      added[p2] = true
     end
   end
 end
@@ -121,6 +142,7 @@ function M.teardown()
     clear_module_prefixes(entry.module_prefixes)
   end
   _G.__rexipe_loaded_plugins = {}
+  remove_added_lua_paths()
 end
 
 local function load_single_plugin(plugin, strict)
@@ -145,7 +167,15 @@ local function load_single_plugin(plugin, strict)
   local opts = plugin.opts or {}
 
   local mod = nil
-  if adapter ~= "script" and type(plugin.entry) == "string" and #plugin.entry > 0 then
+  if adapter == "raw" and plugin.entry == "init" and type(plugin.plugin_dir) == "string" and #plugin.plugin_dir > 0 then
+    local init_file = plugin.plugin_dir .. "/init.lua"
+    local chunk, load_err = loadfile(init_file)
+    if not chunk then
+      error("failed to load '" .. init_file .. "': " .. tostring(load_err))
+    end
+    mod = chunk(ctx, opts)
+    shim(mod, ctx, opts)
+  elseif adapter ~= "script" and type(plugin.entry) == "string" and #plugin.entry > 0 then
     mod = require(plugin.entry)
     shim(mod, ctx, opts)
   end

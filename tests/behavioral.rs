@@ -1,8 +1,10 @@
 use rexipe::adapter::{AdapterError, AdapterRegistry};
 use rexipe::commands::{
-    cmd_build, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_remove, cmd_rollback, cmd_sync,
-    cmd_update, load_lockfile, load_user_config, InitLuaStatus, RuntimePaths,
+    cmd_add, cmd_build, cmd_clean, cmd_client_setup, cmd_doctor, cmd_init, cmd_list, cmd_outdated,
+    cmd_remove, cmd_rollback, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_options, cmd_update,
+    load_lockfile, load_user_config, InitLuaStatus, PluginBoolField, RuntimePaths,
 };
+use rexipe::fs_util::ProcessLock;
 use rexipe::config_edit::{add_plugin_to_toml, remove_plugin_from_toml};
 use rexipe::deps::{sort_resolved_plugins, DepsError};
 use rexipe::error::RexipeError;
@@ -15,7 +17,7 @@ use rexipe::model::plugin_manifest::ServiceKind;
 use rexipe::model::source::{PluginId, PluginSource, SourceError, VersionSpec};
 use rexipe::release::{current_platform_key, sha256_file};
 use rexipe::rex_api::{check_rex_api_constraint, parse_rex_api_revision};
-use rexipe::service::{render_launchd_plist, render_systemd_unit};
+use rexipe::service::{parse_launchctl_print_active, render_launchd_plist, render_systemd_unit};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,6 +57,7 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
         block_plugin: None,
         service: None,
         release_asset: None,
+        release_asset_hashes: std::collections::BTreeMap::new(),
         transitive_deps: std::collections::BTreeMap::new(),
         build_cmd: None,
         required_bins: Vec::new(),
@@ -134,6 +137,7 @@ fn lockfile_round_trip_and_build_gating() {
         tree_hash: "sha256:1234".to_string(),
         build_cmd_hash: build_hash.clone(),
         built_rev: String::new(),
+        release_assets: std::collections::BTreeMap::new(),
     };
 
     assert!(locked.needs_build(&build_hash));
@@ -741,10 +745,12 @@ fn cmd_list_returns_enriched_ui_metadata_for_picker() {
     let app = items.iter().find(|i| i.id == "app").unwrap();
     assert!(app.installed);
     assert!(app.needs_build);
+    assert_eq!(app.build_cmd.as_deref(), Some("echo build"));
     assert!(app.has_service);
     assert_eq!(app.adapter.as_deref(), Some("native"));
     let base = items.iter().find(|i| i.id == "base").unwrap();
     assert!(!base.has_service);
+    assert_eq!(base.build_cmd, None);
     assert_eq!(app.locked_version.as_deref(), Some("1.0.0"));
     assert!(app.locked_rev.is_some());
     assert_eq!(app.deps, vec!["base"]);
@@ -1765,4 +1771,493 @@ fn remove_edits_included_fragment_file_and_rejects_readonly() {
             Err(RexipeError::Config(msg)) if msg.contains("read-only or a symlink")
         ));
     }
+}
+
+#[test]
+fn process_lock_prevents_concurrent_access() {
+    let dir = TempDir::new().unwrap();
+    let guard = ProcessLock::acquire(dir.path()).unwrap();
+    assert!(matches!(
+        ProcessLock::try_acquire(dir.path()),
+        Err(RexipeError::Runtime(msg)) if msg.contains("already in progress")
+    ));
+    drop(guard);
+    assert!(ProcessLock::try_acquire(dir.path()).is_ok());
+}
+
+#[test]
+fn build_preserves_and_builds_transitive_dependencies() {
+    let dep_repo = TempDir::new().unwrap();
+    init_local_git_repo(dep_repo.path());
+    fs::create_dir_all(dep_repo.path().join("src/core-lib")).unwrap();
+    fs::write(
+        dep_repo.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"core-lib\"\n[lua]\nentry = \"src/core-lib/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"echo built > built.txt\"\n",
+    )
+    .unwrap();
+    fs::write(dep_repo.path().join("src/core-lib/init.lua"), "return {}\n").unwrap();
+    run_git(dep_repo.path(), &["add", "."]);
+    run_git(dep_repo.path(), &["commit", "-m", "init core"]);
+
+    let app_repo = TempDir::new().unwrap();
+    init_local_git_repo(app_repo.path());
+    fs::create_dir_all(app_repo.path().join("src/app")).unwrap();
+    fs::write(
+        app_repo.path().join("rex-plugin.toml"),
+        format!(
+            "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"echo app > app.txt\"\n[dependencies.core-lib]\nsource = \"git:{}\"\n",
+            dep_repo.path().display()
+        ),
+    )
+    .unwrap();
+    fs::write(app_repo.path().join("src/app/init.lua"), "return {}\n").unwrap();
+    run_git(app_repo.path(), &["add", "."]);
+    run_git(app_repo.path(), &["commit", "-m", "init app"]);
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            app_repo.path().display()
+        ),
+    )
+    .unwrap();
+
+    cmd_sync(&paths, false, true).unwrap();
+
+    let dep_build = cmd_build(&paths, Some("core-lib"), true, false, true).unwrap();
+    assert_eq!(dep_build.built.len(), 1);
+    assert_eq!(dep_build.built[0].id, "core-lib");
+    assert!(paths.store_dir().join("core-lib/built.txt").is_file());
+
+    let app_build = cmd_build(&paths, Some("app"), true, false, true).unwrap();
+    assert_eq!(app_build.built.len(), 1);
+    assert_eq!(app_build.built[0].id, "app");
+
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    let core_pos = manifest.find("id = \"core-lib\"").expect("transitive dep kept in manifest");
+    let app_pos = manifest.find("id = \"app\"").expect("app present in manifest");
+    assert!(core_pos < app_pos);
+}
+
+#[test]
+fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
+    let work = TempDir::new().unwrap();
+    let asset_v1 = work.path().join("tool-v1");
+    let asset_v2 = work.path().join("tool-v2");
+    fs::write(&asset_v1, "#!/bin/sh\necho v1\n").unwrap();
+    fs::write(&asset_v2, "#!/bin/sh\necho v2\n").unwrap();
+    let sha_v1 = sha256_file(&asset_v1).unwrap();
+    let sha_v2 = sha256_file(&asset_v2).unwrap();
+    let platform = current_platform_key();
+
+    let tool_repo = TempDir::new().unwrap();
+    init_local_git_repo(tool_repo.path());
+    fs::write(
+        tool_repo.path().join("rex-plugin.toml"),
+        format!(
+            "schema = 1\nname = \"tool\"\n[block_plugin]\ncommand = [\"$BIN_DIR/tool\"]\nenabled = false\n[release.assets.\"{platform}\"]\nurl = \"file://{}\"\nsha256 = \"sha256:{sha_v1}\"\ndest = \"bin/tool\"\n",
+            asset_v1.display()
+        ),
+    )
+    .unwrap();
+    run_git(tool_repo.path(), &["add", "."]);
+    run_git(tool_repo.path(), &["commit", "-m", "v1"]);
+
+    let sibling_repo = TempDir::new().unwrap();
+    init_local_git_repo(sibling_repo.path());
+    fs::write(sibling_repo.path().join("init.lua"), "return {}\n").unwrap();
+    run_git(sibling_repo.path(), &["add", "."]);
+    run_git(sibling_repo.path(), &["commit", "-m", "sibling"]);
+
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\n",
+            tool_repo.path().display()
+        ),
+    )
+    .unwrap();
+
+    cmd_sync(&paths, false, true).unwrap();
+    let dest = paths
+        .plugin_data_dir(&PluginId::new("tool").unwrap())
+        .join("bin/tool");
+    assert_eq!(sha256_file(&dest).unwrap(), sha_v1);
+    let lock1 = load_lockfile(&lock_path).unwrap().unwrap();
+    let locked_tool = lock1.find(&PluginId::new("tool").unwrap()).unwrap();
+    assert_eq!(
+        locked_tool.release_assets.get(&platform).map(String::as_str),
+        Some(format!("sha256:{sha_v1}").as_str())
+    );
+
+    // Tampering with release_assets in lockfile must fail --locked sync and doctor.
+    let mut tampered = lock1.clone();
+    tampered.plugin[0]
+        .release_assets
+        .insert(platform.clone(), format!("sha256:{}", "0".repeat(64)));
+    fs::write(&lock_path, tampered.to_toml_string().unwrap()).unwrap();
+    assert!(matches!(
+        cmd_sync(&paths, true, true),
+        Err(RexipeError::Drift(msg)) if msg.contains("release asset sha256 drift")
+    ));
+    let doc_drift = cmd_doctor(&paths).unwrap();
+    assert!(doc_drift
+        .issues
+        .iter()
+        .any(|i| i.contains("release_assets lockfile drift")));
+    fs::write(&lock_path, lock1.to_toml_string().unwrap()).unwrap();
+
+    // Publish v2 asset and add an uncloned sibling, then run targeted update on tool.
+    fs::write(
+        tool_repo.path().join("rex-plugin.toml"),
+        format!(
+            "schema = 1\nname = \"tool\"\n[block_plugin]\ncommand = [\"$BIN_DIR/tool\"]\nenabled = false\n[release.assets.\"{platform}\"]\nurl = \"file://{}\"\nsha256 = \"sha256:{sha_v2}\"\ndest = \"bin/tool\"\n",
+            asset_v2.display()
+        ),
+    )
+    .unwrap();
+    run_git(tool_repo.path(), &["add", "."]);
+    run_git(tool_repo.path(), &["commit", "-m", "v2"]);
+
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\n[plugins.sibling]\nsource = \"git:{}\"\n",
+            tool_repo.path().display(),
+            sibling_repo.path().display()
+        ),
+    )
+    .unwrap();
+
+    cmd_update(&paths, Some("tool"), true).unwrap();
+    assert_eq!(sha256_file(&dest).unwrap(), sha_v2);
+    assert!(paths.store_dir().join("sibling/init.lua").is_file());
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest.contains("id = \"sibling\""));
+    assert!(manifest.contains("id = \"tool\""));
+}
+
+#[test]
+fn add_and_remove_roll_back_config_edits_on_sync_failure() {
+    let work = TempDir::new().unwrap();
+    let good_dir = work.path().join("good");
+    fs::create_dir_all(&good_dir).unwrap();
+    fs::write(good_dir.join("init.lua"), "return {}\n").unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+    let initial_cfg = format!(
+        "schema = 1\n[plugins.good]\nsource = \"path:{}\"\n",
+        good_dir.display()
+    );
+    fs::write(&cfg_path, &initial_cfg).unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+
+    // Failing add (missing path directory) must restore plugins.toml unchanged.
+    let missing_dir = work.path().join("does-not-exist");
+    let add_err = cmd_add(
+        &paths,
+        &format!("path:{}", missing_dir.display()),
+        Some("bad"),
+        None,
+        None,
+        true,
+    )
+    .unwrap_err();
+    assert!(add_err.to_string().contains("rolled back"), "{add_err}");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial_cfg);
+
+    // Failing remove (remaining plugin depends on removed plugin) must restore plugins.toml.
+    let dependent_dir = work.path().join("dep-app");
+    fs::create_dir_all(&dependent_dir).unwrap();
+    fs::write(dependent_dir.join("init.lua"), "return {}\n").unwrap();
+    let paired_cfg = format!(
+        "schema = 1\n[plugins.good]\nsource = \"path:{}\"\n[plugins.dep-app]\nsource = \"path:{}\"\ndeps = [\"good\"]\n",
+        good_dir.display(),
+        dependent_dir.display()
+    );
+    fs::write(&cfg_path, &paired_cfg).unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+
+    let rem_err = cmd_remove(&paths, "good", true).unwrap_err();
+    assert!(rem_err.to_string().contains("rolled back"), "{rem_err}");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), paired_cfg);
+}
+
+#[test]
+fn transitive_dependency_semver_conflicts_and_intersections() {
+    let lib_repo = TempDir::new().unwrap();
+    init_local_git_repo(lib_repo.path());
+    fs::create_dir_all(lib_repo.path().join("src/lib")).unwrap();
+    fs::write(
+        lib_repo.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"lib\"\n[lua]\nentry = \"src/lib/init.lua\"\npaths = [\"src\"]\n",
+    )
+    .unwrap();
+    for tag in ["v1.1.0", "v1.3.0", "v1.6.0", "v2.0.0"] {
+        fs::write(
+            lib_repo.path().join("src/lib/init.lua"),
+            format!("return {{ version = \"{tag}\" }}\n"),
+        )
+        .unwrap();
+        run_git(lib_repo.path(), &["add", "."]);
+        run_git(lib_repo.path(), &["commit", "-m", tag]);
+        run_git(lib_repo.path(), &["tag", tag]);
+    }
+
+    let make_app = |name: &str, ver: &str| {
+        let repo = TempDir::new().unwrap();
+        init_local_git_repo(repo.path());
+        fs::create_dir_all(repo.path().join(format!("src/{name}"))).unwrap();
+        fs::write(
+            repo.path().join("rex-plugin.toml"),
+            format!(
+                "schema = 1\nname = \"{name}\"\n[lua]\nentry = \"src/{name}/init.lua\"\npaths = [\"src\"]\n[dependencies.lib]\nsource = \"git:{}\"\nversion = \"{ver}\"\n",
+                lib_repo.path().display()
+            ),
+        )
+        .unwrap();
+        fs::write(repo.path().join(format!("src/{name}/init.lua")), "return {}\n").unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-m", "init"]);
+        repo
+    };
+
+    let app_a = make_app("app-a", ">=1.0.0, <2.0.0");
+    let app_b = make_app("app-b", ">=1.2.0, <1.5.0");
+    let app_c = make_app("app-c", "^2.0.0");
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+
+    // Compatible intersection: >=1.0,<2.0 + >=1.2,<1.5 -> resolves v1.3.0
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.app-a]\nsource = \"git:{}\"\n[plugins.app-b]\nsource = \"git:{}\"\n",
+            app_a.path().display(),
+            app_b.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    let lock = load_lockfile(&lock_path).unwrap().unwrap();
+    assert_eq!(
+        lock.find(&PluginId::new("lib").unwrap()).unwrap().resolved_version,
+        "1.3.0"
+    );
+
+    // Incompatible version constraint against already-locked or peer plugin must fail.
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.app-a]\nsource = \"git:{}\"\n[plugins.app-c]\nsource = \"git:{}\"\n",
+            app_a.path().display(),
+            app_c.path().display()
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        cmd_sync(&paths, false, true),
+        Err(RexipeError::Config(msg)) if msg.contains("dependency version conflict for 'lib'")
+    ));
+}
+
+#[test]
+fn outdated_dry_run_and_flag_toggles_work_without_side_effects() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::write(upstream.path().join("init.lua"), "return { v = 1 }\n").unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "v1"]);
+    run_git(upstream.path(), &["tag", "v1.0.0"]);
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.demo]\nsource = \"git:{}\"\nversion = \"^1.0\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+
+    // Dry run before initial sync does not create lockfile or manifest.
+    let dry = cmd_sync_with_options(&paths, false, true, true).unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.planned[0].action, "clone");
+    assert!(!lock_path.exists());
+    assert!(!paths.manifest_path().exists());
+
+    cmd_sync(&paths, false, true).unwrap();
+
+    // Publish v1.1.0 upstream; cmd_outdated detects it without mutating lockfile.
+    fs::write(upstream.path().join("init.lua"), "return { v = 2 }\n").unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "v1.1.0"]);
+    run_git(upstream.path(), &["tag", "v1.1.0"]);
+
+    let lock_before = fs::read_to_string(&lock_path).unwrap();
+    let outdated = cmd_outdated(&paths).unwrap();
+    assert_eq!(outdated.len(), 1);
+    assert!(outdated[0].outdated);
+    assert_eq!(outdated[0].current_version.as_deref(), Some("1.0.0"));
+    assert_eq!(outdated[0].latest_version.as_deref(), Some("1.1.0"));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_before);
+
+    // Pin and disable toggle flags in plugins.toml transactionally.
+    cmd_set_plugin_flag(&paths, "demo", PluginBoolField::Pin, true, true).unwrap();
+    assert!(load_user_config(&cfg_path).unwrap().plugins[&PluginId::new("demo").unwrap()].pin);
+
+    cmd_set_plugin_flag(&paths, "demo", PluginBoolField::Enabled, false, true).unwrap();
+    let manifest_disabled = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(!manifest_disabled.contains("id = \"demo\""));
+
+    cmd_set_plugin_flag(&paths, "demo", PluginBoolField::Enabled, true, true).unwrap();
+    let manifest_enabled = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest_enabled.contains("id = \"demo\""));
+}
+
+#[test]
+fn launchctl_active_parser_and_plist_path_inheritance() {
+    assert!(parse_launchctl_print_active("gui/501/dev.rexipe.service.x = {\n\tstate = running\n\tpid = 4210\n}\n"));
+    assert!(!parse_launchctl_print_active("gui/501/dev.rexipe.service.x = {\n\tstate = not running\n\tlast exit code = 1\n}\n"));
+    assert!(!parse_launchctl_print_active("gui/501/dev.rexipe.service.x = {\n\tstate = waiting\n}\n"));
+
+    let svc = rexipe::model::ir::ResolvedService {
+        kind: ServiceKind::Process,
+        command: vec!["node".to_string(), "daemon.js".to_string()],
+        working_dir: PathBuf::from("/tmp/plugin"),
+        env: std::collections::BTreeMap::new(),
+        description: "node daemon".to_string(),
+    };
+    let plist = render_launchd_plist(
+        &PluginId::new("node-svc").unwrap(),
+        &svc,
+        Path::new("/tmp/data/node-svc"),
+        None,
+    );
+    assert!(plist.contains("<key>PATH</key>"));
+}
+
+#[cfg(unix)]
+#[test]
+fn client_setup_discovers_hosts_dedups_and_writes_marked_init_lua() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = TempDir::new().unwrap();
+    let bin_dir = work.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_rex = bin_dir.join("rex");
+    fs::write(
+        &fake_rex,
+        r#"#!/bin/sh
+if [ "$1" = "hosts" ] && [ "$2" = "--json" ]; then
+  cat <<'EOF'
+{"hosts":[
+  {"host":{"label":"old-alias","endpoints":["ssh://root@10.0.0.2"],"updated_at":"2026-01-01T00:00:00Z"}},
+  {"host":{"label":"studio","endpoints":["ssh://alice@10.0.0.2"],"updated_at":"2026-12-22T00:00:00Z"}}
+]}
+EOF
+  exit 0
+fi
+if [ "$1" = "-S" ] && [ "$3" = "whoami" ]; then
+  echo '{"host_id":"11111111-2222-3333-4444-555555555555"}'
+  exit 0
+fi
+if [ "$1" = "whoami" ]; then
+  echo '{"host_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}'
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_rex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_dir = work.path().join("rex-cfg");
+    let ui_dir = work.path().join("client-ui");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let paths = RuntimePaths {
+        config_path: cfg_dir.join("plugins.toml"),
+        lockfile_path: cfg_dir.join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args([
+            "--json",
+            "--config",
+            &paths.config_path.to_string_lossy(),
+            "client",
+            "setup",
+            "--install-dir",
+            &ui_dir.to_string_lossy(),
+            "--include-local",
+            "--write-init",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let hosts = report["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2, "duplicate endpoint should dedup to latest label: {hosts:?}");
+    assert_eq!(hosts[0]["host_label"], "local");
+    assert_eq!(hosts[0]["local_exec"], true);
+    assert_eq!(hosts[1]["host_label"], "studio");
+    assert_eq!(hosts[1]["rexipe_bin"], "/home/alice/.local/bin/rexipe");
+    assert!(ui_dir.join("ui.lua").is_file());
+
+    let init_text = fs::read_to_string(cfg_dir.join("init.lua")).unwrap();
+    assert!(init_text.contains("-- >>> rexipe-client >>>"));
+    assert!(init_text.contains("11111111-2222-3333-4444-555555555555"));
+    assert!(init_text.contains("host_label = \"studio\""));
+
+    // Calling cmd_client_setup again updates in place without duplicating marker blocks.
+    let _ = cmd_client_setup(&paths, &[], None, Some(&ui_dir), false, false).unwrap();
 }

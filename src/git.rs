@@ -179,6 +179,10 @@ impl GitRunner {
         Self::run(Some(repo), &["rev-parse", "HEAD"])
     }
 
+    pub fn rev_parse(repo: &Path, target: &str) -> Result<String, GitError> {
+        Self::run(Some(repo), &["rev-parse", &format!("{target}^{{commit}}")])
+    }
+
     pub fn is_dirty(repo: &Path) -> Result<bool, GitError> {
         let out = Self::run(Some(repo), &["status", "--porcelain"])?;
         Ok(!out.is_empty())
