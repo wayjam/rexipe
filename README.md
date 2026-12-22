@@ -124,7 +124,41 @@ Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.
 3. `raw` loads root `init.lua` or a configured `main` module.
 4. `script` manages buildable or `bin/` repositories with no Lua module entry.
 
-Config files support splitting via `include = ["plugins.d/*.toml"]`, and `config` hooks receive `(ctx, opts, mod)` with `ctx.bin_dir` available.
+Config files support splitting via `include = ["plugins.d/*.toml"]`, and `config` hooks receive `(ctx, opts, mod)` with `ctx.bin_dir` and `ctx.rexipe` available.
+
+## Plugin runtime API v1
+
+Plugins can call other plugins through standard Lua `require("<module>")` (including submodules such as `require("rex_utils.format")`) or through the manager API exposed at both `require("rexipe")` and `ctx.rexipe`. Both entry points return the same table (`require("rexipe") == ctx.rexipe`, with `api_version = 1`).
+
+```lua
+local rexipe = require("rexipe")
+local format = require("rex_utils.format")
+
+local M = {}
+
+function M.setup(ctx, opts)
+	local utils = rexipe.require("rex-utils")
+	local notify = rexipe.get("rex-notify")
+	M.last_message = format.banner(notify and "notify" or "plain", utils.greet("Rex"))
+end
+
+return M
+```
+
+Author contract:
+- Declare required plugin IDs under `[requires] plugins = [...]` or auto-installed Git dependencies under `[dependencies.<id>]` in `rex-plugin.toml`. If a required dependency fails, dependent plugins enter `"blocked"` instead of loading.
+- Declare optional plugin IDs under `[optional] plugins = [...]`. Present optional plugins load before their consumers, and cycles through present optional plugins fail sync. Missing or disabled optional plugins do not block loading.
+- Query runtime state with `has(id)`, `is_loaded(id)`, `get(id)`, `require(id)`, `status(id)` (returns `state, err`, or `nil` for an unknown ID), `info(id)` (returns a snapshot with `id`, `state`, `error`, `version` from native `rex-plugin.toml`, `entry`, `adapter`, `dependencies`, `optional`, `plugin_dir`, and `data_dir`), and `list()`.
+- Registry states are `"registered"`, `"loading"`, `"loaded"`, `"failed"`, `"blocked"`, `"disabled"`, and `"pending_build"`. `pm.teardown()` unloads plugins in reverse load order and clears the registry.
+- Keep each plugin's first dot-separated Lua module component unique (excluding `raw` root `init.lua`). `loader.lua` rejects namespace collisions before running any plugin `setup`.
+
+Run the isolated library and consumer demo against a compiled `rexipe` binary and `rex config check` without touching your user Rex config:
+
+```sh
+sh examples/runtime/demo.sh ./target/release/rexipe
+```
+
+Inspect `examples/runtime/` for the library (`rex-utils` with submodule `rex_utils.format`), consumer (`rex-dashboard`), config, and demo script. Read `docs/SPEC.md` for the full Runtime API v1 specification.
 
 ## Rex Command Palette UI
 

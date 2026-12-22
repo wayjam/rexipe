@@ -76,5 +76,7 @@ pub struct ResolvedPlugin {
     pub build_cmd: Option<String>,
     pub required_bins: Vec<String>,
     pub deps: Vec<PluginId>,
+    pub optional: Vec<PluginId>,
+    pub version: Option<String>,
     pub ready: bool,
 }

@@ -1,0 +1,14 @@
+schema = 1
+name = "rex-dashboard"
+version = "0.1.0"
+rex_api = ">=24"
+
+[lua]
+entry = "src/rex_dashboard/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["rex-utils"]
+
+[optional]
+plugins = ["rex-notify"]

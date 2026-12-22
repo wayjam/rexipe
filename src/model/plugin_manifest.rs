@@ -46,6 +46,12 @@ pub struct RequiresSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OptionalSection {
+    #[serde(default)]
+    pub plugins: Vec<PluginId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BuildSection {
     pub cmd: Option<String>,
 }
@@ -125,6 +131,8 @@ pub struct NativePluginManifest {
     pub events: EventsSection,
     #[serde(default)]
     pub requires: RequiresSection,
+    #[serde(default)]
+    pub optional: OptionalSection,
     #[serde(default)]
     pub build: BuildSection,
     #[serde(default)]

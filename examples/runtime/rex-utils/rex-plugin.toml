@@ -1,0 +1,8 @@
+schema = 1
+name = "rex-utils"
+version = "0.1.0"
+rex_api = ">=24"
+
+[lua]
+entry = "src/rex_utils/init.lua"
+paths = ["src"]

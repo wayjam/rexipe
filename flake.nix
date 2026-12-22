@@ -27,7 +27,10 @@
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./lua ./tests ];
         };
         cargoLock.lockFile = ./Cargo.lock;
-        nativeCheckInputs = [ pkgs.gitMinimal pkgs.curl ];
+        nativeCheckInputs = [ pkgs.gitMinimal pkgs.curl pkgs.lua5_1 ];
+        postInstall = ''
+          sh tests/runtime.sh "$out/bin/rexipe" lua
+        '';
         meta = with pkgs.lib; {
           description = "Plugin manager for Superlogical Rex";
           mainProgram = "rexipe";

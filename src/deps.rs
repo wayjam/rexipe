@@ -47,7 +47,8 @@ pub fn sort_resolved_plugins(
     }
 
     for (id, plugin) in &by_id {
-        for dep in &plugin.deps {
+        let present = plugin.optional.iter().filter(|dep| by_id.contains_key(*dep));
+        for dep in plugin.deps.iter().chain(present) {
             if dep == id {
                 return Err(DepsError::CycleDetected {
                     cycle: vec![id.clone(), id.clone()],
@@ -147,7 +148,7 @@ fn dfs_cycle(
     on_stack.insert(node.clone());
 
     if let Some(plugin) = by_id.get(node) {
-        for dep in &plugin.deps {
+        for dep in plugin.deps.iter().chain(&plugin.optional) {
             if !remaining.contains(dep) {
                 continue;
             }

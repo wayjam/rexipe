@@ -1,0 +1,625 @@
+#!/bin/sh
+set -eu
+
+bin=${1:?usage: sh tests/runtime.sh /absolute/path/to/rexipe [rex|lua]}
+mode=${2:-rex}
+case "$mode" in
+  rex|lua) ;;
+  *) echo "unsupported mode: $mode (expected rex or lua)" >&2; exit 2 ;;
+esac
+
+sandbox=$(mktemp -d)
+trap 'rm -rf "$sandbox"' EXIT
+
+export XDG_CONFIG_HOME="$sandbox/xdg-config"
+export XDG_DATA_HOME="$sandbox/xdg-data"
+export REX_CONFIG="$sandbox/rex-init.lua"
+
+mkdir -p "$sandbox/plugins" "$sandbox/hooks" "$sandbox/cases"
+
+# Run a Lua test script either via `rex config check <script>` or `lua <script>`.
+run_script() {
+  script=$1
+  if [ "$mode" = "rex" ]; then
+    rex config check "$script" >/dev/null
+  else
+    lua "$script"
+  fi
+}
+
+# Run a Lua test script expecting a non-zero exit (e.g. strict mode failure).
+run_script_expect_fail() {
+  script=$1
+  if [ "$mode" = "rex" ]; then
+    if rex config check "$script" >/dev/null 2>&1; then
+      echo "expected rex config check to fail for $script" >&2
+      exit 1
+    fi
+  else
+    if lua "$script" >/dev/null 2>&1; then
+      echo "expected lua to fail for $script" >&2
+      exit 1
+    fi
+  fi
+}
+
+# Sync a case's plugins.toml into an isolated data_dir without touching user config or running rex reload.
+sync_case() {
+  name=$1
+  case_dir="$sandbox/cases/$name"
+  mkdir -p "$case_dir/data"
+  "$bin" \
+    --config "$case_dir/plugins.toml" \
+    --lockfile "$case_dir/plugins.lock" \
+    --data-dir "$case_dir/data" \
+    sync --no-reload >/dev/null
+}
+
+# --- Shared plugin fixtures ---
+
+# 1. Core library with nested submodule, version, setup count, and teardown tracking.
+mkdir -p "$sandbox/plugins/lib-core/src/lib_core"
+cat > "$sandbox/plugins/lib-core/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "lib-core"
+version = "1.2.3"
+
+[lua]
+entry = "src/lib_core/init.lua"
+paths = ["src"]
+EOF
+cat > "$sandbox/plugins/lib-core/src/lib_core/init.lua" <<'EOF'
+local M = {}
+
+function M.setup(ctx, opts)
+  _G.__rt_core_setups = (_G.__rt_core_setups or 0) + 1
+  local rp = require("rexipe")
+  assert(rp == ctx.rexipe, "require('rexipe') must equal ctx.rexipe")
+  assert(rp.api_version == 1, "api_version must be 1")
+  M.tag = opts.tag or "core"
+  M.ctx = ctx
+end
+
+function M.teardown(ctx)
+  _G.__rt_teardowns = _G.__rt_teardowns or {}
+  table.insert(_G.__rt_teardowns, ctx.id)
+end
+
+function M.greet(name)
+  return M.tag .. ":" .. name
+end
+
+return M
+EOF
+cat > "$sandbox/plugins/lib-core/src/lib_core/fmt.lua" <<'EOF'
+local M = { rev = 1 }
+
+function M.wrap(s)
+  return "[" .. tostring(M.rev) .. ":" .. tostring(s) .. "]"
+end
+
+return M
+EOF
+
+# 2. Diamond left branch: depends on lib-core, calls nested submodule + rexipe API.
+mkdir -p "$sandbox/plugins/branch-left/src/branch_left"
+cat > "$sandbox/plugins/branch-left/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "branch-left"
+version = "0.2.0"
+
+[lua]
+entry = "src/branch_left/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["lib-core"]
+EOF
+cat > "$sandbox/plugins/branch-left/src/branch_left/init.lua" <<'EOF'
+local M = {}
+
+function M.setup(ctx, _opts)
+  local core = require("lib_core")
+  local fmt = require("lib_core.fmt")
+  local via_api = ctx.rexipe.require("lib-core")
+  assert(via_api == core, "rexipe.require('lib-core') must return same module table")
+  M.value = fmt.wrap(core.greet("left"))
+end
+
+function M.teardown(ctx)
+  _G.__rt_teardowns = _G.__rt_teardowns or {}
+  table.insert(_G.__rt_teardowns, ctx.id)
+end
+
+return M
+EOF
+
+# 3. Diamond right branch: depends on lib-core, optional opt-extra (missing or present).
+mkdir -p "$sandbox/plugins/branch-right/src/branch_right"
+cat > "$sandbox/plugins/branch-right/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "branch-right"
+version = "0.3.0"
+
+[lua]
+entry = "src/branch_right/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["lib-core"]
+
+[optional]
+plugins = ["opt-extra"]
+EOF
+cat > "$sandbox/plugins/branch-right/src/branch_right/init.lua" <<'EOF'
+local M = {}
+
+function M.setup(ctx, _opts)
+  local rp = require("rexipe")
+  local core = rp.require("lib-core")
+  local extra = rp.get("opt-extra")
+  M.had_extra = rp.is_loaded("opt-extra")
+  M.value = core.greet(extra and extra.badge() or "no-extra")
+end
+
+function M.teardown(ctx)
+  _G.__rt_teardowns = _G.__rt_teardowns or {}
+  table.insert(_G.__rt_teardowns, ctx.id)
+end
+
+return M
+EOF
+
+# 4. Diamond top plugin: depends on branch-left and branch-right.
+mkdir -p "$sandbox/plugins/app-top/src/app_top"
+cat > "$sandbox/plugins/app-top/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "app-top"
+version = "1.0.0"
+
+[lua]
+entry = "src/app_top/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["branch-left", "branch-right"]
+EOF
+cat > "$sandbox/plugins/app-top/src/app_top/init.lua" <<'EOF'
+local M = {}
+
+function M.setup(ctx, _opts)
+  local left = ctx.rexipe.require("branch-left")
+  local right = ctx.rexipe.require("branch-right")
+  M.summary = left.value .. "|" .. right.value
+end
+
+function M.teardown(ctx)
+  _G.__rt_teardowns = _G.__rt_teardowns or {}
+  table.insert(_G.__rt_teardowns, ctx.id)
+end
+
+return M
+EOF
+
+# 5. Optional plugin (present in some cases, absent in others).
+mkdir -p "$sandbox/plugins/opt-extra/src/opt_extra"
+cat > "$sandbox/plugins/opt-extra/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "opt-extra"
+version = "0.5.0"
+
+[lua]
+entry = "src/opt_extra/init.lua"
+paths = ["src"]
+EOF
+cat > "$sandbox/plugins/opt-extra/src/opt_extra/init.lua" <<'EOF'
+local M = {}
+
+function M.setup(_ctx, _opts)
+  M.ready = true
+end
+
+function M.badge()
+  assert(M.ready, "opt-extra must run setup before branch-right")
+  return "with-extra"
+end
+
+return M
+EOF
+
+# 6. Pair of raw root init.lua plugins (no global "init" collision).
+mkdir -p "$sandbox/plugins/raw-one" "$sandbox/plugins/raw-two"
+cat > "$sandbox/plugins/raw-one/init.lua" <<'EOF'
+local M = { kind = "raw-one" }
+function M.setup(opts)
+  M.label = (opts and opts.label) or "one"
+end
+return M
+EOF
+cat > "$sandbox/plugins/raw-two/init.lua" <<'EOF'
+local M = { kind = "raw-two" }
+function M.setup(opts)
+  M.label = (opts and opts.label) or "two"
+end
+return M
+EOF
+
+# 7. Config hook for app-top.
+cat > "$sandbox/hooks/app_top_hook.lua" <<'EOF'
+return function(ctx, opts, mod)
+  local rp = require("rexipe")
+  assert(rp == ctx.rexipe, "config hook ctx.rexipe mismatch")
+  assert(rp.get("lib-core") ~= nil, "config hook can inspect loaded deps")
+  mod.hook_ran = (opts.note or "") .. ":" .. ctx.id
+end
+EOF
+
+# 8. Failing provider + required consumer + optional consumer.
+mkdir -p "$sandbox/plugins/bad-dep/src/bad_dep"
+cat > "$sandbox/plugins/bad-dep/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "bad-dep"
+version = "0.1.0"
+
+[lua]
+entry = "src/bad_dep/init.lua"
+paths = ["src"]
+EOF
+cat > "$sandbox/plugins/bad-dep/src/bad_dep/init.lua" <<'EOF'
+local M = {}
+function M.setup()
+  error("boom-in-setup")
+end
+return M
+EOF
+
+mkdir -p "$sandbox/plugins/req-consumer/src/req_consumer"
+cat > "$sandbox/plugins/req-consumer/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "req-consumer"
+version = "0.1.0"
+
+[lua]
+entry = "src/req_consumer/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["bad-dep"]
+EOF
+cat > "$sandbox/plugins/req-consumer/src/req_consumer/init.lua" <<'EOF'
+local M = {}
+function M.setup()
+  _G.__rt_req_consumer_ran = true
+end
+return M
+EOF
+
+mkdir -p "$sandbox/plugins/opt-consumer/src/opt_consumer"
+cat > "$sandbox/plugins/opt-consumer/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "opt-consumer"
+version = "0.1.0"
+
+[lua]
+entry = "src/opt_consumer/init.lua"
+paths = ["src"]
+
+[optional]
+plugins = ["bad-dep"]
+EOF
+cat > "$sandbox/plugins/opt-consumer/src/opt_consumer/init.lua" <<'EOF'
+local M = {}
+function M.setup(ctx)
+  local st, err = ctx.rexipe.status("bad-dep")
+  M.dep_state = st
+  M.dep_err = err
+  M.dep_mod = ctx.rexipe.get("bad-dep")
+  M.fallback = (M.dep_mod == nil)
+end
+return M
+EOF
+
+# 9. Colliding native plugins sharing the same module prefix `shared_mod`.
+mkdir -p "$sandbox/plugins/collide-a/src/shared_mod" "$sandbox/plugins/collide-b/src/shared_mod"
+cat > "$sandbox/plugins/collide-a/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "collide-a"
+version = "0.1.0"
+
+[lua]
+entry = "src/shared_mod/init.lua"
+paths = ["src"]
+EOF
+cat > "$sandbox/plugins/collide-a/src/shared_mod/init.lua" <<'EOF'
+local M = {}
+function M.setup()
+  _G.__rt_collision_setup_ran = true
+end
+return M
+EOF
+
+cat > "$sandbox/plugins/collide-b/rex-plugin.toml" <<'EOF'
+schema = 1
+name = "collide-b"
+version = "0.1.0"
+
+[lua]
+entry = "src/shared_mod/init.lua"
+paths = ["src"]
+EOF
+cat > "$sandbox/plugins/collide-b/src/shared_mod/init.lua" <<'EOF'
+local M = {}
+function M.setup()
+  _G.__rt_collision_setup_ran = true
+end
+return M
+EOF
+
+# === Case 1: Diamond single setup, nested modules, raw init pair, config hook, missing optional, disabled state ===
+mkdir -p "$sandbox/cases/diamond-missing-opt"
+cat > "$sandbox/cases/diamond-missing-opt/plugins.toml" <<EOF
+schema = 1
+
+[settings]
+auto_reload = false
+ui_actions = false
+strict = false
+
+[plugins.lib-core]
+source = "path:$sandbox/plugins/lib-core"
+opts = { tag = "v1" }
+
+[plugins.branch-left]
+source = "path:$sandbox/plugins/branch-left"
+
+[plugins.branch-right]
+source = "path:$sandbox/plugins/branch-right"
+
+[plugins.app-top]
+source = "path:$sandbox/plugins/app-top"
+config = "$sandbox/hooks/app_top_hook.lua"
+opts = { note = "configured" }
+
+[plugins.raw-one]
+source = "path:$sandbox/plugins/raw-one"
+opts = { label = "alpha" }
+
+[plugins.raw-two]
+source = "path:$sandbox/plugins/raw-two"
+opts = { label = "beta" }
+
+[plugins.disabled-one]
+source = "path:$sandbox/plugins/opt-extra"
+enabled = false
+EOF
+sync_case diamond-missing-opt
+
+cat > "$sandbox/cases/diamond-missing-opt/test.lua" <<EOF
+local pm = dofile("$sandbox/cases/diamond-missing-opt/data/loader.lua")
+local ok = pm.load("$sandbox/cases/diamond-missing-opt/data/manifest.lua")
+assert(ok == true, "expected clean load to return true")
+
+local rp = require("rexipe")
+assert(rp.api_version == 1)
+assert(_G.__rt_core_setups == 1, "diamond dependency must run setup once")
+
+-- Diamond + nested submodule + missing optional
+local top = rp.require("app-top")
+assert(top.summary == "[1:v1:left]|v1:no-extra", "unexpected summary: " .. tostring(top.summary))
+assert(top.hook_ran == "configured:app-top", "config hook did not run")
+assert(rp.require("branch-right").had_extra == false)
+assert(rp.has("opt-extra") == false)
+assert(rp.get("opt-extra") == nil)
+assert(rp.status("opt-extra") == nil)
+
+-- Disabled plugin visible via registry
+assert(rp.has("disabled-one") == true)
+assert(rp.is_loaded("disabled-one") == false)
+assert(rp.status("disabled-one") == "disabled")
+assert(rp.get("disabled-one") == nil)
+
+-- Raw init.lua pair isolated and addressable by plugin id
+local r1 = rp.require("raw-one")
+local r2 = rp.require("raw-two")
+assert(r1 ~= r2 and r1.kind == "raw-one" and r1.label == "alpha")
+assert(r2.kind == "raw-two" and r2.label == "beta")
+assert(package.loaded["init"] == nil, "raw init pair must not pollute package.loaded['init']")
+
+-- Info snapshot and list()
+local info = rp.info("branch-right")
+assert(info.id == "branch-right")
+assert(info.state == "loaded")
+assert(info.error == nil)
+assert(info.version == "0.3.0")
+assert(info.entry == "branch_right")
+assert(info.plugin_dir == "$sandbox/plugins/branch-right")
+assert(#info.dependencies == 1 and info.dependencies[1] == "lib-core")
+assert(#info.optional == 1 and info.optional[1] == "opt-extra")
+info.dependencies[1] = "mutated"
+assert(rp.info("branch-right").dependencies[1] == "lib-core", "info() must return a snapshot")
+
+local items = rp.list()
+assert(#items == 7, "expected 6 loaded + 1 disabled in list(), got " .. tostring(#items))
+EOF
+run_script "$sandbox/cases/diamond-missing-opt/test.lua"
+
+# === Case 2: Present optional dependency ordered before consumer ===
+mkdir -p "$sandbox/cases/present-opt"
+cat > "$sandbox/cases/present-opt/plugins.toml" <<EOF
+schema = 1
+
+[settings]
+auto_reload = false
+ui_actions = false
+strict = false
+
+[plugins.lib-core]
+source = "path:$sandbox/plugins/lib-core"
+opts = { tag = "v2" }
+
+[plugins.opt-extra]
+source = "path:$sandbox/plugins/opt-extra"
+
+[plugins.branch-right]
+source = "path:$sandbox/plugins/branch-right"
+EOF
+sync_case present-opt
+
+cat > "$sandbox/cases/present-opt/test.lua" <<EOF
+local pm = dofile("$sandbox/cases/present-opt/data/loader.lua")
+assert(pm.load("$sandbox/cases/present-opt/data/manifest.lua") == true)
+local rp = require("rexipe")
+assert(rp.is_loaded("opt-extra") == true)
+local br = rp.require("branch-right")
+assert(br.had_extra == true, "present optional must load before consumer")
+assert(br.value == "v2:with-extra", "unexpected value: " .. tostring(br.value))
+EOF
+run_script "$sandbox/cases/present-opt/test.lua"
+
+# === Case 3: Failed setup + blocked required + graceful optional (non-strict) ===
+mkdir -p "$sandbox/cases/failure-nonstrict"
+cat > "$sandbox/cases/failure-nonstrict/plugins.toml" <<EOF
+schema = 1
+
+[settings]
+auto_reload = false
+ui_actions = false
+strict = false
+
+[plugins.bad-dep]
+source = "path:$sandbox/plugins/bad-dep"
+
+[plugins.req-consumer]
+source = "path:$sandbox/plugins/req-consumer"
+
+[plugins.opt-consumer]
+source = "path:$sandbox/plugins/opt-consumer"
+EOF
+sync_case failure-nonstrict
+
+cat > "$sandbox/cases/failure-nonstrict/test.lua" <<EOF
+local pm = dofile("$sandbox/cases/failure-nonstrict/data/loader.lua")
+local ok = pm.load("$sandbox/cases/failure-nonstrict/data/manifest.lua")
+assert(ok == false, "non-strict load must return false when any plugin fails")
+
+local rp = require("rexipe")
+
+local bad_state, bad_err = rp.status("bad-dep")
+assert(bad_state == "failed", "expected bad-dep failed, got " .. tostring(bad_state))
+assert(type(bad_err) == "string" and bad_err:find("boom%-in%-setup") ~= nil)
+assert(rp.is_loaded("bad-dep") == false)
+assert(rp.get("bad-dep") == nil)
+assert(not pcall(rp.require, "bad-dep"), "rexipe.require on failed plugin must error")
+
+local req_state, req_err = rp.status("req-consumer")
+assert(req_state == "blocked", "expected req-consumer blocked, got " .. tostring(req_state))
+assert(type(req_err) == "string" and req_err:find("bad%-dep") ~= nil)
+assert(_G.__rt_req_consumer_ran == nil, "blocked required consumer must not run setup")
+assert(rp.get("req-consumer") == nil)
+
+assert(rp.is_loaded("opt-consumer") == true, "optional consumer must load gracefully")
+local opt = rp.require("opt-consumer")
+assert(opt.fallback == true and opt.dep_state == "failed" and opt.dep_mod == nil)
+EOF
+run_script "$sandbox/cases/failure-nonstrict/test.lua"
+
+# === Case 4: Reload clears submodules and invokes teardown in reverse order ===
+cat > "$sandbox/cases/diamond-missing-opt/reload.lua" <<EOF
+local pm = dofile("$sandbox/cases/diamond-missing-opt/data/loader.lua")
+assert(pm.load("$sandbox/cases/diamond-missing-opt/data/manifest.lua") == true)
+local fmt1 = require("lib_core.fmt")
+assert(fmt1.wrap("a") == "[1:a]")
+fmt1.rev = 99
+assert(require("lib_core.fmt").wrap("a") == "[99:a]")
+
+-- Reload via a fresh dofile(loader.lua), mirroring Rex config reload.
+_G.__rt_teardowns = {}
+local pm2 = dofile("$sandbox/cases/diamond-missing-opt/data/loader.lua")
+assert(pm2.load("$sandbox/cases/diamond-missing-opt/data/manifest.lua") == true)
+
+-- Teardown must run before reload in reverse load order (app-top before lib-core).
+local seen = {}
+for idx, id in ipairs(_G.__rt_teardowns) do
+  seen[id] = idx
+end
+assert(seen["app-top"] and seen["branch-left"] and seen["branch-right"] and seen["lib-core"])
+assert(seen["app-top"] < seen["branch-left"] and seen["app-top"] < seen["branch-right"])
+assert(seen["branch-left"] < seen["lib-core"] and seen["branch-right"] < seen["lib-core"])
+
+-- Reload must drop cached nested submodules so fresh module state loads cleanly.
+local fmt2 = require("lib_core.fmt")
+assert(fmt2 ~= fmt1, "reload must clear cached submodule from package.loaded")
+assert(fmt2.wrap("b") == "[1:b]", "reloaded submodule must have fresh state")
+assert(require("rexipe").require("app-top").summary == "[1:v1:left]|v1:no-extra")
+
+-- Explicit teardown clears registry, module cache, package.path additions, and package.loaded.rexipe
+local rp = require("rexipe")
+local lib_path = "$sandbox/plugins/lib-core/src/?.lua"
+assert(package.path:find(lib_path, 1, true) ~= nil, "expected plugin path in package.path while loaded")
+pm2.teardown()
+assert(package.loaded["rexipe"] == nil, "teardown must clear package.loaded.rexipe")
+assert(package.loaded["lib_core"] == nil and package.loaded["lib_core.fmt"] == nil)
+assert(package.path:find(lib_path, 1, true) == nil, "teardown must remove added package.path entries")
+assert(rp.has("lib-core") == false and #rp.list() == 0, "teardown must clear registry")
+EOF
+run_script "$sandbox/cases/diamond-missing-opt/reload.lua"
+
+# === Case 5: Strict failure throws (both settings.strict and load_opts.strict) ===
+mkdir -p "$sandbox/cases/failure-strict"
+cat > "$sandbox/cases/failure-strict/plugins.toml" <<EOF
+schema = 1
+
+[settings]
+auto_reload = false
+ui_actions = false
+strict = true
+
+[plugins.bad-dep]
+source = "path:$sandbox/plugins/bad-dep"
+EOF
+sync_case failure-strict
+
+cat > "$sandbox/cases/failure-strict/test_strict_manifest.lua" <<EOF
+local pm = dofile("$sandbox/cases/failure-strict/data/loader.lua")
+pm.load("$sandbox/cases/failure-strict/data/manifest.lua")
+EOF
+run_script_expect_fail "$sandbox/cases/failure-strict/test_strict_manifest.lua"
+
+cat > "$sandbox/cases/failure-strict/test_strict_opt.lua" <<EOF
+local pm = dofile("$sandbox/cases/failure-nonstrict/data/loader.lua")
+pm.load("$sandbox/cases/failure-nonstrict/data/manifest.lua", { strict = true })
+EOF
+run_script_expect_fail "$sandbox/cases/failure-strict/test_strict_opt.lua"
+
+# === Case 6: Collision of identical native module names rejected before setup ===
+mkdir -p "$sandbox/cases/collision"
+cat > "$sandbox/cases/collision/plugins.toml" <<EOF
+schema = 1
+
+[settings]
+auto_reload = false
+ui_actions = false
+strict = false
+
+[plugins.collide-a]
+source = "path:$sandbox/plugins/collide-a"
+
+[plugins.collide-b]
+source = "path:$sandbox/plugins/collide-b"
+EOF
+sync_case collision
+
+cat > "$sandbox/cases/collision/test_nonstrict.lua" <<EOF
+local pm = dofile("$sandbox/cases/collision/data/loader.lua")
+local ok = pm.load("$sandbox/cases/collision/data/manifest.lua")
+assert(ok == false, "collision must fail non-strict load")
+assert(_G.__rt_collision_setup_ran == nil, "collision must be rejected before any plugin setup runs")
+assert(package.loaded["rexipe"] == nil, "failed registration must not leave rexipe loaded")
+EOF
+run_script "$sandbox/cases/collision/test_nonstrict.lua"
+
+cat > "$sandbox/cases/collision/test_strict.lua" <<EOF
+local pm = dofile("$sandbox/cases/collision/data/loader.lua")
+pm.load("$sandbox/cases/collision/data/manifest.lua", { strict = true })
+EOF
+run_script_expect_fail "$sandbox/cases/collision/test_strict.lua"

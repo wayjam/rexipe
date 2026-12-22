@@ -73,6 +73,8 @@ impl PluginAdapter for RawLuaAdapter {
             build_cmd: effective_build_cmd(spec, None),
             required_bins: Vec::new(),
             deps: merge_deps(&spec.deps, &[]),
+            optional: Vec::new(),
+            version: None,
             ready: true,
         })
     }

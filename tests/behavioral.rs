@@ -58,6 +58,8 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
         service: None,
         release_asset: None,
         release_asset_hashes: std::collections::BTreeMap::new(),
+        optional: Vec::new(),
+        version: None,
         transitive_deps: std::collections::BTreeMap::new(),
         build_cmd: None,
         required_bins: Vec::new(),
@@ -470,6 +472,7 @@ fn e2e_build_safety_gate_and_manifest_readiness() {
     cmd_sync(&paths, false, true).unwrap();
     let manifest_before = fs::read_to_string(paths.manifest_path()).unwrap();
     assert!(!manifest_before.contains("id = \"builder\""));
+    assert!(manifest_before.contains("[\"builder\"] = \"pending_build\""));
 
     // Build without --yes is blocked with exit code 3
     let err = cmd_build(&paths, None, false, false, true).unwrap_err();
@@ -545,6 +548,21 @@ fn deps_detects_cycles_and_self_dependency() {
         }
     );
     assert_eq!(RexipeError::from(self_err).exit_code(), 3);
+}
+
+#[test]
+fn optional_edges_only_order_present_plugins_and_report_cycles() {
+    let mut app = dummy_resolved("app", &[]);
+    let helper = PluginId::new("helper").unwrap();
+    app.optional.push(helper.clone());
+    let disabled = BTreeSet::from([helper]);
+    let sorted = sort_resolved_plugins(vec![app.clone()], &disabled).unwrap();
+    assert_eq!(sorted[0].id, app.id);
+    let cycle = sort_resolved_plugins(
+        vec![app, dummy_resolved("helper", &["app"])],
+        &BTreeSet::new(),
+    );
+    assert!(matches!(cycle, Err(DepsError::CycleDetected { .. })));
 }
 
 #[test]
@@ -2145,6 +2163,7 @@ fn outdated_dry_run_and_flag_toggles_work_without_side_effects() {
     cmd_set_plugin_flag(&paths, "demo", PluginBoolField::Enabled, false, true).unwrap();
     let manifest_disabled = fs::read_to_string(paths.manifest_path()).unwrap();
     assert!(!manifest_disabled.contains("id = \"demo\""));
+    assert!(manifest_disabled.contains("[\"demo\"] = \"disabled\""));
 
     cmd_set_plugin_flag(&paths, "demo", PluginBoolField::Enabled, true, true).unwrap();
     let manifest_enabled = fs::read_to_string(paths.manifest_path()).unwrap();

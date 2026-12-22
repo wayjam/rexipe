@@ -4,7 +4,7 @@ use crate::deps::sort_resolved_plugins;
 use crate::error::RexipeError;
 use crate::fs_util::{write_file_atomic, ProcessLock};
 use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
-use crate::manifest_gen::{escape_lua_string, render_manifest_lua_with_meta, ManifestRuntimeMeta};
+use crate::manifest_gen::{escape_lua_string, render_generation, ManifestRuntimeMeta};
 use crate::model::config::{AdapterPreference, PluginFragment, TargetOs, UserConfig, UserPluginSpec};
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
@@ -445,7 +445,7 @@ fn commit_generation_and_reload(
         ui_actions: cfg.settings.ui_actions,
         strict: cfg.settings.strict,
     };
-    let manifest_lua = render_manifest_lua_with_meta(&sorted, Some(&meta));
+    let manifest_lua = render_generation(&sorted, Some(&meta), skipped_ids);
     let previous_lock = paths.previous_lockfile_path();
     if let Some(text) = new_lock_text {
         backup.replace(paths.lockfile_path.clone(), Some(text), Some(previous_lock))?;

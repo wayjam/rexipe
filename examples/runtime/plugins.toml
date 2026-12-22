@@ -1,0 +1,14 @@
+schema = 1
+
+[settings]
+auto_reload = false
+ui_actions = false
+strict = true
+
+[plugins.rex-utils]
+source = "path:./examples/runtime/rex-utils"
+opts = { prefix = "runtime" }
+
+[plugins.rex-dashboard]
+source = "path:./examples/runtime/rex-dashboard"
+opts = { target = "Rex" }

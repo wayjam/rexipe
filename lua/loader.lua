@@ -3,12 +3,75 @@
 
 local M = {}
 
--- Persist loaded plugin state across `dofile` reloads in Rex Server.
-if type(_G.__rexipe_loaded_plugins) ~= "table" then
-  _G.__rexipe_loaded_plugins = {}
+-- A fresh dofile must still be able to tear down the previous generation.
+local runtime = _G.__rexipe_runtime or { api = { api_version = 1 }, records = {}, loaded = {} }
+_G.__rexipe_runtime = runtime
+local api = runtime.api
+
+function api.has(id)
+  return runtime.records[id] ~= nil
 end
-if type(_G.__rexipe_added_package_paths) ~= "table" then
-  _G.__rexipe_added_package_paths = {}
+
+function api.status(id)
+  local record = runtime.records[id]
+  if record then
+    return record.state, record.error
+  end
+  return nil
+end
+
+function api.is_loaded(id)
+  return api.status(id) == "loaded"
+end
+
+function api.get(id)
+  if api.is_loaded(id) then
+    return runtime.records[id].mod
+  end
+  return nil
+end
+
+function api.require(id)
+  local mod = api.get(id)
+  if mod ~= nil then
+    return mod
+  end
+  local state, reason = api.status(id)
+  if state == "loaded" then
+    reason = "no Lua export"
+  end
+  error("[rexipe] plugin '" .. tostring(id) .. "': " .. (reason or state or "unknown"), 2)
+end
+
+local function copy_ids(ids)
+  local copy = {}
+  for i, id in ipairs(ids or {}) do
+    copy[i] = id
+  end
+  return copy
+end
+
+function api.info(id)
+  local record = runtime.records[id]
+  if not record then
+    return nil
+  end
+  local p = record.plugin
+  return {
+    id = id, state = record.state, error = record.error,
+    version = p.version, entry = p.entry, adapter = p.adapter,
+    plugin_dir = p.plugin_dir, data_dir = p.data_dir,
+    dependencies = copy_ids(p.dependencies), optional = copy_ids(p.optional),
+  }
+end
+
+function api.list()
+  local items = {}
+  for id in pairs(runtime.records) do
+    table.insert(items, api.info(id))
+  end
+  table.sort(items, function(a, b) return a.id < b.id end)
+  return items
 end
 
 local function log_error(msg)
@@ -43,36 +106,23 @@ local function has_package_path_entry(entry)
   return false
 end
 
-local function remove_added_lua_paths()
-  local added = _G.__rexipe_added_package_paths
-  if type(added) ~= "table" or next(added) == nil then
-    return
-  end
+local function remove_paths(added)
+  if not next(added) then return end
   local kept = {}
-  for part in (package.path or ""):gmatch("[^;]+") do
-    if not added[part] then
-      table.insert(kept, part)
-    end
+  for part in ((package.path or "") .. ";"):gmatch("(.-);") do
+    if not added[part] then table.insert(kept, part) end
   end
   package.path = table.concat(kept, ";")
-  _G.__rexipe_added_package_paths = {}
 end
 
-local function add_lua_paths(paths)
-  if type(paths) ~= "table" then
-    return
-  end
-  local added = _G.__rexipe_added_package_paths
-  for _, dir in ipairs(paths) do
-    local p1 = dir .. "/?.lua"
-    local p2 = dir .. "/?/init.lua"
-    if not has_package_path_entry(p1) then
-      package.path = p1 .. ";" .. (package.path or "")
-      added[p1] = true
-    end
-    if not has_package_path_entry(p2) then
-      package.path = p2 .. ";" .. (package.path or "")
-      added[p2] = true
+local function add_lua_paths(paths, added)
+  for _, dir in ipairs(paths or {}) do
+    for _, suffix in ipairs({ "/?.lua", "/?/init.lua" }) do
+      local path = dir .. suffix
+      if not has_package_path_entry(path) then
+        package.path = path .. ";" .. (package.path or "")
+        added[path] = true
+      end
     end
   end
 end
@@ -129,26 +179,68 @@ local SHIMS = {
 
 M.SHIMS = SHIMS
 
-function M.teardown()
-  local loaded = _G.__rexipe_loaded_plugins
-  for i = #loaded, 1, -1 do
-    local entry = loaded[i]
-    if type(entry.mod) == "table" and type(entry.mod.teardown) == "function" then
-      local ok, err = pcall(entry.mod.teardown, entry.ctx)
-      if not ok then
-        log_error("teardown failed for '" .. tostring(entry.id) .. "': " .. tostring(err))
-      end
+local function unload(record)
+  local mod = record.mod
+  if type(mod) == "table" and type(mod.teardown) == "function" then
+    local ok, err = pcall(mod.teardown, record.ctx)
+    if not ok then
+      log_error("teardown failed for '" .. record.plugin.id .. "': " .. tostring(err))
     end
-    clear_module_prefixes(entry.module_prefixes)
   end
-  _G.__rexipe_loaded_plugins = {}
-  remove_added_lua_paths()
+  clear_module_prefixes(record.prefixes)
+  remove_paths(record.paths)
+  record.mod, record.ctx = nil, nil
 end
 
-local function load_single_plugin(plugin, strict)
-  clear_module_prefixes(plugin.module_prefixes)
-  add_lua_paths(plugin.lua_paths)
+function M.teardown()
+  for i = #runtime.loaded, 1, -1 do
+    local record = runtime.loaded[i]
+    record.state = "unloading"
+    unload(record)
+    runtime.records[record.plugin.id] = nil
+  end
+  runtime.loaded, runtime.records = {}, {}
+  if package.loaded.rexipe == api then package.loaded.rexipe = nil end
+end
 
+local function register(manifest)
+  if package.loaded.rexipe or (package.preload and package.preload.rexipe) then
+    error("module 'rexipe' already exists")
+  end
+  local owners = { rexipe = "rexipe" }
+  local occupied = {}
+  for name in pairs(package.loaded) do
+    if type(name) == "string" then
+      local root = name:match("^[^.]+")
+      if root then occupied[root] = name end
+    end
+  end
+  local records = {}
+  for id, state in pairs(manifest.inactive or {}) do
+    records[id] = { state = state, plugin = { id = id } }
+  end
+  for _, plugin in ipairs(manifest.plugins) do
+    if records[plugin.id] then error("duplicate plugin '" .. plugin.id .. "'") end
+    local raw_init = plugin.adapter == "raw" and plugin.entry == "init"
+    local prefixes = raw_init and {} or plugin.module_prefixes or {}
+    for _, prefix in ipairs(prefixes) do
+      if owners[prefix] then
+        error("module conflict '" .. prefix .. "' between '" .. owners[prefix] .. "' and '" .. plugin.id .. "'")
+      end
+      if occupied[prefix] or (package.preload and package.preload[prefix]) then
+        error("module '" .. prefix .. "' already exists for plugin '" .. plugin.id .. "'")
+      end
+      owners[prefix] = plugin.id
+    end
+    records[plugin.id] = { plugin = plugin, state = "registered", prefixes = prefixes, paths = {} }
+  end
+  runtime.records = records
+  package.loaded.rexipe = api
+end
+
+local function load_single_plugin(record)
+  local plugin = record.plugin
+  add_lua_paths(plugin.lua_paths, record.paths)
   local adapter = plugin.adapter or "raw"
   local shim = SHIMS[adapter]
   if not shim then
@@ -163,6 +255,7 @@ local function load_single_plugin(plugin, strict)
     data_dir = plugin.data_dir,
     bin_dir = plugin.bin_dir or (plugin.data_dir and (plugin.data_dir .. "/bin")) or nil,
     rex = rex,
+    rexipe = api,
   }
   local opts = plugin.opts or {}
 
@@ -174,11 +267,11 @@ local function load_single_plugin(plugin, strict)
       error("failed to load '" .. init_file .. "': " .. tostring(load_err))
     end
     mod = chunk(ctx, opts)
-    shim(mod, ctx, opts)
   elseif adapter ~= "script" and type(plugin.entry) == "string" and #plugin.entry > 0 then
     mod = require(plugin.entry)
-    shim(mod, ctx, opts)
   end
+  record.mod, record.ctx = mod, ctx
+  shim(mod, ctx, opts)
 
   if type(plugin.block_plugin) == "table" then
     if type(rex) ~= "table" or (type(rex.plugin) ~= "function" and type(rex.plugin) ~= "table") then
@@ -196,34 +289,31 @@ local function load_single_plugin(plugin, strict)
     rex.plugin(bp_spec)
   end
 
-  table.insert(_G.__rexipe_loaded_plugins, {
-    id = plugin.id,
-    mod = mod,
-    ctx = ctx,
-    module_prefixes = plugin.module_prefixes or {},
-  })
-
   if type(plugin.config_file) == "string" and #plugin.config_file > 0 then
-    local chunk, load_err = loadfile(plugin.config_file)
-    if not chunk then
-      local msg = "config_file failed for '" .. tostring(plugin.id) .. "': " .. tostring(load_err)
-      if strict then
-        error("[rexipe] " .. msg, 0)
-      end
-      log_error(msg)
-    else
-      local cfg_ok, cfg_res = pcall(chunk, ctx, opts, mod)
-      if cfg_ok and type(cfg_res) == "function" then
-        cfg_ok, cfg_res = pcall(cfg_res, ctx, opts, mod)
-      end
-      if not cfg_ok then
-        local msg = "config_file failed for '" .. tostring(plugin.id) .. "': " .. tostring(cfg_res)
-        if strict then
-          error("[rexipe] " .. msg, 0)
-        end
-        log_error(msg)
-      end
+    local chunk, err = loadfile(plugin.config_file)
+    if not chunk then error("config_file: " .. tostring(err), 0) end
+    local result = chunk(ctx, opts, mod)
+    if type(result) == "function" then result(ctx, opts, mod) end
+  end
+end
+
+local function initialize(record)
+  for _, id in ipairs(record.plugin.dependencies or {}) do
+    local state, reason = api.status(id)
+    if state ~= "loaded" then
+      record.state = "blocked"
+      record.error = "dependency '" .. id .. "': " .. (reason or state or "missing")
+      return
     end
+  end
+  record.state = "loading"
+  local ok, err = pcall(load_single_plugin, record)
+  if ok then
+    record.state = "loaded"
+    table.insert(runtime.loaded, record)
+  else
+    record.state, record.error = "failed", tostring(err)
+    unload(record)
   end
 end
 
@@ -252,12 +342,19 @@ function M.load(manifest_path, load_opts)
   end
 
   local strict = force_strict or (type(manifest.runtime) == "table" and manifest.runtime.strict == true)
+  local registered, err = pcall(register, manifest)
+  if not registered then
+    if strict then error("[rexipe] " .. tostring(err), 0) end
+    log_error(err)
+    return false
+  end
   local all_ok = true
   for _, plugin in ipairs(manifest.plugins) do
-    local p_ok, p_err = pcall(load_single_plugin, plugin, strict)
-    if not p_ok then
+    local record = runtime.records[plugin.id]
+    initialize(record)
+    if record.state ~= "loaded" then
       all_ok = false
-      local msg = "failed to load plugin '" .. tostring(plugin.id) .. "': " .. tostring(p_err)
+      local msg = "failed to load plugin '" .. plugin.id .. "': " .. record.error
       log_error(msg)
       if strict then
         error("[rexipe] " .. msg, 0)

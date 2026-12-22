@@ -346,6 +346,8 @@ impl PluginAdapter for NativeAdapter {
             build_cmd,
             required_bins: manifest.requires.bins,
             deps: merge_deps(&spec.deps, &all_manifest_deps),
+            optional: manifest.optional.plugins,
+            version: manifest.version,
             ready: true,
         })
     }
