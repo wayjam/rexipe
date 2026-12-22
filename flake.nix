@@ -21,11 +21,13 @@
       pkgs = nixpkgs.legacyPackages.${system};
       rexipe = pkgs.rustPlatform.buildRustPackage {
         pname = "rexipe";
-        version = "0.1.0";
-        src = ./.;
+        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./lua ./tests ];
+        };
         cargoLock.lockFile = ./Cargo.lock;
-        # Behavioral tests invoke git and create temporary repositories.
-        doCheck = false;
+        nativeCheckInputs = [ pkgs.gitMinimal pkgs.curl ];
         meta = with pkgs.lib; {
           description = "Plugin manager for Superlogical Rex";
           mainProgram = "rexipe";
@@ -35,6 +37,8 @@
       inherit rexipe;
       default = rexipe;
     });
+
+    checks = forAllSystems (system: { inherit (self.packages.${system}) rexipe; });
 
     homeManagerModules.default = {
       config,

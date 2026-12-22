@@ -2,6 +2,21 @@
 
 `rexipe` is a Rust CLI plugin manager for Superlogical Rex. It separates offline package operations from Rex's Lua 5.1 configuration load so `rex config check` and `rex config reload` never touch the network or spawn subprocesses.
 
+## Installation
+
+On macOS or Linux, download `install.sh` from the GitHub release you want. Inspect it and run `sh install.sh`. The release installer selects the arm64 or x86_64 binary for your system, checks it against `SHA256SUMS`, and verifies its version before replacing `~/.local/bin/rexipe`. Add `~/.local/bin` to your `PATH`. Set `REXIPE_INSTALL_DIR` to choose another directory.
+
+The installer needs `curl` and either `sha256sum` or `shasum`. For offline installation, put the binary and `SHA256SUMS` in the same directory and run `REXIPE_DIST_DIR="$PWD" sh install.sh`. The checksums detect corruption. They come from the same release as the binaries, so use a trusted release source.
+
+From a source checkout, use one of these commands:
+
+```sh
+nix profile install .#rexipe
+cargo install --locked --path .
+```
+
+To try the Nix package without installing it, run `nix run .#rexipe -- --version`. Install Git for remote plugins and `curl` for release assets. The installer leaves your Rex configuration unchanged.
+
 ## How it works
 
 For non-Nix setups, bootstrap `~/.config/rex/plugins.toml`, `~/.config/rex/init.lua`, and the runtime loader in one command:

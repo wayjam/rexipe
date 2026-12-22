@@ -1,0 +1,95 @@
+name: CI and release
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable test --locked
+      - run: cargo +stable clippy --locked --all-targets
+      - name: Check installer on the runner architecture
+        run: |
+          cargo +stable build --locked
+          case "$RUNNER_OS" in
+            Linux) target=x86_64-unknown-linux-musl ;;
+            macOS) target=aarch64-apple-darwin ;;
+          esac
+          sh tests/install.sh target/debug/rexipe "$(target/debug/rexipe --version | cut -d' ' -f2)" "$target"
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: false
+      - run: nix flake check --no-update-lock-file
+
+  binary:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - run: cargo +stable build --release --locked --target "$TARGET"
+      - name: Verify tag and stage executable
+        run: |
+          exe="target/$TARGET/release/rexipe"
+          test "$("$exe" --version)" = "rexipe ${GITHUB_REF_NAME#v}"
+          sh tests/install.sh "$exe" "${GITHUB_REF_NAME#v}" "$TARGET"
+          mkdir dist
+          cp "$exe" "dist/rexipe-$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rexipe-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: binary
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rexipe-*
+          merge-multiple: true
+          path: dist
+      - name: Publish verified binaries and versioned installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum rexipe-* > SHA256SUMS)
+          sed -e "s|^repository=.*|repository='$GITHUB_REPOSITORY'|" \
+              -e "s|^version=.*|version='$GITHUB_REF_NAME'|" install.sh > dist/install.sh
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
