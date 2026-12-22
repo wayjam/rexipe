@@ -7,14 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 pub fn current_platform_key() -> String {
-    let os = match std::env::consts::OS {
-        "macos" => "macos",
-        "linux" => "linux",
-        "freebsd" => "freebsd",
-        "windows" => "windows",
-        other => other,
-    };
-    format!("{os}-{}", std::env::consts::ARCH)
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
 pub fn normalize_sha256(raw: &str) -> Result<String, String> {

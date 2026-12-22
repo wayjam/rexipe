@@ -127,7 +127,7 @@ Config files support splitting via `include = ["plugins.d/*.toml"]`, and `config
 
 When `pm.load()` runs inside Rex, `loader.lua` automatically loads `ui.lua` and registers native `rex.action` commands under the `Plugins` category in the Command Palette:
 
-- `rexipe_manage` (`Plugins: Manage...`) opens an interactive `rex.ui.pick` overview of all declared plugins and quick actions.
+- `rexipe_manage` (`Plugins: Manage...`) opens an interactive `rex.ui.pick` overview of all declared and transitive plugins (showing `dev`, `transitive`, `needs build`, and `pinned` states), quick actions including rollback, and per-plugin menus with optional `Service: Status`, `Service: Enable`, and `Service: Disable` entries.
 - `rexipe_sync` (`Plugins: Sync`), `rexipe_doctor` (`Plugins: Doctor`), and `rexipe_build` (`Plugins: Build...`) run directly from the palette.
 - `rexipe_add` (`Plugins: Install...`), `rexipe_update` (`Plugins: Update...`), and `rexipe_remove` (`Plugins: Remove...`) are registered when `plugins.toml` is writable, and automatically hidden when `plugins.toml` is a symlink or read-only file (such as Nix Home Manager).
 
@@ -139,11 +139,14 @@ Long-running operations (`sync`, `update`, `build`, `add`, `remove`) open in a R
 
 ```lua
 dofile(os.getenv("HOME") .. "/.local/share/rex/rexipe-client/ui.lua").register{
-  host_id = "REPLACE_WITH_SERVER_HOST_ID",
-  host_label = "studio",
-  rexipe_bin = "/home/user/.local/bin/rexipe",
+  hosts = {
+    ["REPLACE_WITH_SERVER_HOST_ID"] = {
+      host_label = "studio",
+      rexipe_bin = "/home/user/.local/bin/rexipe",
+    },
+  },
 }
 ```
 
-Use the `host` UUID from `rex -S studio whoami`. Set `host_label` to your host name and `rexipe_bin` to the absolute path on that host. For a read-only plugin configuration, add `config_readonly = true`. Run `rex config check` and `rex config reload` on the Mac. Select a session on that host and search for `Plugins` in the palette. The actions check the session's host ID before running commands. They require `rex.exec.session` on the Mac.
+Add one entry under `hosts` per server you manage, using the `host` UUID from `rex -S <host> whoami`. Set `host_label` to your host name, `rexipe_bin` to the absolute path on that host, `config_readonly = true` for read-only plugin configs, or `local_exec = true` for the Mac itself. A single-host table with top-level `host_id` is also supported. Run `rex config check` and `rex config reload` on the Mac, select a session on a configured host, and search for `Plugins` in the palette. Remote entries run commands through `rex.exec.session`.
 See `docs/SPEC.md` for full schemas and exit codes.

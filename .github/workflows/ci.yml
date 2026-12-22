@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo +stable test --locked
-      - run: cargo +stable clippy --locked --all-targets
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Check installer on the runner architecture
         run: |
           cargo +stable build --locked

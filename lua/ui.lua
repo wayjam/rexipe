@@ -42,7 +42,7 @@ local function build_argv(runtime, subargs)
 end
 
 local function execute(runtime, argv)
-  if not runtime.host_id then
+  if not runtime.use_session_exec then
     return rex.exec(argv, { timeout = 15 })
   end
   local res, err = rex.exec.session(argv, { timeout = 15 })
@@ -75,7 +75,7 @@ local function exec_json(runtime, subargs)
     return nil, msg, res
   end
   local text = res.stdout
-  if runtime.host_id and subargs[1] == "doctor" and not res.ok then
+  if runtime.use_session_exec and subargs[1] == "doctor" and not res.ok then
     -- A session terminal combines the JSON report and the CLI's stderr diagnostic.
     text = text:match("^(.*\n})\nerror:") or text
   end
@@ -127,22 +127,36 @@ local function format_plugin_detail(item)
     return "disabled"
   end
   if not item.installed then
-    return "not installed"
+    return item.dev and "dev · not installed" or "not installed"
+  end
+  local parts = {}
+  if item.dev then
+    table.insert(parts, "dev")
+  end
+  if item.transitive then
+    table.insert(parts, "transitive")
   end
   if item.needs_build then
-    return "needs build"
+    table.insert(parts, "needs build")
   end
-  local ver = item.locked_version
-  if type(ver) ~= "string" or #ver == 0 then
-    ver = short_rev(item.locked_rev)
+  if not item.dev then
+    local ver = item.locked_version
+    if type(ver) ~= "string" or #ver == 0 then
+      ver = short_rev(item.locked_rev)
+    end
+    if #ver == 0 then
+      ver = "local"
+    end
+    if item.pin then
+      ver = "pinned " .. ver
+    end
+    table.insert(parts, ver)
   end
-  if #ver == 0 then
-    ver = "local"
-  end
-  if item.pin then
-    return "pinned " .. ver
-  end
-  return ver
+  return table.concat(parts, " · ")
+end
+
+local function is_local_item(item)
+  return item.dev == true or (type(item.source) == "string" and item.source:sub(1, 5) == "path:")
 end
 
 local function run_sync(runtime)
@@ -203,7 +217,7 @@ local function run_update(runtime, target_id)
     },
   }
   for _, item in ipairs(plugins) do
-    if item.enabled and not item.pin and type(item.source) == "string" and item.source:sub(1, 5) ~= "path:" then
+    if item.enabled and not item.pin and not is_local_item(item) then
       table.insert(items, {
         id = item.id,
         title = item.id,
@@ -261,7 +275,7 @@ local function run_build(runtime)
 
   local items = {}
   for _, item in ipairs(plugins) do
-    if item.enabled and item.installed then
+    if item.enabled and item.installed and not is_local_item(item) then
       table.insert(items, {
         id = item.id,
         title = item.id,
@@ -311,13 +325,18 @@ local function run_remove(runtime, preselected_id)
 
   local items = {}
   for _, item in ipairs(plugins) do
-    table.insert(items, {
-      id = item.id,
-      title = item.id,
-      subtitle = item.source,
-      icon = "package",
-      detail = format_plugin_detail(item),
-    })
+    if not item.transitive then
+      table.insert(items, {
+        id = item.id,
+        title = item.id,
+        subtitle = item.source,
+        icon = "package",
+        detail = format_plugin_detail(item),
+      })
+    end
+  end
+  if #items == 0 then
+    error("no directly declared plugins to remove", 0)
   end
 
   local selected = rex.ui.pick{
@@ -397,9 +416,82 @@ local function run_doctor(runtime)
   end
 end
 
+local function run_rollback(runtime)
+  local confirm = rex.ui.pick{
+    title = "Rollback Previous Plugin Generation?",
+    placeholder = "Restore previous manifest, lockfile, and Git checkouts?",
+    items = {
+      {
+        id = "yes",
+        title = "Run Rollback",
+        subtitle = "Restore previous generation in a floating terminal",
+        icon = "terminal",
+      },
+      {
+        id = "cancel",
+        title = "Cancel",
+        subtitle = "Keep current plugin generation",
+        icon = "gear",
+      },
+    },
+  }
+  if confirm ~= "yes" then
+    return
+  end
+  return run_in_layer(build_argv(runtime, { "rollback" }))
+end
+
+local function run_service_status(runtime, plugin_id)
+  local statuses = exec_json(runtime, { "service", "status", plugin_id })
+  if not statuses or #statuses == 0 then
+    return run_in_layer(build_argv(runtime, { "service", "status", plugin_id }))
+  end
+
+  local entry = statuses[1]
+  local state = entry.active and "active" or (entry.installed and "installed" or "not installed")
+  local choice = rex.ui.pick{
+    title = "Service Status: " .. plugin_id,
+    placeholder = "Inspect or toggle service...",
+    items = {
+      {
+        id = "__status__",
+        title = "State: " .. state,
+        subtitle = "kind=" .. tostring(entry.kind) .. " unit=" .. tostring(entry.unit_path),
+        icon = "gear",
+        detail = state,
+      },
+      {
+        id = "enable",
+        title = "Service: Enable",
+        subtitle = "Install and start OS-native user service",
+        icon = "terminal",
+      },
+      {
+        id = "disable",
+        title = "Service: Disable",
+        subtitle = "Stop and remove OS-native user service",
+        icon = "gear",
+      },
+      {
+        id = "__terminal__",
+        title = "Open Full Service Status in Terminal",
+        subtitle = "Run rexipe service status " .. plugin_id,
+        icon = "terminal",
+      },
+    },
+  }
+  if choice == "enable" then
+    return run_in_layer(build_argv(runtime, { "service", "enable", plugin_id }))
+  elseif choice == "disable" then
+    return run_in_layer(build_argv(runtime, { "service", "disable", plugin_id }))
+  elseif choice == "__terminal__" then
+    return run_in_layer(build_argv(runtime, { "service", "status", plugin_id }))
+  end
+end
+
 local function run_plugin_menu(runtime, item)
   local actions = {}
-  local is_local = type(item.source) == "string" and item.source:sub(1, 5) == "path:"
+  local is_local = is_local_item(item)
 
   if not runtime.config_readonly and not is_local and not item.pin then
     table.insert(actions, {
@@ -418,6 +510,26 @@ local function run_plugin_menu(runtime, item)
       detail = item.needs_build and "pending" or nil,
     })
   end
+  if item.has_service and item.enabled and item.installed then
+    table.insert(actions, {
+      id = "service_status",
+      title = "Service: Status",
+      subtitle = "Inspect OS-native service state for " .. item.id,
+      icon = "gear",
+    })
+    table.insert(actions, {
+      id = "service_enable",
+      title = "Service: Enable",
+      subtitle = "Install and start OS-native service for " .. item.id,
+      icon = "terminal",
+    })
+    table.insert(actions, {
+      id = "service_disable",
+      title = "Service: Disable",
+      subtitle = "Stop and remove OS-native service for " .. item.id,
+      icon = "gear",
+    })
+  end
   if item.installed and type(item.plugin_dir) == "string" and #item.plugin_dir > 0 then
     table.insert(actions, {
       id = "open_dir",
@@ -426,7 +538,7 @@ local function run_plugin_menu(runtime, item)
       icon = "folder",
     })
   end
-  if not runtime.config_readonly then
+  if not runtime.config_readonly and not item.transitive then
     table.insert(actions, {
       id = "remove",
       title = "Remove " .. item.id,
@@ -451,6 +563,12 @@ local function run_plugin_menu(runtime, item)
     return run_update(runtime, item.id)
   elseif choice == "build" then
     return run_build_for_plugin(runtime, item.id)
+  elseif choice == "service_status" then
+    return run_service_status(runtime, item.id)
+  elseif choice == "service_enable" then
+    return run_in_layer(build_argv(runtime, { "service", "enable", item.id }))
+  elseif choice == "service_disable" then
+    return run_in_layer(build_argv(runtime, { "service", "disable", item.id }))
   elseif choice == "open_dir" then
     return open_dir_window(item.plugin_dir)
   elseif choice == "remove" then
@@ -493,6 +611,12 @@ local function run_manage(runtime)
       subtitle = "Select plugins to remove from plugins.toml",
       icon = "gear",
     })
+    table.insert(items, {
+      id = "__action:rollback",
+      title = "Rollback Previous Generation",
+      subtitle = "Restore previous manifest.lua, plugins.lock, and Git checkouts",
+      icon = "terminal",
+    })
   end
 
   table.insert(items, {
@@ -530,6 +654,8 @@ local function run_manage(runtime)
     return run_update(runtime, nil)
   elseif choice == "__action:remove" then
     return run_remove(runtime, nil)
+  elseif choice == "__action:rollback" then
+    return run_rollback(runtime)
   elseif choice == "__action:doctor" then
     return run_doctor(runtime)
   elseif choice:sub(1, 7) == "plugin:" then
@@ -549,100 +675,145 @@ function M.register(runtime)
     return false
   end
 
-  local function register(action)
-    if runtime.host_id then
-      local run = action.run
-      action.run = function(ctx, args)
-        local status, err = rex.call("server.status")
-        if not status then
-          error(err, 0)
-        end
-        if not ctx.session_id or status.host_id ~= runtime.host_id then
-          error("Select a session on " .. (runtime.host_label or runtime.host_id) .. " to manage its plugins", 0)
-        end
-        return run(ctx, args)
+  local function resolve_target(ctx)
+    if type(runtime.hosts) == "table" then
+      local status, err = rex.call("server.status")
+      if not status then
+        error(err, 0)
       end
+      local entry = status.host_id and runtime.hosts[status.host_id]
+      if type(entry) ~= "table" or (not ctx.session_id and not entry.local_exec) then
+        error("No rexipe host configured for " .. tostring(status.host_id or "this session"), 0)
+      end
+      local target = {}
+      for k, v in pairs(entry) do
+        target[k] = v
+      end
+      target.host_id = status.host_id
+      if target.use_session_exec == nil then
+        target.use_session_exec = not target.local_exec
+      end
+      return target
+    end
+    if runtime.host_id then
+      local status, err = rex.call("server.status")
+      if not status then
+        error(err, 0)
+      end
+      if not ctx.session_id or status.host_id ~= runtime.host_id then
+        error("Select a session on " .. (runtime.host_label or runtime.host_id) .. " to manage its plugins", 0)
+      end
+      local target = {}
+      for k, v in pairs(runtime) do
+        target[k] = v
+      end
+      target.use_session_exec = true
+      return target
+    end
+    return runtime
+  end
+
+  local all_readonly = runtime.config_readonly == true
+  if type(runtime.hosts) == "table" and not all_readonly then
+    local has_writable = false
+    for _, entry in pairs(runtime.hosts) do
+      if type(entry) == "table" and not entry.config_readonly then
+        has_writable = true
+        break
+      end
+    end
+    all_readonly = not has_writable
+  end
+
+  local function register(action, requires_writable)
+    local handler = action.run
+    action.run = function(ctx, args)
+      local target = resolve_target(ctx or {})
+      if requires_writable and target.config_readonly then
+        error("Plugins config is read-only on " .. (target.host_label or target.host_id or "this host"), 0)
+      end
+      return handler(target, ctx, args)
     end
     rex.action(action)
   end
 
-  register{
+  register({
     name = "rexipe_manage",
     title = "Plugins: Manage...",
     description = "Browse installed Rex plugins and run plugin manager actions",
     category = "Plugins",
-    keywords = "rexipe plugins manage list install update sync doctor",
-    run = function(_ctx, _args)
-      return run_manage(runtime)
+    keywords = "rexipe plugins manage list install update sync doctor rollback service",
+    run = function(target)
+      return run_manage(target)
     end,
-  }
+  }, false)
 
-  register{
+  register({
     name = "rexipe_sync",
-    title = runtime.config_readonly and "Plugins: Sync (Locked)" or "Plugins: Sync",
+    title = all_readonly and "Plugins: Sync (Locked)" or "Plugins: Sync",
     description = "Synchronize declared Rex plugins and regenerate manifest.lua",
     category = "Plugins",
     keywords = "rexipe plugins sync locked",
-    run = function(_ctx, _args)
-      return run_sync(runtime)
+    run = function(target)
+      return run_sync(target)
     end,
-  }
+  }, false)
 
-  register{
+  register({
     name = "rexipe_doctor",
     title = "Plugins: Doctor",
     description = "Inspect Rex plugin environment, dependency graph, and missing binaries",
     category = "Plugins",
     keywords = "rexipe plugins doctor check diagnostics",
-    run = function(_ctx, _args)
-      return run_doctor(runtime)
+    run = function(target)
+      return run_doctor(target)
     end,
-  }
+  }, false)
 
-  register{
+  register({
     name = "rexipe_build",
     title = "Plugins: Build...",
     description = "Confirm and run a plugin build command in a floating terminal",
     category = "Plugins",
     keywords = "rexipe plugins build compile",
-    run = function(_ctx, _args)
-      return run_build(runtime)
+    run = function(target)
+      return run_build(target)
     end,
-  }
+  }, false)
 
-  if not runtime.config_readonly then
-    register{
+  if not all_readonly then
+    register({
       name = "rexipe_add",
       title = "Plugins: Install...",
       description = "Add a new plugin to plugins.toml and sync",
       category = "Plugins",
       keywords = "rexipe plugins add install",
-      run = function(_ctx, _args)
-        return run_add(runtime)
+      run = function(target)
+        return run_add(target)
       end,
-    }
+    }, true)
 
-    register{
+    register({
       name = "rexipe_update",
       title = "Plugins: Update...",
       description = "Update one or all unpinned Rex plugins",
       category = "Plugins",
       keywords = "rexipe plugins update upgrade",
-      run = function(_ctx, _args)
-        return run_update(runtime, nil)
+      run = function(target)
+        return run_update(target, nil)
       end,
-    }
+    }, true)
 
-    register{
+    register({
       name = "rexipe_remove",
       title = "Plugins: Remove...",
       description = "Remove one or more plugins from plugins.toml",
       category = "Plugins",
       keywords = "rexipe plugins remove uninstall delete",
-      run = function(_ctx, _args)
-        return run_remove(runtime, nil)
+      run = function(target)
+        return run_remove(target, nil)
       end,
-    }
+    }, true)
   end
 
   return true

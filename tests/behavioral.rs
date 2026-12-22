@@ -267,7 +267,7 @@ fn manifest_lua_rendering_is_deterministic_and_escapes_correctly() {
         )
         .unwrap();
 
-    let lua1 = render_manifest_lua(&[resolved.clone()]);
+    let lua1 = render_manifest_lua(std::slice::from_ref(&resolved));
     let lua2 = render_manifest_lua(&[resolved]);
     assert_eq!(lua1, lua2);
     assert!(lua1.contains("[\"end\"] = true,"));
@@ -704,7 +704,7 @@ fn cmd_list_returns_enriched_ui_metadata_for_picker() {
     fs::create_dir_all(upstream.path().join("src/app")).unwrap();
     fs::write(
         upstream.path().join("rex-plugin.toml"),
-        "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[requires]\nplugins = [\"base\"]\n[build]\ncmd = \"echo build\"\n",
+        "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[requires]\nplugins = [\"base\"]\n[build]\ncmd = \"echo build\"\n[service]\ncommand = [\"echo\", \"serve\"]\n",
     )
     .unwrap();
     fs::write(upstream.path().join("src/app/init.lua"), "return {}\n").unwrap();
@@ -741,7 +741,10 @@ fn cmd_list_returns_enriched_ui_metadata_for_picker() {
     let app = items.iter().find(|i| i.id == "app").unwrap();
     assert!(app.installed);
     assert!(app.needs_build);
+    assert!(app.has_service);
     assert_eq!(app.adapter.as_deref(), Some("native"));
+    let base = items.iter().find(|i| i.id == "base").unwrap();
+    assert!(!base.has_service);
     assert_eq!(app.locked_version.as_deref(), Some("1.0.0"));
     assert!(app.locked_rev.is_some());
     assert_eq!(app.deps, vec!["base"]);

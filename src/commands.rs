@@ -1008,7 +1008,7 @@ fn update(
 
         let mut fetch_tasks: Vec<(String, PathBuf, bool)> = Vec::new();
         for (id, spec) in &wave {
-            let is_target = filter_id.as_ref().map_or(true, |t| t == id);
+            let is_target = filter_id.as_ref().is_none_or(|t| t == id);
             if !is_target || spec.pin {
                 continue;
             }
@@ -1047,7 +1047,7 @@ fn update(
                 source,
             })?;
 
-            let is_target = filter_id.as_ref().map_or(true, |t| t == &id);
+            let is_target = filter_id.as_ref().is_none_or(|t| t == &id);
             let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, &id, &spec)?;
             let is_local = is_dev || spec.source.is_local();
 
@@ -1270,7 +1270,7 @@ pub fn cmd_build(
         }
 
         let mut resolved = registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
-        let is_target = filter_id.as_ref().map_or(true, |t| t == id);
+        let is_target = filter_id.as_ref().is_none_or(|t| t == id);
 
         if is_dev || spec.source.is_local() {
             resolved_plugins.push(resolved);
@@ -1555,6 +1555,7 @@ pub struct PluginListItem {
     pub adapter: Option<String>,
     pub installed: bool,
     pub needs_build: bool,
+    pub has_service: bool,
     pub plugin_dir: PathBuf,
     pub deps: Vec<String>,
 }
@@ -1577,6 +1578,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             .filter(|v| !v.is_empty());
         let mut adapter = locked.map(|e| e.adapter.as_str().to_string());
         let mut needs_build = false;
+        let mut has_service = false;
         let mut deps: Vec<String> = spec.deps.iter().map(ToString::to_string).collect();
 
         if installed {
@@ -1589,6 +1591,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             ) {
                 adapter = Some(resolved.adapter.as_str().to_string());
                 deps = resolved.deps.iter().map(ToString::to_string).collect();
+                has_service = !*is_transitive && resolved.service.is_some();
                 if !is_dev && !spec.source.is_local() {
                     let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
                     needs_build = locked
@@ -1610,6 +1613,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             adapter,
             installed,
             needs_build,
+            has_service,
             plugin_dir: root,
             deps,
         });
