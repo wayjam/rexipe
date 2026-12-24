@@ -57,11 +57,19 @@ function api.info(id)
     return nil
   end
   local p = record.plugin
+  local conflicts = {}
+  for i, conflict in ipairs(record.binding_conflicts or {}) do
+    conflicts[i] = {
+      key = conflict.key, mode = conflict.mode, existing_key = conflict.existing_key,
+      action = conflict.action, source = conflict.source, owner = conflict.owner,
+    }
+  end
   return {
     id = id, state = record.state, error = record.error,
     version = p.version, entry = p.entry, adapter = p.adapter,
     plugin_dir = p.plugin_dir, data_dir = p.data_dir,
     dependencies = copy_ids(p.dependencies), optional = copy_ids(p.optional),
+    binding_conflicts = conflicts,
   }
 end
 
@@ -74,12 +82,16 @@ function api.list()
   return items
 end
 
-local function log_error(msg)
+local function log(level, msg)
   if type(rex) == "table" and type(rex.log) == "function" then
-    rex.log("error", "[rexipe] " .. tostring(msg))
+    rex.log(level, "[rexipe] " .. tostring(msg))
   else
-    io.stderr:write("[rexipe] ERROR: " .. tostring(msg) .. "\n")
+    io.stderr:write("[rexipe] " .. level:upper() .. ": " .. tostring(msg) .. "\n")
   end
+end
+
+local function log_error(msg)
+  log("error", msg)
 end
 
 local function script_dir()
@@ -179,13 +191,101 @@ local SHIMS = {
 
 M.SHIMS = SHIMS
 
+-- Rex parses modifiers and key aliases. Its key filter spans all modes.
+local function find_binding(bindings, key)
+  local mode, shortcut = key:match("^([a-z0-9_-]+)/(.+)$")
+  for _, b in ipairs(bindings { key = shortcut or key, mode = mode }) do
+    if b.mode == mode then return b end
+  end
+end
+
+local function binding_id(b)
+  return b.mode and (b.mode .. "/" .. b.key) or b.key
+end
+
+local function owns(record, b)
+  local original = record.bindings and record.bindings[binding_id(b)]
+  return original and original.source == b.source and original.action == b.action and original.fn == b.fn
+end
+
+local function skip_binding(record, key, b)
+  local owner
+  for _, other in ipairs(runtime.loaded) do
+    if owns(other, b) then
+      owner = other.plugin.id
+      break
+    end
+  end
+  record.binding_conflicts = record.binding_conflicts or {}
+  table.insert(record.binding_conflicts, {
+    key = key, mode = b.mode, existing_key = b.key,
+    action = b.action, source = b.source, owner = owner,
+  })
+  log("warn", "plugin '" .. record.plugin.id .. "' skipped binding '" .. key .. "' already bound by " ..
+    (owner or b.source or "config"))
+end
+
+local function with_bindings(record, fn, ...)
+  local host = rex
+  if type(host) ~= "table" or type(host.bind) ~= "function" or type(host.bindings) ~= "function" then
+    return pcall(fn, ...)
+  end
+  local bind, unbind, bindings = host.bind, host.unbind, host.bindings
+  host.bind = function(key, ...)
+    if type(key) ~= "string" then return bind(key, ...) end
+    local existing = find_binding(bindings, key)
+    if existing then
+      skip_binding(record, key, existing)
+      return false
+    end
+    bind(key, ...)
+    local b = find_binding(bindings, key)
+    if b then
+      record.bindings = record.bindings or {}
+      record.bindings[binding_id(b)] = b
+    end
+  end
+  if type(unbind) == "function" then
+    host.unbind = function(key, action)
+      local count = 0
+      local function remove(b)
+        if b and owns(record, b) and (action == nil or action == b.action or action == b.fn) then
+          local id = binding_id(b)
+          count = count + unbind(record.bindings[id])
+          record.bindings[id] = nil
+        end
+      end
+      if type(key) == "string" then
+        remove(find_binding(bindings, key))
+      elseif type(key) == "table" and key.key then
+        remove(key)
+      elseif type(key) == "table" and key.mode then
+        for _, b in ipairs(bindings { mode = key.mode }) do remove(b) end
+      else
+        return unbind(key, action)
+      end
+      return count
+    end
+  end
+  local ok, err = pcall(fn, ...)
+  host.bind, host.unbind = bind, unbind
+  return ok, err
+end
+
 local function unload(record)
   local mod = record.mod
   if type(mod) == "table" and type(mod.teardown) == "function" then
-    local ok, err = pcall(mod.teardown, record.ctx)
+    local ok, err = with_bindings(record, mod.teardown, record.ctx)
     if not ok then
       log_error("teardown failed for '" .. record.plugin.id .. "': " .. tostring(err))
     end
+  end
+  if record.bindings and type(rex.unbind) == "function" then
+    for key, b in pairs(record.bindings) do
+      local current = find_binding(rex.bindings, key)
+      if current and owns(record, current) then rex.unbind(b) end
+    end
+    record.bindings = nil
   end
   clear_module_prefixes(record.prefixes)
   remove_paths(record.paths)
@@ -256,6 +356,7 @@ local function load_single_plugin(record)
     bin_dir = plugin.bin_dir or (plugin.data_dir and (plugin.data_dir .. "/bin")) or nil,
     rex = rex,
     rexipe = api,
+    rex_bin = record.rex_bin,
   }
   local opts = plugin.opts or {}
 
@@ -307,7 +408,7 @@ local function initialize(record)
     end
   end
   record.state = "loading"
-  local ok, err = pcall(load_single_plugin, record)
+  local ok, err = with_bindings(record, load_single_plugin, record)
   if ok then
     record.state = "loaded"
     table.insert(runtime.loaded, record)
@@ -351,6 +452,7 @@ function M.load(manifest_path, load_opts)
   local all_ok = true
   for _, plugin in ipairs(manifest.plugins) do
     local record = runtime.records[plugin.id]
+    record.rex_bin = manifest.runtime and manifest.runtime.rex_bin
     initialize(record)
     if record.state ~= "loaded" then
       all_ok = false

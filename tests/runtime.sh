@@ -623,3 +623,79 @@ local pm = dofile("$sandbox/cases/collision/data/loader.lua")
 pm.load("$sandbox/cases/collision/data/manifest.lua", { strict = true })
 EOF
 run_script_expect_fail "$sandbox/cases/collision/test_strict.lua"
+
+# === Case 7: Rex key ownership across setup, failure and teardown ===
+if [ "$mode" = rex ]; then
+  keys="$sandbox/cases/keys"
+  mkdir -p "$keys"
+  cat > "$keys/manifest.lua" <<EOF
+return { plugins = {
+  { id = "first", adapter = "raw", entry = "init", plugin_dir = "$keys" },
+  { id = "second", adapter = "script", config_file = "$keys/hook.lua" },
+  { id = "broken", adapter = "raw", entry = "init", plugin_dir = "$keys" },
+} }
+EOF
+  cat > "$keys/init.lua" <<'EOF'
+local ctx = ...
+rex.bind("alt+ctrl+g", "pane.zoom")
+return {
+  setup = function()
+    if ctx.id == "broken" then
+      rex.bind("ctrl+alt+b", "pane.zoom")
+      error("setup failed")
+    end
+    ctx.rex.bind("resize/alt+ctrl+g", "pane.zoom")
+    rex.bind("ctrl+alt+h", function() end)
+    rex.bind("ctrl+alt+j", "pane.zoom")
+  end,
+  teardown = function()
+    rex.unbind("ctrl+alt+g")
+    rex.unbind(rex.bindings{ key = "ctrl+alt+g" }[1])
+    rex.unbind{ mode = "resize" }
+    if ctx.id == "broken" then error("teardown failed") end
+    _G.removed = rex.unbind("alt+ctrl+h")
+  end,
+}
+EOF
+  cat > "$keys/hook.lua" <<'EOF'
+rex.unbind("ctrl+alt+g")
+rex.bind("resize/ctrl+alt+g", "pane.balance")
+rex.bind("alt+ctrl+h", "pane.balance")
+rex.bind("ctrl+alt+k", "pane.balance")
+EOF
+  cat > "$keys/check.lua" <<EOF
+local pm = dofile("$sandbox/cases/collision/data/loader.lua")
+local bind, unbind = rex.bind, rex.unbind
+rex.bind("ctrl+alt+g", "pane.balance")
+rex.bind("resize/left", "pane.zoom")
+local ok, err = pcall(pm.load, "$keys/manifest.lua", { strict = true })
+assert(not ok and tostring(err):find("setup failed", 1, true), tostring(err))
+assert(rex.bind == bind and rex.unbind == unbind)
+local rp = require("rexipe")
+assert(rp.is_loaded("first") and rp.is_loaded("second") and rp.status("broken") == "failed")
+local conflicts = rp.info("first").binding_conflicts
+assert(#conflicts == 1 and conflicts[1].key == "alt+ctrl+g")
+assert(conflicts[1].existing_key == "ctrl+alt+g" and conflicts[1].mode == nil)
+assert(conflicts[1].action == "pane.balance" and conflicts[1].source and conflicts[1].owner == nil)
+conflicts[1].key = "edited"
+assert(rp.info("first").binding_conflicts[1].key == "alt+ctrl+g")
+local second = rp.info("second").binding_conflicts
+assert(#second == 2 and second[1].mode == "resize" and second[1].owner == "first")
+assert(second[2].owner == "first" and second[2].action == nil)
+assert(#rp.info("broken").binding_conflicts == 1)
+assert(#rex.bindings{ key = "ctrl+alt+b" } == 0)
+assert(#rex.bindings{ key = "ctrl+alt+g" } == 2)
+assert(rex.bindings{ key = "ctrl+alt+g", mode = "resize" }[1].action == "pane.zoom")
+assert(rex.bindings{ key = "ctrl+alt+k" }[1].action == "pane.balance")
+rex.unbind("ctrl+alt+j")
+rex.bind("ctrl+alt+j", "pane.zoom")
+pm.teardown()
+assert(rex.bind == bind and rex.unbind == unbind and _G.removed == 1)
+assert(#rex.bindings{ key = "ctrl+alt+k" } == 0)
+assert(#rex.bindings{ key = "ctrl+alt+j" } == 1)
+assert(#rex.bindings{ mode = "resize" } == 1 and rex.bindings{ mode = "resize" }[1].key == "left")
+local kept = rex.bindings{ key = "ctrl+alt+g" }
+assert(#kept == 1 and kept[1].action == "pane.balance" and kept[1].mode == nil)
+EOF
+  run_script "$keys/check.lua"
+fi

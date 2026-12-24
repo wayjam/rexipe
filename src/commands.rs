@@ -438,6 +438,7 @@ fn commit_generation_and_reload(
     let sorted = sort_resolved_plugins(resolved_plugins, skipped_ids)?;
     let meta = ManifestRuntimeMeta {
         rexipe_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rexipe")),
+        rex_bin: find_bin_in_path("rex").filter(|path| path.is_absolute()),
         config_path: paths.config_path.clone(),
         lockfile_path: paths.lockfile_path.clone(),
         data_dir: paths.data_dir.clone(),

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestRuntimeMeta {
     pub rexipe_bin: PathBuf,
+    pub rex_bin: Option<PathBuf>,
     pub config_path: PathBuf,
     pub lockfile_path: PathBuf,
     pub data_dir: PathBuf,
@@ -145,6 +146,9 @@ pub(crate) fn render_generation(
     if let Some(m) = meta {
         out.push_str("  runtime = {\n");
         let _ = writeln!(out, "    rexipe_bin = {},", path_to_lua(&m.rexipe_bin));
+        if let Some(bin) = &m.rex_bin {
+            let _ = writeln!(out, "    rex_bin = {},", path_to_lua(bin));
+        }
         let _ = writeln!(out, "    config_path = {},", path_to_lua(&m.config_path));
         let _ = writeln!(out, "    lockfile_path = {},", path_to_lua(&m.lockfile_path));
         let _ = writeln!(out, "    data_dir = {},", path_to_lua(&m.data_dir));

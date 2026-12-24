@@ -135,6 +135,8 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 
 `loader.lua` and `ui.lua` guarantee:
 - Pure Lua 5.1 compatibility.
+- When Rex provides `rex.bindings`, the first binding for a key in each mode wins during plugin initialization, including module code and config hooks. The loader checks `rex.bindings` for equivalent key spellings, skips each conflicting `rex.bind`, and logs a warning. Conflicts alone do not fail strict loads. Define personal shortcuts before `pm.load()` to protect them.
+- During initialization and teardown, `rex.unbind` can remove only bindings the plugin registered. After teardown or failed initialization, the loader removes the plugin's remaining bindings when `rex.unbind` is available. The loader restores the native functions after each call, including on error. Later callbacks run outside this protection.
 - `script_dir()` handles both `@<path>` and Rex Lua VM paths without a leading `@`.
 - Runtime registry state persists in `_G.__rexipe_runtime` across `dofile` reloads so `pm.teardown()` runs on `rex config reload`.
 - Before any plugin loads, registration rejects duplicate plugin IDs and top-level Lua module namespace collisions. Registration compares the first dot-separated component of each plugin entry (stored in `module_prefixes`) against `"rexipe"`, other plugins' prefixes, `package.loaded`, and `package.preload`. `raw` plugins with root `init.lua` load via `loadfile` and do not claim a `package.loaded` namespace.
@@ -173,8 +175,10 @@ Public fields and functions on `rexipe`:
 | `rexipe.get(id)` | `any \| nil` | Returns the loaded plugin's exported Lua module, or `nil` if the plugin is not `"loaded"` or exported no module. |
 | `rexipe.require(id)` | `any` | Returns `get(id)` when non-`nil`. Otherwise raises an error naming `id` and the failure reason, state, `"no Lua export"`, or `"unknown"`. |
 | `rexipe.status(id)` | `string \| nil, string \| nil` | Returns `state, err` for a registered plugin, or `nil` for an unknown `id`. |
-| `rexipe.info(id)` | `table \| nil` | Returns a fresh snapshot table for `id`, or `nil` if unknown. The snapshot contains `id`, `state`, `error`, `version`, `entry`, `adapter`, `dependencies`, `optional`, `plugin_dir`, and `data_dir`. `dependencies` and `optional` are copied arrays. `version` comes only from native `rex-plugin.toml` `version`, and is `nil` otherwise. Inactive records have `nil` for manifest metadata fields and empty arrays for `dependencies` and `optional`. |
+| `rexipe.info(id)` | `table \| nil` | Returns a fresh snapshot table for `id`, or `nil` if unknown. The snapshot contains `id`, `state`, `error`, `version`, `entry`, `adapter`, `dependencies`, `optional`, `plugin_dir`, `data_dir`, and `binding_conflicts`. `dependencies`, `optional`, and `binding_conflicts` are copied arrays. `version` comes only from native `rex-plugin.toml` `version`, and is `nil` otherwise. Inactive records have `nil` for manifest metadata fields and empty arrays. |
 | `rexipe.list()` | `table` | Returns an array of `info(id)` snapshots sorted by `id`. |
+
+`binding_conflicts` lists skipped calls in order. Each entry contains the requested `key` including any mode prefix, the normalized `existing_key` without a prefix, and the `mode` or `nil` for a global binding. `action` and `source` describe the existing binding as reported by Rex. Function bindings have no `action`. `owner` is the earlier plugin ID when known, otherwise `nil`.
 
 ## 6. Exit codes
 

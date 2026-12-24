@@ -158,7 +158,9 @@ Run the isolated library and consumer demo against a compiled `rexipe` binary an
 sh examples/runtime/demo.sh ./target/release/rexipe
 ```
 
-Inspect `examples/runtime/` for the library (`rex-utils` with submodule `rex_utils.format`), consumer (`rex-dashboard`), config, and demo script. Read `docs/SPEC.md` for the full Runtime API v1 specification.
+Declare your own shortcuts before loading rexipe. During setup, rexipe skips plugin bindings that would replace an existing config binding in the same mode, logs a warning and records the conflict in `require("rexipe").info(id).binding_conflicts`. Rex exposes only bindings already declared in the configuration. Client defaults and later declarations are outside this check.
+
+See [the runtime example](examples/runtime/) for a library plugin (`rex-utils`), its `rex_utils.format` submodule, and a consumer (`rex-dashboard`). The [Runtime API v1 specification](docs/SPEC.md) describes the full contract.
 
 ## Rex Command Palette UI
 
