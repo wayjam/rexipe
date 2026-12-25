@@ -1,8 +1,8 @@
 use rexipe::adapter::{AdapterError, AdapterRegistry};
 use rexipe::commands::{
-    cmd_add, cmd_build, cmd_clean, cmd_client_setup, cmd_doctor, cmd_init, cmd_list, cmd_outdated,
-    cmd_remove, cmd_rollback, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_options, cmd_update,
-    load_lockfile, load_user_config, InitLuaStatus, PluginBoolField, RuntimePaths,
+    cmd_add, cmd_build, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_outdated, cmd_remove,
+    cmd_remove_many, cmd_rollback, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_options,
+    cmd_update, load_lockfile, load_user_config, InitLuaStatus, PluginBoolField, RuntimePaths,
 };
 use rexipe::fs_util::ProcessLock;
 use rexipe::config_edit::{add_plugin_to_toml, remove_plugin_from_toml};
@@ -54,7 +54,7 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
         data_dir: PathBuf::from(format!("/tmp/data/{id}")),
         event_script: None,
         rex_api: None,
-        block_plugin: None,
+        blocks: Vec::new(),
         service: None,
         release_asset: None,
         release_asset_hashes: std::collections::BTreeMap::new(),
@@ -684,7 +684,8 @@ fn sync_emits_ui_lua_and_runtime_meta_with_readonly_detection() {
     cmd_sync(&paths, false, true).unwrap();
     assert!(paths.ui_path().is_file());
     let ui_src = fs::read_to_string(paths.ui_path()).unwrap();
-    assert!(ui_src.contains("name = \"rexipe_manage\""));
+    assert!(ui_src.contains("name = \"rexipe_open\""));
+    assert!(ui_src.contains("com.rexipe.manager"));
 
     let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
     assert!(manifest.contains("runtime = {"));
@@ -986,7 +987,7 @@ fn rex_api_revision_parsing_and_constraint_checks() {
 }
 
 #[test]
-fn native_block_plugin_resolves_absolute_command_and_gates_on_build() {
+fn native_blocks_resolve_binary_and_lua_and_gate_on_build() {
     let upstream = TempDir::new().unwrap();
     init_local_git_repo(upstream.path());
     fs::write(
@@ -999,18 +1000,40 @@ version = "0.1.0"
 [build]
 cmd = "mkdir -p bin && printf '#!/bin/sh\n' > bin/notes-block && chmod +x bin/notes-block"
 
-[block_plugin]
+[[blocks]]
 name = "notes"
 command = ["bin/notes-block", "--stdio"]
 enabled = false
 
-[block_plugin.env]
+[blocks.env]
 NOTES_MODE = "test"
 "#,
     )
     .unwrap();
     run_git(upstream.path(), &["add", "."]);
     run_git(upstream.path(), &["commit", "-m", "init"]);
+
+    let lua_block_dir = TempDir::new().unwrap();
+    fs::create_dir_all(lua_block_dir.path().join("blocks")).unwrap();
+    fs::write(
+        lua_block_dir.path().join("blocks/panel.lua"),
+        "return function(ctx, opts) return {} end\n",
+    )
+    .unwrap();
+    fs::write(
+        lua_block_dir.path().join("rex-plugin.toml"),
+        r#"
+schema = 1
+name = "panel"
+version = "0.1.0"
+
+[[blocks]]
+name = "panel"
+flavor = "com.demo.panel"
+script = "blocks/panel.lua"
+"#,
+    )
+    .unwrap();
 
     let work = TempDir::new().unwrap();
     let cfg_path = work.path().join("plugins.toml");
@@ -1022,31 +1045,42 @@ NOTES_MODE = "test"
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.notes]\nsource = \"git:{}\"\n",
-            upstream.path().display()
+            "schema = 1\n[plugins.notes]\nsource = \"git:{}\"\n[plugins.panel]\nsource = \"path:{}\"\n",
+            upstream.path().display(),
+            lua_block_dir.path().display()
         ),
     )
     .unwrap();
 
-    // Unbuilt block plugin must not be emitted in manifest.lua yet.
+    // Unbuilt binary block plugin must not be emitted in manifest.lua yet; Lua block is ready.
     cmd_sync(&paths, false, true).unwrap();
     let manifest_before = fs::read_to_string(paths.manifest_path()).unwrap();
-    assert!(!manifest_before.contains("block_plugin = {"));
+    assert!(!manifest_before.contains("kind = \"binary\""));
+    assert!(manifest_before.contains("blocks = {"));
+    assert!(manifest_before.contains("kind = \"lua\""));
+    assert!(manifest_before.contains("flavor = \"com.demo.panel\""));
+    assert!(manifest_before.contains("blocks/panel.lua"));
 
     cmd_build(&paths, Some("notes"), true, false, true).unwrap();
     let manifest_after = fs::read_to_string(paths.manifest_path()).unwrap();
     let expected_bin = paths.store_dir().join("notes/bin/notes-block");
-    assert!(manifest_after.contains("block_plugin = {"));
+    assert!(manifest_after.contains("kind = \"binary\""));
     assert!(manifest_after.contains(&expected_bin.to_string_lossy().into_owned()));
     assert!(manifest_after.contains("\"--stdio\""));
     assert!(manifest_after.contains("[\"NOTES_MODE\"] = \"test\""));
     assert!(manifest_after.contains("enabled = false,"));
 
-    // Reject path traversal in block_plugin.command[0].
+    let listed = cmd_list(&paths).unwrap();
+    let notes_item = listed.iter().find(|i| i.id == "notes").unwrap();
+    assert_eq!(notes_item.blocks, vec!["notes"]);
+    let panel_item = listed.iter().find(|i| i.id == "panel").unwrap();
+    assert_eq!(panel_item.blocks, vec!["com.demo.panel"]);
+
+    // Reject path traversal in binary block command[0].
     let bad = TempDir::new().unwrap();
     fs::write(
         bad.path().join("rex-plugin.toml"),
-        "schema = 1\nname = \"bad\"\n[block_plugin]\ncommand = [\"../escape\"]\n",
+        "schema = 1\nname = \"bad\"\n[[blocks]]\nname = \"bad\"\ncommand = [\"../escape\"]\n",
     )
     .unwrap();
     let registry = AdapterRegistry::default();
@@ -1337,7 +1371,7 @@ fn prebuilt_release_asset_verifies_sha256_and_expands_bin_dir() {
 schema = 1
 name = "rel-plugin"
 
-[block_plugin]
+[[blocks]]
 name = "rel-plugin"
 command = ["$BIN_DIR/my-block"]
 enabled = false
@@ -1881,7 +1915,7 @@ fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
     fs::write(
         tool_repo.path().join("rex-plugin.toml"),
         format!(
-            "schema = 1\nname = \"tool\"\n[block_plugin]\ncommand = [\"$BIN_DIR/tool\"]\nenabled = false\n[release.assets.\"{platform}\"]\nurl = \"file://{}\"\nsha256 = \"sha256:{sha_v1}\"\ndest = \"bin/tool\"\n",
+            "schema = 1\nname = \"tool\"\n[[blocks]]\nname = \"tool\"\ncommand = [\"$BIN_DIR/tool\"]\nenabled = false\n[release.assets.\"{platform}\"]\nurl = \"file://{}\"\nsha256 = \"sha256:{sha_v1}\"\ndest = \"bin/tool\"\n",
             asset_v1.display()
         ),
     )
@@ -1944,7 +1978,7 @@ fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
     fs::write(
         tool_repo.path().join("rex-plugin.toml"),
         format!(
-            "schema = 1\nname = \"tool\"\n[block_plugin]\ncommand = [\"$BIN_DIR/tool\"]\nenabled = false\n[release.assets.\"{platform}\"]\nurl = \"file://{}\"\nsha256 = \"sha256:{sha_v2}\"\ndest = \"bin/tool\"\n",
+            "schema = 1\nname = \"tool\"\n[[blocks]]\nname = \"tool\"\ncommand = [\"$BIN_DIR/tool\"]\nenabled = false\n[release.assets.\"{platform}\"]\nurl = \"file://{}\"\nsha256 = \"sha256:{sha_v2}\"\ndest = \"bin/tool\"\n",
             asset_v2.display()
         ),
     )
@@ -2192,91 +2226,38 @@ fn launchctl_active_parser_and_plist_path_inheritance() {
     assert!(plist.contains("<key>PATH</key>"));
 }
 
-#[cfg(unix)]
 #[test]
-fn client_setup_discovers_hosts_dedups_and_writes_marked_init_lua() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn remove_many_removes_multiple_plugins_in_one_transaction() {
     let work = TempDir::new().unwrap();
-    let bin_dir = work.path().join("bin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let fake_rex = bin_dir.join("rex");
-    fs::write(
-        &fake_rex,
-        r#"#!/bin/sh
-if [ "$1" = "hosts" ] && [ "$2" = "--json" ]; then
-  cat <<'EOF'
-{"hosts":[
-  {"host":{"label":"old-alias","endpoints":["ssh://root@10.0.0.2"],"updated_at":"2026-01-01T00:00:00Z"}},
-  {"host":{"label":"studio","endpoints":["ssh://alice@10.0.0.2"],"updated_at":"2026-12-22T00:00:00Z"}}
-]}
-EOF
-  exit 0
-fi
-if [ "$1" = "-S" ] && [ "$3" = "whoami" ]; then
-  echo '{"host_id":"11111111-2222-3333-4444-555555555555"}'
-  exit 0
-fi
-if [ "$1" = "whoami" ]; then
-  echo '{"host_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}'
-  exit 0
-fi
-exit 1
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake_rex, fs::Permissions::from_mode(0o755)).unwrap();
+    let a_dir = work.path().join("alpha");
+    let b_dir = work.path().join("beta");
+    let c_dir = work.path().join("gamma");
+    for d in [&a_dir, &b_dir, &c_dir] {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("init.lua"), "return {}\n").unwrap();
+    }
 
-    let cfg_dir = work.path().join("rex-cfg");
-    let ui_dir = work.path().join("client-ui");
-    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = work.path().join("plugins.toml");
     let paths = RuntimePaths {
-        config_path: cfg_dir.join("plugins.toml"),
-        lockfile_path: cfg_dir.join("plugins.lock"),
+        config_path: cfg_path.clone(),
+        lockfile_path: work.path().join("plugins.lock"),
         data_dir: work.path().join("data"),
     };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.alpha]\nsource = \"path:{}\"\n[plugins.beta]\nsource = \"path:{}\"\n[plugins.gamma]\nsource = \"path:{}\"\n",
+            a_dir.display(),
+            b_dir.display(),
+            c_dir.display()
+        ),
+    )
+    .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin_dir.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .args([
-            "--json",
-            "--config",
-            &paths.config_path.to_string_lossy(),
-            "client",
-            "setup",
-            "--install-dir",
-            &ui_dir.to_string_lossy(),
-            "--include-local",
-            "--write-init",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let hosts = report["hosts"].as_array().unwrap();
-    assert_eq!(hosts.len(), 2, "duplicate endpoint should dedup to latest label: {hosts:?}");
-    assert_eq!(hosts[0]["host_label"], "local");
-    assert_eq!(hosts[0]["local_exec"], true);
-    assert_eq!(hosts[1]["host_label"], "studio");
-    assert_eq!(hosts[1]["rexipe_bin"], "/home/alice/.local/bin/rexipe");
-    assert!(ui_dir.join("ui.lua").is_file());
-
-    let init_text = fs::read_to_string(cfg_dir.join("init.lua")).unwrap();
-    assert!(init_text.contains("-- >>> rexipe-client >>>"));
-    assert!(init_text.contains("11111111-2222-3333-4444-555555555555"));
-    assert!(init_text.contains("host_label = \"studio\""));
-
-    // Calling cmd_client_setup again updates in place without duplicating marker blocks.
-    let _ = cmd_client_setup(&paths, &[], None, Some(&ui_dir), false, false).unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    let report = cmd_remove_many(&paths, &["alpha".to_string(), "gamma".to_string()], true).unwrap();
+    assert_eq!(report.synced, vec!["beta"]);
+    let cfg = load_user_config(&cfg_path).unwrap();
+    let remaining: Vec<&str> = cfg.plugins.keys().map(PluginId::as_str).collect();
+    assert_eq!(remaining, vec!["beta"]);
 }

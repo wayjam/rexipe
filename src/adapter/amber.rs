@@ -115,7 +115,7 @@ impl PluginAdapter for AmberAdapter {
             data_dir: data_dir.to_path_buf(),
             event_script: None,
             rex_api: None,
-            block_plugin: None,
+            blocks: Vec::new(),
             service: None,
             release_asset: None,
             release_asset_hashes: std::collections::BTreeMap::new(),

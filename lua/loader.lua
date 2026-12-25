@@ -374,20 +374,31 @@ local function load_single_plugin(record)
   record.mod, record.ctx = mod, ctx
   shim(mod, ctx, opts)
 
-  if type(plugin.block_plugin) == "table" then
-    if type(rex) ~= "table" or (type(rex.plugin) ~= "function" and type(rex.plugin) ~= "table") then
-      error("rex.plugin API is unavailable in this Rex version")
+  for _, block in ipairs(plugin.blocks or {}) do
+    if block.kind == "binary" then
+      if type(rex) ~= "table" or (type(rex.plugin) ~= "function" and type(rex.plugin) ~= "table") then
+        error("rex.plugin API is unavailable in this Rex version")
+      end
+      local bp_spec = {
+        name = block.name,
+        command = block.command,
+        enabled = block.enabled,
+      }
+      if type(block.env) == "table" and next(block.env) ~= nil then
+        bp_spec.env = block.env
+      end
+      rex.plugin(bp_spec)
+    elseif block.kind == "lua" and block.enabled ~= false then
+      if type(rex) ~= "table" or type(rex.block_type) ~= "function" then
+        log("warn", "plugin '" .. plugin.id .. "' skipped Lua block '" .. tostring(block.name) .. "': rex.block_type requires Rex 1.1+")
+      else
+        local chunk, load_err = loadfile(block.script)
+        if not chunk then
+          error("failed to load Lua block '" .. tostring(block.script) .. "': " .. tostring(load_err))
+        end
+        chunk(ctx, opts)
+      end
     end
-    local bp = plugin.block_plugin
-    local bp_spec = {
-      name = bp.name,
-      command = bp.command,
-      enabled = bp.enabled,
-    }
-    if type(bp.env) == "table" and next(bp.env) ~= nil then
-      bp_spec.env = bp.env
-    end
-    rex.plugin(bp_spec)
   end
 
   if type(plugin.config_file) == "string" and #plugin.config_file > 0 then

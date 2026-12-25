@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand};
 use rexipe::commands::{
-    cmd_add, cmd_build_with_options, cmd_clean, cmd_client_setup, cmd_doctor, cmd_init, cmd_list,
-    cmd_outdated, cmd_remove, cmd_rollback, cmd_service_disable, cmd_service_enable,
-    cmd_service_run, cmd_service_status, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_options,
-    cmd_update, load_user_config, InitLuaStatus, PluginBoolField, RuntimePaths,
+    cmd_add, cmd_build_with_options, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_outdated,
+    cmd_remove_many, cmd_rollback, cmd_service_disable, cmd_service_enable, cmd_service_run,
+    cmd_service_status, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_options, cmd_update,
+    load_user_config, InitLuaStatus, PluginBoolField, RuntimePaths,
 };
 use rexipe::error::RexipeError;
 use std::path::PathBuf;
@@ -69,7 +69,8 @@ enum Commands {
         no_reload: bool,
     },
     Remove {
-        id: String,
+        #[arg(required = true)]
+        ids: Vec<String>,
         #[arg(long)]
         no_reload: bool,
     },
@@ -110,10 +111,6 @@ enum Commands {
         #[command(subcommand)]
         action: ServiceAction,
     },
-    Client {
-        #[command(subcommand)]
-        action: ClientAction,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -122,22 +119,6 @@ enum ServiceAction {
     Disable { id: String },
     Status { id: Option<String> },
     Run { id: String },
-}
-
-#[derive(Debug, Subcommand)]
-enum ClientAction {
-    Setup {
-        #[arg(long = "host")]
-        hosts: Vec<String>,
-        #[arg(long)]
-        rexipe_bin: Option<String>,
-        #[arg(long)]
-        install_dir: Option<PathBuf>,
-        #[arg(long)]
-        include_local: bool,
-        #[arg(long)]
-        write_init: bool,
-    },
 }
 
 fn short_rev(rev: &str) -> &str {
@@ -314,15 +295,19 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                 println!("added plugin; synced {} plugin(s)", report.synced.len());
             }
         }
-        Commands::Remove { id, no_reload } => {
-            let report = cmd_remove(&paths, &id, no_reload)?;
+        Commands::Remove { ids, no_reload } => {
+            let report = cmd_remove_many(&paths, &ids, no_reload)?;
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report).unwrap_or_default()
                 );
             } else {
-                println!("removed '{id}'; synced {} plugin(s)", report.synced.len());
+                println!(
+                    "removed '{}'; synced {} plugin(s)",
+                    ids.join("', '"),
+                    report.synced.len()
+                );
             }
         }
         Commands::Enable { id, no_reload } => {
@@ -401,6 +386,9 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                     }
                     if item.needs_build {
                         flags.push("needs-build");
+                    }
+                    if !item.blocks.is_empty() {
+                        flags.push("block");
                     }
                     if item.has_service {
                         flags.push("service");
@@ -567,70 +555,7 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                 return Ok(ExitCode::from(code as u8));
             }
         },
-        Commands::Client { action } => match action {
-            ClientAction::Setup {
-                hosts,
-                rexipe_bin,
-                install_dir,
-                include_local,
-                write_init,
-            } => {
-                let report = cmd_client_setup(
-                    &paths,
-                    &hosts,
-                    rexipe_bin.as_deref(),
-                    install_dir.as_deref(),
-                    include_local,
-                    write_init,
-                )?;
-                if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                } else {
-                    println!("installed ui.lua: {}", report.ui_path.display());
-                    println!("discovered {} host(s):", report.hosts.len());
-                    for h in &report.hosts {
-                        println!(
-                            "  {}\t{}\t{}{}",
-                            h.host_label,
-                            h.host_id,
-                            h.rexipe_bin,
-                            if h.local_exec { " (local)" } else { "" }
-                        );
-                    }
-                    match report.init_lua_status {
-                        Some(InitLuaStatus::Created) => {
-                            println!("init.lua: {} (created)", report.init_lua_path.display());
-                        }
-                        Some(InitLuaStatus::Updated) => {
-                            println!("init.lua: {} (updated)", report.init_lua_path.display());
-                        }
-                        Some(InitLuaStatus::AlreadyConfigured) => {
-                            println!(
-                                "init.lua: {} (already configured)",
-                                report.init_lua_path.display()
-                            );
-                        }
-                        Some(InitLuaStatus::ReadonlySkipped) => {
-                            println!(
-                                "init.lua: {} (read-only, skipped)\nadd this snippet:\n{}",
-                                report.init_lua_path.display(),
-                                report.snippet
-                            );
-                        }
-                        None => {
-                            println!(
-                                "add this snippet to {} (or re-run with --write-init):\n{}",
-                                report.init_lua_path.display(),
-                                report.snippet
-                            );
-                        }
-                    }
-                }
-            }
-        },
+
     }
 
     Ok(ExitCode::from(0))

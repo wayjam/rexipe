@@ -4,12 +4,12 @@ use crate::adapter::{
 };
 use crate::model::config::UserPluginSpec;
 use crate::model::ir::{
-    AdapterKind, ResolvedBlockPlugin, ResolvedPlugin, ResolvedReleaseAsset, ResolvedService,
+    AdapterKind, BlockRuntime, ResolvedBlock, ResolvedPlugin, ResolvedReleaseAsset, ResolvedService,
 };
-use crate::model::plugin_manifest::{NativePluginManifest, ServiceKind};
+use crate::model::plugin_manifest::{BlockKind, NativePluginManifest, ServiceKind};
 use crate::model::source::PluginId;
 use crate::release::{current_platform_key, normalize_sha256, validate_asset_url};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -133,40 +133,124 @@ impl PluginAdapter for NativeAdapter {
             .map(|e| resolve_plugin_path(root, data_dir, e, "events.entry", id))
             .transpose()?;
 
-        let block_plugin = match manifest.block_plugin {
-            Some(bp) => {
-                if bp.command.is_empty() {
+        let block_count = manifest.blocks.len();
+        let mut seen_block_names = BTreeSet::new();
+        let mut blocks = Vec::with_capacity(block_count);
+        for (idx, block) in manifest.blocks.into_iter().enumerate() {
+            let name = match block.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                Some(n) => n,
+                None if block_count == 1 => id.as_str().to_string(),
+                None => {
                     return Err(AdapterError::ResolutionFailed {
                         id: id.clone(),
                         adapter: AdapterKind::Native,
                         root: root.to_path_buf(),
-                        reason: "block_plugin.command cannot be empty".to_string(),
+                        reason: format!("blocks[{idx}].name is required when declaring multiple blocks"),
                     });
                 }
-                let mut command = Vec::with_capacity(bp.command.len());
-                let exe = resolve_plugin_path(
-                    root,
-                    data_dir,
-                    &bp.command[0],
-                    "block_plugin.command[0]",
-                    id,
-                )?;
-                command.push(exe.to_string_lossy().into_owned());
-                command.extend(bp.command.into_iter().skip(1));
-                let name = bp
-                    .name
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| id.as_str().to_string());
-                Some(ResolvedBlockPlugin {
-                    name,
-                    command,
-                    env: bp.env,
-                    enabled: bp.enabled,
-                })
+            };
+            if !seen_block_names.insert(name.clone()) {
+                return Err(AdapterError::ResolutionFailed {
+                    id: id.clone(),
+                    adapter: AdapterKind::Native,
+                    root: root.to_path_buf(),
+                    reason: format!("duplicate block name '{name}'"),
+                });
             }
-            None => None,
-        };
+            let flavor = block
+                .flavor
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let kind = match block.kind {
+                Some(k) => k,
+                None if block.script.is_some() && block.command.is_empty() => BlockKind::Lua,
+                None if !block.command.is_empty() && block.script.is_none() => BlockKind::Binary,
+                None => {
+                    return Err(AdapterError::ResolutionFailed {
+                        id: id.clone(),
+                        adapter: AdapterKind::Native,
+                        root: root.to_path_buf(),
+                        reason: format!(
+                            "blocks[{idx}] ('{name}') must specify either script (lua) or command (binary)"
+                        ),
+                    });
+                }
+            };
+            let runtime = match kind {
+                BlockKind::Lua => {
+                    if !block.command.is_empty() {
+                        return Err(AdapterError::ResolutionFailed {
+                            id: id.clone(),
+                            adapter: AdapterKind::Native,
+                            root: root.to_path_buf(),
+                            reason: format!(
+                                "blocks[{idx}] ('{name}') with kind = \"lua\" cannot set command"
+                            ),
+                        });
+                    }
+                    let script_raw = block.script.as_deref().ok_or_else(|| {
+                        AdapterError::ResolutionFailed {
+                            id: id.clone(),
+                            adapter: AdapterKind::Native,
+                            root: root.to_path_buf(),
+                            reason: format!(
+                                "blocks[{idx}] ('{name}') with kind = \"lua\" requires script"
+                            ),
+                        }
+                    })?;
+                    let script = resolve_plugin_path(
+                        root,
+                        data_dir,
+                        script_raw,
+                        &format!("blocks[{idx}].script"),
+                        id,
+                    )?;
+                    BlockRuntime::Lua { script }
+                }
+                BlockKind::Binary => {
+                    if block.script.is_some() {
+                        return Err(AdapterError::ResolutionFailed {
+                            id: id.clone(),
+                            adapter: AdapterKind::Native,
+                            root: root.to_path_buf(),
+                            reason: format!(
+                                "blocks[{idx}] ('{name}') with kind = \"binary\" cannot set script"
+                            ),
+                        });
+                    }
+                    if block.command.is_empty() {
+                        return Err(AdapterError::ResolutionFailed {
+                            id: id.clone(),
+                            adapter: AdapterKind::Native,
+                            root: root.to_path_buf(),
+                            reason: format!(
+                                "blocks[{idx}] ('{name}') with kind = \"binary\" requires non-empty command"
+                            ),
+                        });
+                    }
+                    let mut command = Vec::with_capacity(block.command.len());
+                    let exe = resolve_plugin_path(
+                        root,
+                        data_dir,
+                        &block.command[0],
+                        &format!("blocks[{idx}].command[0]"),
+                        id,
+                    )?;
+                    command.push(exe.to_string_lossy().into_owned());
+                    command.extend(block.command.into_iter().skip(1));
+                    BlockRuntime::Binary {
+                        command,
+                        env: block.env,
+                    }
+                }
+            };
+            blocks.push(ResolvedBlock {
+                name,
+                flavor,
+                runtime,
+                enabled: block.enabled,
+            });
+        }
 
         let service = match manifest.service {
             Some(svc) => {
@@ -338,7 +422,7 @@ impl PluginAdapter for NativeAdapter {
             data_dir: data_dir.to_path_buf(),
             event_script,
             rex_api: manifest.rex_api,
-            block_plugin,
+            blocks,
             service,
             release_asset,
             release_asset_hashes,

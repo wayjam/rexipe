@@ -1,4 +1,4 @@
-use crate::model::ir::ResolvedPlugin;
+use crate::model::ir::{BlockRuntime, ResolvedPlugin};
 use crate::model::source::PluginId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -213,31 +213,46 @@ pub(crate) fn render_generation(
             None => out.push_str("      config_file = nil,\n"),
         }
 
-        match &plugin.block_plugin {
-            Some(bp) => {
-                out.push_str("      block_plugin = {\n");
-                let _ = writeln!(out, "        name = {},", escape_lua_string(&bp.name));
-                let cmd_items: Vec<String> =
-                    bp.command.iter().map(|s| escape_lua_string(s)).collect();
-                let _ = writeln!(out, "        command = {{ {} }},", cmd_items.join(", "));
-                if bp.env.is_empty() {
-                    out.push_str("        env = {},\n");
-                } else {
-                    out.push_str("        env = {\n");
-                    for (k, v) in &bp.env {
-                        let _ = writeln!(
-                            out,
-                            "          [{}] = {},",
-                            escape_lua_string(k),
-                            escape_lua_string(v)
-                        );
-                    }
-                    out.push_str("        },\n");
+        if plugin.blocks.is_empty() {
+            out.push_str("      blocks = {},\n");
+        } else {
+            out.push_str("      blocks = {\n");
+            for block in &plugin.blocks {
+                out.push_str("        {\n");
+                let _ = writeln!(out, "          name = {},", escape_lua_string(&block.name));
+                if let Some(flavor) = &block.flavor {
+                    let _ = writeln!(out, "          flavor = {},", escape_lua_string(flavor));
                 }
-                let _ = writeln!(out, "        enabled = {},", bp.enabled);
-                out.push_str("      },\n");
+                match &block.runtime {
+                    BlockRuntime::Lua { script } => {
+                        out.push_str("          kind = \"lua\",\n");
+                        let _ = writeln!(out, "          script = {},", path_to_lua(script));
+                    }
+                    BlockRuntime::Binary { command, env } => {
+                        out.push_str("          kind = \"binary\",\n");
+                        let cmd_items: Vec<String> =
+                            command.iter().map(|s| escape_lua_string(s)).collect();
+                        let _ = writeln!(out, "          command = {{ {} }},", cmd_items.join(", "));
+                        if env.is_empty() {
+                            out.push_str("          env = {},\n");
+                        } else {
+                            out.push_str("          env = {\n");
+                            for (k, v) in env {
+                                let _ = writeln!(
+                                    out,
+                                    "            [{}] = {},",
+                                    escape_lua_string(k),
+                                    escape_lua_string(v)
+                                );
+                            }
+                            out.push_str("          },\n");
+                        }
+                    }
+                }
+                let _ = writeln!(out, "          enabled = {},", block.enabled);
+                out.push_str("        },\n");
             }
-            None => out.push_str("      block_plugin = nil,\n"),
+            out.push_str("      },\n");
         }
 
         let _ = writeln!(out, "      plugin_dir = {},", path_to_lua(&plugin.plugin_dir));

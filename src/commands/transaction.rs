@@ -1,0 +1,489 @@
+use super::paths::{
+    bin_in_path, expand_include_pattern, find_bin_in_path, is_config_readonly, load_user_config,
+    read_optional, resolve_effective_plugin_root, RuntimePaths,
+};
+use crate::adapter::AdapterRegistry;
+use crate::deps::sort_resolved_plugins;
+use crate::error::RexipeError;
+use crate::fs_util::{write_file_atomic, ProcessLock};
+use crate::git::GitRunner;
+use crate::manifest_gen::{render_generation, ManifestRuntimeMeta};
+use crate::model::config::{AdapterPreference, PluginFragment, TargetOs, UserConfig, UserPluginSpec};
+use crate::model::ir::ResolvedPlugin;
+use crate::model::lockfile::{LockedPlugin, Lockfile};
+use crate::model::source::{PluginId, VersionSpec};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const LOADER_LUA: &str = include_str!("../../lua/loader.lua");
+const UI_LUA: &str = include_str!("../../lua/ui.lua");
+
+fn restore_file(path: &Path, text: Option<&str>) -> Result<(), RexipeError> {
+    if let Some(text) = text {
+        return write_file_atomic(path, text);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RexipeError::Io {
+            path: path.into(),
+            source,
+        }),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GenerationBackup {
+    files: Vec<(PathBuf, Option<String>)>,
+    checkouts: Vec<(PathBuf, String)>,
+}
+
+impl GenerationBackup {
+    pub(super) fn checkout(&mut self, repo: &Path, target: &str) -> Result<(), RexipeError> {
+        let head = GitRunner::rev_parse_head(repo)?;
+        if head != target {
+            self.checkouts.push((repo.into(), head));
+            GitRunner::checkout(repo, target)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        path: PathBuf,
+        text: Option<&str>,
+        previous: Option<PathBuf>,
+    ) -> Result<(), RexipeError> {
+        let old = read_optional(&path)?;
+        if let Some(previous) = previous {
+            self.replace(previous, old.as_deref(), None)?;
+        }
+        if old.is_some() || text.is_some() {
+            restore_file(&path, text)?;
+            self.files.push((path, old));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rollback(self, err: RexipeError) -> RexipeError {
+        let mut errors = Vec::new();
+        let wrote_files = !self.files.is_empty();
+        for (path, old) in self.files.into_iter().rev() {
+            if let Err(e) = restore_file(&path, old.as_deref()) {
+                errors.push(e.to_string());
+            }
+        }
+        for (repo, head) in self.checkouts.into_iter().rev() {
+            if GitRunner::rev_parse_head(&repo).as_ref().ok() != Some(&head) {
+                if let Err(e) = GitRunner::checkout(&repo, &head) {
+                    errors.push(format!("{}: {e}", repo.display()));
+                }
+            }
+        }
+        let outcome = if !errors.is_empty() {
+            format!("rollback failed: {}", errors.join("; "))
+        } else if wrote_files {
+            "rolled back previous generation".to_owned()
+        } else {
+            return err;
+        };
+        match err {
+            RexipeError::Config(reason) => RexipeError::Config(format!("{reason} ({outcome})")),
+            RexipeError::Drift(reason) => RexipeError::Drift(format!("{reason} ({outcome})")),
+            other => RexipeError::Drift(format!("{other} ({outcome})")),
+        }
+    }
+}
+
+pub(super) fn commit_generation_and_reload(
+    backup: &mut GenerationBackup,
+    paths: &RuntimePaths,
+    cfg: &UserConfig,
+    resolved_plugins: Vec<ResolvedPlugin>,
+    skipped_ids: &BTreeSet<PluginId>,
+    new_lock_text: Option<&str>,
+    no_reload: bool,
+) -> Result<bool, RexipeError> {
+    let sorted = sort_resolved_plugins(resolved_plugins, skipped_ids)?;
+    let meta = ManifestRuntimeMeta {
+        rexipe_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rexipe")),
+        rex_bin: find_bin_in_path("rex").filter(|path| path.is_absolute()),
+        config_path: paths.config_path.clone(),
+        lockfile_path: paths.lockfile_path.clone(),
+        data_dir: paths.data_dir.clone(),
+        config_readonly: is_config_readonly(&paths.config_path),
+        ui_actions: cfg.settings.ui_actions,
+        strict: cfg.settings.strict,
+    };
+    let manifest_lua = render_generation(&sorted, Some(&meta), skipped_ids);
+    let previous_lock = paths.previous_lockfile_path();
+    if let Some(text) = new_lock_text {
+        backup.replace(paths.lockfile_path.clone(), Some(text), Some(previous_lock))?;
+    } else {
+        let current_lock = read_optional(&paths.lockfile_path)?;
+        backup.replace(previous_lock, current_lock.as_deref(), None)?;
+    }
+    backup.replace(
+        paths.manifest_path(),
+        Some(&manifest_lua),
+        Some(paths.previous_manifest_path()),
+    )?;
+    backup.replace(paths.loader_path(), Some(LOADER_LUA), None)?;
+    backup.replace(paths.ui_path(), Some(UI_LUA), None)?;
+    if !no_reload && cfg.settings.auto_reload {
+        reload_rex_if_present()
+    } else {
+        Ok(false)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RollbackReport {
+    pub manifest_restored: bool,
+    pub lockfile_restored: bool,
+    pub checkouts_restored: Vec<String>,
+    pub reloaded: bool,
+}
+
+pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackReport, RexipeError> {
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
+    let prev_manifest_path = paths.previous_manifest_path();
+    let prev_manifest = read_optional(&prev_manifest_path)?.ok_or_else(|| {
+        RexipeError::Drift(format!(
+            "no previous generation available at {}",
+            prev_manifest_path.display()
+        ))
+    })?;
+    let prev_lock = read_optional(&paths.previous_lockfile_path())?;
+    let lock = prev_lock
+        .as_deref()
+        .map(Lockfile::parse_toml)
+        .transpose()
+        .map_err(RexipeError::Drift)?;
+    let auto_reload = !no_reload && load_user_config(&paths.config_path)?.settings.auto_reload;
+    let restore_lock = prev_lock.is_some() && read_optional(&paths.lockfile_path)? != prev_lock;
+    if restore_lock && is_config_readonly(&paths.lockfile_path) {
+        return Err(RexipeError::Config(format!(
+            "{} is read-only or a symlink",
+            paths.lockfile_path.display()
+        )));
+    }
+    let mut errors = Vec::new();
+    let mut checkouts_restored = Vec::new();
+    if let Err(e) = write_file_atomic(&paths.manifest_path(), &prev_manifest) {
+        errors.push(e.to_string());
+    }
+    if let (Some(text), Some(lock)) = (&prev_lock, lock) {
+        if restore_lock {
+            if let Err(e) = write_file_atomic(&paths.lockfile_path, text) {
+                errors.push(e.to_string());
+            }
+        }
+        for entry in lock.plugin {
+            let repo = paths.store_dir().join(entry.id.as_str());
+            if entry.source.is_local() {
+                continue;
+            }
+            match GitRunner::rev_parse_head(&repo) {
+                Ok(head) if head == entry.rev => continue,
+                Err(e) => errors.push(format!("{}: {e}", repo.display())),
+                Ok(_) => {
+                    if let Err(first) = GitRunner::checkout(&repo, &entry.rev) {
+                        if let Err(e) = GitRunner::fetch(&repo)
+                            .and_then(|_| GitRunner::checkout(&repo, &entry.rev))
+                        {
+                            errors.push(format!("{}: {first}; {e}", repo.display()));
+                            continue;
+                        }
+                    }
+                    checkouts_restored.push(entry.id.to_string());
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(RexipeError::Drift(format!(
+            "rollback failed: {}",
+            errors.join("; ")
+        )));
+    }
+    let lockfile_restored = prev_lock.is_some();
+    let reloaded = if auto_reload {
+        reload_rex_if_present()?
+    } else {
+        false
+    };
+
+    Ok(RollbackReport {
+        manifest_restored: true,
+        lockfile_restored,
+        checkouts_restored,
+        reloaded,
+    })
+}
+
+fn merge_version_constraint(
+    dep_id: &PluginId,
+    requester_id: &PluginId,
+    existing: &mut Option<VersionSpec>,
+    incoming: Option<&VersionSpec>,
+    already_resolved_version: Option<&str>,
+) -> Result<(), RexipeError> {
+    let Some(req) = incoming else {
+        return Ok(());
+    };
+    if let Some(resolved_ver) = already_resolved_version {
+        if !req
+            .matches_resolved_version(resolved_ver)
+            .map_err(RexipeError::Config)?
+        {
+            return Err(RexipeError::Config(format!(
+                "dependency version conflict for '{dep_id}': resolved version '{resolved_ver}' does not satisfy '{req}' (required by '{requester_id}')"
+            )));
+        }
+    }
+    match existing {
+        Some(cur) => {
+            let combined = cur.combine(req).map_err(|reason| {
+                RexipeError::Config(format!(
+                    "dependency version conflict for '{dep_id}': {reason} (required by '{requester_id}')"
+                ))
+            })?;
+            *existing = Some(combined);
+        }
+        None => {
+            *existing = Some(req.clone());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn merge_transitive_deps(
+    requester_id: &PluginId,
+    deps: &BTreeMap<PluginId, crate::model::plugin_manifest::DependencySpec>,
+    effective_specs: &mut BTreeMap<PluginId, UserPluginSpec>,
+    next_discovered: &mut Vec<(PluginId, UserPluginSpec)>,
+    resolved_versions: &BTreeMap<PluginId, String>,
+) -> Result<(), RexipeError> {
+    for (dep_id, dep_spec) in deps {
+        if let Some(existing_spec) = effective_specs.get_mut(dep_id) {
+            if existing_spec.source != dep_spec.source {
+                return Err(RexipeError::Config(format!(
+                    "dependency conflict for '{dep_id}': '{}' vs '{}' (required by '{requester_id}')",
+                    existing_spec.source, dep_spec.source
+                )));
+            }
+            let resolved_ver = resolved_versions.get(dep_id).map(String::as_str);
+            merge_version_constraint(
+                dep_id,
+                requester_id,
+                &mut existing_spec.version,
+                dep_spec.version.as_ref(),
+                resolved_ver,
+            )?;
+            continue;
+        }
+        if let Some((_, pending_spec)) = next_discovered.iter_mut().find(|(p, _)| p == dep_id) {
+            if pending_spec.source != dep_spec.source {
+                return Err(RexipeError::Config(format!(
+                    "dependency conflict for '{dep_id}': '{}' vs '{}' (required by '{requester_id}')",
+                    pending_spec.source, dep_spec.source
+                )));
+            }
+            merge_version_constraint(
+                dep_id,
+                requester_id,
+                &mut pending_spec.version,
+                dep_spec.version.as_ref(),
+                None,
+            )?;
+            continue;
+        }
+        next_discovered.push((dep_id.clone(), transitive_dep_to_user_spec(dep_spec)));
+    }
+    Ok(())
+}
+
+pub(super) fn check_locked_release_assets(
+    id: &PluginId,
+    locked: bool,
+    entry: &mut LockedPlugin,
+    resolved_hashes: &BTreeMap<String, String>,
+    lock_dirty: &mut bool,
+) -> Result<(), RexipeError> {
+    if resolved_hashes.is_empty() {
+        if locked && !entry.release_assets.is_empty() {
+            return Err(RexipeError::Drift(format!(
+                "release asset drift for plugin '{id}': lockfile expects {:?}, manifest declares none",
+                entry.release_assets
+            )));
+        }
+        if !entry.release_assets.is_empty() {
+            entry.release_assets.clear();
+            *lock_dirty = true;
+        }
+        return Ok(());
+    }
+    if entry.release_assets != *resolved_hashes {
+        if locked {
+            return Err(RexipeError::Drift(format!(
+                "release asset sha256 drift for plugin '{id}': lockfile {:?} vs manifest {:?}",
+                entry.release_assets, resolved_hashes
+            )));
+        }
+        entry.release_assets = resolved_hashes.clone();
+        *lock_dirty = true;
+    }
+    Ok(())
+}
+
+fn transitive_dep_to_user_spec(
+    dep_spec: &crate::model::plugin_manifest::DependencySpec,
+) -> UserPluginSpec {
+    UserPluginSpec {
+        source: dep_spec.source.clone(),
+        version: dep_spec.version.clone(),
+        adapter: AdapterPreference::Auto,
+        enabled: true,
+        pin: false,
+        dev: None,
+        os: None,
+        main: None,
+        config: None,
+        build: None,
+        deps: Vec::new(),
+        opts: toml::Value::Table(toml::map::Map::new()),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Discovery {
+    BestEffort,
+    RequireComplete,
+}
+
+pub(super) fn collect_active_specs(
+    paths: &RuntimePaths,
+    cfg: &UserConfig,
+    current_os: Option<TargetOs>,
+    discovery: Discovery,
+) -> Result<BTreeMap<PluginId, (UserPluginSpec, bool)>, RexipeError> {
+    let mut specs: BTreeMap<PluginId, (UserPluginSpec, bool)> = cfg
+        .plugins
+        .iter()
+        .map(|(id, spec)| (id.clone(), (spec.clone(), false)))
+        .collect();
+    let mut queue: VecDeque<PluginId> = specs.keys().cloned().collect();
+    let registry = AdapterRegistry::default();
+    let config_dir = paths.config_dir();
+
+    while let Some(id) = queue.pop_front() {
+        let (spec, _) = &specs[&id];
+        if !spec.enabled || !spec.applies_to_os(current_os) {
+            continue;
+        }
+        let result = resolve_effective_plugin_root(paths, cfg, &id, spec).and_then(|(root, _)| {
+            if !root.is_dir() {
+                return Err(RexipeError::Drift(format!(
+                    "plugin '{id}' not installed at {}",
+                    root.display()
+                )));
+            }
+            Ok(registry.resolve(
+                &id,
+                spec,
+                &root,
+                &paths.plugin_data_dir(&id),
+                &config_dir,
+            )?)
+        });
+        let resolved = match result {
+            Ok(plugin) => plugin,
+            Err(_) if matches!(discovery, Discovery::BestEffort) => continue,
+            Err(err) => return Err(err),
+        };
+        for (dep_id, dep_spec) in resolved.transitive_deps {
+            if !specs.contains_key(&dep_id) {
+                specs.insert(
+                    dep_id.clone(),
+                    (transitive_dep_to_user_spec(&dep_spec), true),
+                );
+                queue.push_back(dep_id);
+            }
+        }
+    }
+
+    Ok(specs)
+}
+
+pub(super) fn find_plugin_declaration_file(
+    config_path: &Path,
+    id: &PluginId,
+) -> Result<PathBuf, RexipeError> {
+    let raw = fs::read_to_string(config_path).map_err(|source| RexipeError::Io {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
+    let cfg = UserConfig::parse_toml(&raw).map_err(RexipeError::Config)?;
+    if cfg.plugins.contains_key(id) {
+        return Ok(config_path.to_path_buf());
+    }
+
+    let config_dir = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    for pattern in &cfg.include {
+        for frag_path in expand_include_pattern(&config_dir, pattern)? {
+            let frag_raw = fs::read_to_string(&frag_path).map_err(|source| RexipeError::Io {
+                path: frag_path.clone(),
+                source,
+            })?;
+            let frag = PluginFragment::parse_toml(&frag_raw).map_err(|e| {
+                RexipeError::Config(format!("invalid fragment {}: {e}", frag_path.display()))
+            })?;
+            if frag.plugins.contains_key(id) {
+                return Ok(frag_path);
+            }
+        }
+    }
+
+    Err(RexipeError::Config(format!(
+        "plugin '{id}' not found in {} or included fragments",
+        config_path.display()
+    )))
+}
+
+fn reload_rex_if_present() -> Result<bool, RexipeError> {
+    if !bin_in_path("rex") {
+        return Ok(false);
+    }
+    let check = Command::new("rex").args(["config", "check"]).output();
+    match check {
+        Ok(out) if out.status.success() => {
+            let reload = Command::new("rex")
+                .args(["config", "reload"])
+                .output()
+                .map_err(|e| {
+                    RexipeError::Runtime(format!("failed to run rex config reload: {e}"))
+                })?;
+            if !reload.status.success() {
+                return Err(RexipeError::Runtime(format!(
+                    "rex config reload failed: {}",
+                    String::from_utf8_lossy(&reload.stderr).trim()
+                )));
+            }
+            Ok(true)
+        }
+        Ok(out) => Err(RexipeError::Drift(format!(
+            "rex config check failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+        Err(e) => Err(RexipeError::Runtime(format!(
+            "failed to run rex config check: {e}"
+        ))),
+    }
+}

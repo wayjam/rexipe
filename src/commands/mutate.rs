@@ -1,0 +1,260 @@
+use super::paths::{is_config_readonly, read_optional, RuntimePaths};
+use super::sync::{sync_inner, SyncReport};
+use super::transaction::{find_plugin_declaration_file, GenerationBackup};
+use crate::config_edit::{add_plugin_to_toml, remove_plugin_from_toml, set_plugin_bool_field};
+use crate::error::RexipeError;
+use crate::fs_util::{write_file_atomic, ProcessLock};
+use crate::manifest_gen::escape_lua_string;
+use crate::model::source::{home_dir, PluginId, PluginSource, VersionSpec};
+use crate::service::{current_unit_path, disable_service};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn cmd_add(
+    paths: &RuntimePaths,
+    source_raw: &str,
+    id_override: Option<&str>,
+    version_raw: Option<&str>,
+    build_raw: Option<&str>,
+    no_reload: bool,
+) -> Result<SyncReport, RexipeError> {
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
+    if is_config_readonly(&paths.config_path) {
+        return Err(RexipeError::Config(format!(
+            "cannot add plugin: {} is read-only or a symlink",
+            paths.config_path.display()
+        )));
+    }
+    let source: PluginSource = source_raw.parse()?;
+    let id = match id_override {
+        Some(raw) => PluginId::new(raw)?,
+        None => source.infer_plugin_id()?,
+    };
+    let version = match version_raw {
+        Some(v) => Some(VersionSpec::parse(v)?),
+        None => None,
+    };
+
+    let existing = read_optional(&paths.config_path)?.unwrap_or_else(|| "schema = 1\n".to_string());
+    let updated = add_plugin_to_toml(&existing, &id, &source, version.as_ref(), build_raw)?;
+    let mut backup = GenerationBackup::default();
+    backup.replace(paths.config_path.clone(), Some(&updated), None)?;
+    sync_inner(paths, false, no_reload, &[], &mut backup).map_err(|err| backup.rollback(err))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitLuaStatus {
+    Created,
+    Updated,
+    AlreadyConfigured,
+    ReadonlySkipped,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitReport {
+    pub config_path: PathBuf,
+    pub config_created: bool,
+    pub init_lua_path: PathBuf,
+    pub init_lua_status: InitLuaStatus,
+    pub loader_path: PathBuf,
+    pub snippet: String,
+    pub synced: bool,
+}
+
+const INIT_MARKER_START: &str = "-- >>> rexipe >>>";
+const INIT_MARKER_END: &str = "-- <<< rexipe <<<";
+
+const STARTER_PLUGINS_TOML: &str = "\
+schema = 1
+
+[settings]
+auto_reload = true
+ui_actions = true
+strict = false
+";
+
+fn format_loader_snippet(loader_path: &Path) -> String {
+    let dofile_expr = home_dir()
+        .and_then(|home| loader_path.strip_prefix(&home).ok().map(Path::to_path_buf))
+        .map(|rel| {
+            let normalized = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!(
+                "os.getenv(\"HOME\") .. {}",
+                escape_lua_string(&format!("/{normalized}"))
+            )
+        })
+        .unwrap_or_else(|| escape_lua_string(&loader_path.to_string_lossy()));
+
+    format!(
+        "{INIT_MARKER_START}\nlocal pm = dofile({dofile_expr})\npm.load()\n{INIT_MARKER_END}"
+    )
+}
+
+pub fn cmd_init(paths: &RuntimePaths, no_sync: bool) -> Result<InitReport, RexipeError> {
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
+    let config_created = if !paths.config_path.exists() {
+        write_file_atomic(&paths.config_path, STARTER_PLUGINS_TOML)?;
+        true
+    } else {
+        false
+    };
+
+    let loader_path = paths.loader_path();
+    let snippet = format_loader_snippet(&loader_path);
+    let init_lua_path = paths.config_dir().join("init.lua");
+
+    let init_lua_status = if is_config_readonly(&init_lua_path) {
+        InitLuaStatus::ReadonlySkipped
+    } else if init_lua_path.exists() {
+        let existing = fs::read_to_string(&init_lua_path).map_err(|source| RexipeError::Io {
+            path: init_lua_path.clone(),
+            source,
+        })?;
+        if existing.contains(INIT_MARKER_START) || existing.contains("rexipe/loader.lua") {
+            InitLuaStatus::AlreadyConfigured
+        } else {
+            let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+                ""
+            } else if existing.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            let updated = format!("{existing}{sep}{snippet}\n");
+            write_file_atomic(&init_lua_path, &updated)?;
+            InitLuaStatus::Updated
+        }
+    } else {
+        write_file_atomic(&init_lua_path, &format!("{snippet}\n"))?;
+        InitLuaStatus::Created
+    };
+
+    let synced = if no_sync {
+        false
+    } else {
+        let mut backup = GenerationBackup::default();
+        sync_inner(paths, false, true, &[], &mut backup).map_err(|err| backup.rollback(err))?;
+        true
+    };
+
+    Ok(InitReport {
+        config_path: paths.config_path.clone(),
+        config_created,
+        init_lua_path,
+        init_lua_status,
+        loader_path,
+        snippet,
+        synced,
+    })
+}
+
+pub fn cmd_remove(
+    paths: &RuntimePaths,
+    id_raw: &str,
+    no_reload: bool,
+) -> Result<SyncReport, RexipeError> {
+    cmd_remove_many(paths, &[id_raw], no_reload)
+}
+
+pub fn cmd_remove_many<S: AsRef<str>>(
+    paths: &RuntimePaths,
+    ids_raw: &[S],
+    no_reload: bool,
+) -> Result<SyncReport, RexipeError> {
+    if ids_raw.is_empty() {
+        return Err(RexipeError::Config(
+            "remove requires at least one plugin id".to_string(),
+        ));
+    }
+
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in ids_raw {
+        let id = PluginId::new(raw.as_ref())?;
+        if seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    }
+
+    let mut per_file: BTreeMap<PathBuf, Vec<PluginId>> = BTreeMap::new();
+    for id in &ids {
+        let target_file = find_plugin_declaration_file(&paths.config_path, id)?;
+        if is_config_readonly(&target_file) {
+            return Err(RexipeError::Config(format!(
+                "cannot remove '{id}': {} is read-only or a symlink",
+                target_file.display()
+            )));
+        }
+        per_file.entry(target_file).or_default().push(id.clone());
+    }
+
+    let mut backup = GenerationBackup::default();
+    for (target_file, file_ids) in per_file {
+        let mut content = fs::read_to_string(&target_file).map_err(|source| RexipeError::Io {
+            path: target_file.clone(),
+            source,
+        })?;
+        for id in &file_ids {
+            content = remove_plugin_from_toml(&content, id)?;
+        }
+        backup.replace(target_file, Some(&content), None)?;
+    }
+
+    let report =
+        sync_inner(paths, false, no_reload, &ids, &mut backup).map_err(|err| backup.rollback(err))?;
+    for id in &ids {
+        if current_unit_path(id).is_ok_and(|p| p.is_file()) {
+            disable_service(id)?;
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginBoolField {
+    Enabled,
+    Pin,
+}
+
+impl PluginBoolField {
+    fn key(self) -> &'static str {
+        match self {
+            PluginBoolField::Enabled => "enabled",
+            PluginBoolField::Pin => "pin",
+        }
+    }
+}
+
+pub fn cmd_set_plugin_flag(
+    paths: &RuntimePaths,
+    id_raw: &str,
+    field: PluginBoolField,
+    value: bool,
+    no_reload: bool,
+) -> Result<SyncReport, RexipeError> {
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
+    let id = PluginId::new(id_raw)?;
+    let target_file = find_plugin_declaration_file(&paths.config_path, &id)?;
+    if is_config_readonly(&target_file) {
+        return Err(RexipeError::Config(format!(
+            "cannot update '{id}': {} is read-only or a symlink",
+            target_file.display()
+        )));
+    }
+    let existing = fs::read_to_string(&target_file).map_err(|source| RexipeError::Io {
+        path: target_file.clone(),
+        source,
+    })?;
+    let updated = set_plugin_bool_field(&existing, &id, field.key(), value)?;
+    let mut backup = GenerationBackup::default();
+    backup.replace(target_file, Some(&updated), None)?;
+    sync_inner(paths, false, no_reload, &[], &mut backup).map_err(|err| backup.rollback(err))
+}

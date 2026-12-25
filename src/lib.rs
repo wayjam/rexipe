@@ -7,6 +7,7 @@ pub mod fs_util;
 pub mod git;
 pub mod manifest_gen;
 pub mod model;
+pub mod progress;
 pub mod release;
 pub mod rex_api;
 pub mod service;

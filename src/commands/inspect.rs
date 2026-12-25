@@ -1,0 +1,337 @@
+use super::paths::{
+    bin_in_path, check_plugin_rex_api, load_lockfile, load_user_config,
+    resolve_effective_plugin_root, skipped_plugin_ids, RuntimePaths,
+};
+use super::transaction::{collect_active_specs, Discovery};
+use crate::adapter::AdapterRegistry;
+use crate::deps::sort_resolved_plugins;
+use crate::error::RexipeError;
+use crate::fs_util::{write_file_atomic, ProcessLock};
+use crate::git::compute_build_cmd_hash;
+use crate::model::config::TargetOs;
+use crate::model::source::PluginId;
+use crate::rex_api::detect_rex_api_revision;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Serialize)]
+pub struct PluginListItem {
+    pub id: String,
+    pub source: String,
+    pub enabled: bool,
+    pub pin: bool,
+    pub dev: bool,
+    pub transitive: bool,
+    pub version: Option<String>,
+    pub locked_version: Option<String>,
+    pub locked_rev: Option<String>,
+    pub adapter: Option<String>,
+    pub installed: bool,
+    pub needs_build: bool,
+    pub build_cmd: Option<String>,
+    pub blocks: Vec<String>,
+    pub has_service: bool,
+    pub plugin_dir: PathBuf,
+    pub deps: Vec<String>,
+}
+
+pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError> {
+    let cfg = load_user_config(&paths.config_path)?;
+    let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
+    let registry = AdapterRegistry::default();
+    let config_dir = paths.config_dir();
+    let active_specs = collect_active_specs(paths, &cfg, TargetOs::current(), Discovery::BestEffort)?;
+
+    let mut items = Vec::new();
+    for (id, (spec, is_transitive)) in &active_specs {
+        let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
+        let installed = root.is_dir();
+        let locked = lock.find(id);
+        let locked_rev = locked.map(|e| e.rev.clone());
+        let locked_version = locked
+            .map(|e| e.resolved_version.clone())
+            .filter(|v| !v.is_empty());
+        let mut adapter = locked.map(|e| e.adapter.as_str().to_string());
+        let mut needs_build = false;
+        let mut build_cmd = None;
+        let mut blocks = Vec::new();
+        let mut has_service = false;
+        let mut deps: Vec<String> = spec.deps.iter().map(ToString::to_string).collect();
+
+        if installed {
+            if let Ok(resolved) = registry.resolve(
+                id,
+                spec,
+                &root,
+                &paths.plugin_data_dir(id),
+                &config_dir,
+            ) {
+                adapter = Some(resolved.adapter.as_str().to_string());
+                deps = resolved.deps.iter().map(ToString::to_string).collect();
+                blocks = resolved
+                    .blocks
+                    .iter()
+                    .map(|b| b.flavor.clone().unwrap_or_else(|| b.name.clone()))
+                    .collect();
+                has_service = !*is_transitive && resolved.service.is_some();
+                if !is_dev && !spec.source.is_local() {
+                    build_cmd = resolved.build_cmd.clone();
+                    let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                    needs_build = locked
+                        .map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
+                }
+            }
+        }
+
+        items.push(PluginListItem {
+            id: id.to_string(),
+            source: spec.source.canonical_string(),
+            enabled: spec.enabled,
+            pin: spec.pin,
+            dev: is_dev,
+            transitive: *is_transitive,
+            version: spec.version.as_ref().map(ToString::to_string),
+            locked_version,
+            locked_rev,
+            adapter,
+            installed,
+            needs_build,
+            build_cmd,
+            blocks,
+            has_service,
+            plugin_dir: root,
+            deps,
+        });
+    }
+    Ok(items)
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorReport {
+    pub config_exists: bool,
+    pub lockfile_exists: bool,
+    pub git_available: bool,
+    pub rex_available: bool,
+    pub rex_api_revision: Option<u32>,
+    pub missing_bins: Vec<String>,
+    pub issues: Vec<String>,
+}
+
+pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
+    let mut issues = Vec::new();
+    let config_exists = paths.config_path.is_file();
+    let lockfile_exists = paths.lockfile_path.is_file();
+    let git_available = bin_in_path("git");
+    let rex_available = bin_in_path("rex");
+    let rex_api_revision = if rex_available {
+        detect_rex_api_revision()
+    } else {
+        None
+    };
+
+    if !config_exists {
+        issues.push(format!("missing config: {}", paths.config_path.display()));
+    }
+    if !git_available {
+        issues.push("git executable not found in PATH".to_string());
+    }
+    if !rex_available {
+        issues.push("rex executable not found in PATH".to_string());
+    }
+
+    let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
+    let mut missing_bins = BTreeSet::new();
+    if config_exists {
+        match load_user_config(&paths.config_path) {
+            Ok(cfg) => {
+                let registry = AdapterRegistry::default();
+                let config_dir = paths.config_dir();
+                let current_os = TargetOs::current();
+                let active_specs =
+                    collect_active_specs(paths, &cfg, current_os, Discovery::BestEffort)?;
+                let mut resolved_all = Vec::new();
+                for (id, (spec, _is_transitive)) in &active_specs {
+                    if !spec.enabled || !spec.applies_to_os(current_os) {
+                        continue;
+                    }
+                    let (root, is_dev) = match resolve_effective_plugin_root(paths, &cfg, id, spec)
+                    {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            issues.push(err.to_string());
+                            continue;
+                        }
+                    };
+                    if !root.is_dir() {
+                        issues.push(format!("plugin '{id}' not installed at {}", root.display()));
+                        continue;
+                    }
+                    if let Ok(resolved) =
+                        registry.resolve(id, spec, &root, &paths.plugin_data_dir(id), &config_dir)
+                    {
+                        for bin in &resolved.required_bins {
+                            if !bin_in_path(bin) {
+                                missing_bins.insert(bin.clone());
+                            }
+                        }
+
+                        if let Err(err) =
+                            check_plugin_rex_api(id, resolved.rex_api.as_deref(), rex_api_revision)
+                        {
+                            issues.push(err.to_string());
+                        }
+
+                        if !is_dev && !spec.source.is_local() {
+                            let build_hash =
+                                compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                            let needs_build = lock
+                                .find(id)
+                                .map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
+                            if needs_build {
+                                issues.push(format!(
+                                    "plugin '{id}' requires build: run 'rexipe build {id} --yes'"
+                                ));
+                            }
+                        }
+
+                        if let Some(asset) = &resolved.release_asset {
+                            if !asset.dest.is_file() {
+                                issues.push(format!(
+                                    "plugin '{id}' release asset missing at {}; run 'rexipe sync'",
+                                    asset.dest.display()
+                                ));
+                            }
+                        }
+                        if !is_dev && !spec.source.is_local() {
+                            if let Some(entry) = lock.find(id) {
+                                if !resolved.release_asset_hashes.is_empty()
+                                    && entry.release_assets != resolved.release_asset_hashes
+                                {
+                                    issues.push(format!(
+                                        "plugin '{id}' release_assets lockfile drift; run 'rexipe sync'"
+                                    ));
+                                }
+                            }
+                        }
+
+                        let package_json_path = root.join("package.json");
+                        if package_json_path.is_file() {
+                            if !bin_in_path("node") {
+                                missing_bins.insert("node".to_string());
+                            }
+                            if let Ok(raw) = fs::read_to_string(&package_json_path) {
+                                if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                    let has_deps = pkg
+                                        .get("dependencies")
+                                        .and_then(|d| d.as_object())
+                                        .is_some_and(|m| !m.is_empty());
+                                    if has_deps
+                                        && !root.join("node_modules").is_dir()
+                                        && resolved.build_cmd.is_none()
+                                    {
+                                        issues.push(format!(
+                                            "plugin '{id}' has package.json dependencies without node_modules; set build = \"npm ci\" in plugins.toml and run 'rexipe build {id} --yes'"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        resolved_all.push(resolved);
+                    }
+                }
+                let skipped_ids = skipped_plugin_ids(&cfg, current_os);
+                if let Err(err) = sort_resolved_plugins(resolved_all, &skipped_ids) {
+                    issues.push(err.to_string());
+                }
+            }
+            Err(e) => issues.push(e.to_string()),
+        }
+    }
+
+    Ok(DoctorReport {
+        config_exists,
+        lockfile_exists,
+        git_available,
+        rex_available,
+        rex_api_revision,
+        missing_bins: missing_bins.into_iter().collect(),
+        issues,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct CleanReport {
+    pub removed_dirs: Vec<PathBuf>,
+    pub pruned_lock_entries: Vec<String>,
+    pub dry_run: bool,
+}
+
+pub fn cmd_clean(
+    paths: &RuntimePaths,
+    prune_lock: bool,
+    dry_run: bool,
+) -> Result<CleanReport, RexipeError> {
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(ProcessLock::acquire(&paths.data_dir)?)
+    };
+    let cfg = load_user_config(&paths.config_path)?;
+    let active_specs =
+        collect_active_specs(paths, &cfg, TargetOs::current(), Discovery::RequireComplete)?;
+    let declared: BTreeSet<&str> = active_specs.keys().map(PluginId::as_str).collect();
+    let lock = if prune_lock {
+        load_lockfile(&paths.lockfile_path)?
+    } else {
+        None
+    };
+
+    let mut removed_dirs = Vec::new();
+    let store = paths.store_dir();
+    if store.is_dir() {
+        for entry in fs::read_dir(&store).map_err(|source| RexipeError::Io {
+            path: store.clone(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| RexipeError::Io {
+                path: store.clone(),
+                source,
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !declared.contains(name.as_str()) {
+                let path = entry.path();
+                if !dry_run {
+                    fs::remove_dir_all(&path).map_err(|source| RexipeError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                }
+                removed_dirs.push(path);
+            }
+        }
+    }
+
+    let mut pruned_lock_entries = Vec::new();
+    if let Some(mut lock) = lock {
+        lock.plugin.retain(|p| {
+            let keep = active_specs.contains_key(&p.id);
+            if !keep {
+                pruned_lock_entries.push(p.id.to_string());
+            }
+            keep
+        });
+        if !pruned_lock_entries.is_empty() && !dry_run {
+            let text = lock.to_toml_string().map_err(RexipeError::Runtime)?;
+            write_file_atomic(&paths.lockfile_path, &text)?;
+        }
+    }
+
+    Ok(CleanReport {
+        removed_dirs,
+        pruned_lock_entries,
+        dry_run,
+    })
+}

@@ -56,9 +56,19 @@ pub struct BuildSection {
     pub cmd: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockKind {
+    Lua,
+    Binary,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlockPluginSection {
+pub struct BlockSpec {
     pub name: Option<String>,
+    pub kind: Option<BlockKind>,
+    pub flavor: Option<String>,
+    pub script: Option<String>,
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
@@ -67,10 +77,13 @@ pub struct BlockPluginSection {
     pub enabled: bool,
 }
 
-impl Default for BlockPluginSection {
+impl Default for BlockSpec {
     fn default() -> Self {
         Self {
             name: None,
+            kind: None,
+            flavor: None,
+            script: None,
             command: Vec::new(),
             env: BTreeMap::new(),
             enabled: true,
@@ -136,7 +149,7 @@ pub struct NativePluginManifest {
     #[serde(default)]
     pub build: BuildSection,
     #[serde(default)]
-    pub block_plugin: Option<BlockPluginSection>,
+    pub blocks: Vec<BlockSpec>,
     #[serde(default)]
     pub service: Option<ServiceSection>,
     #[serde(default)]

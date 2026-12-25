@@ -32,10 +32,22 @@ impl fmt::Display for AdapterKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ResolvedBlockPlugin {
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum BlockRuntime {
+    Lua {
+        script: PathBuf,
+    },
+    Binary {
+        command: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedBlock {
     pub name: String,
-    pub command: Vec<String>,
-    pub env: BTreeMap<String, String>,
+    pub flavor: Option<String>,
+    pub runtime: BlockRuntime,
     pub enabled: bool,
 }
 
@@ -68,7 +80,7 @@ pub struct ResolvedPlugin {
     pub data_dir: PathBuf,
     pub event_script: Option<PathBuf>,
     pub rex_api: Option<String>,
-    pub block_plugin: Option<ResolvedBlockPlugin>,
+    pub blocks: Vec<ResolvedBlock>,
     pub service: Option<ResolvedService>,
     pub release_asset: Option<ResolvedReleaseAsset>,
     pub release_asset_hashes: BTreeMap<String, String>,
