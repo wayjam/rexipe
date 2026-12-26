@@ -1,0 +1,169 @@
+"""Run with python3 tests/rex_block.py target/debug/rexipe on Rex API 69."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def exercise(root, binary):
+    cfg = root / 'plugins.toml'
+    data = root / 'data'
+    init = root / 'init.lua'
+    server = f'unix://{root}/sock'
+    env = {k: v for k, v in os.environ.items() if not k.startswith('REX_')}
+    env.update(REX_SERVER=server, REX_CONFIG=str(init))
+
+    def run(*args):
+        return subprocess.check_output(args, env=env, cwd=root, text=True, timeout=12)
+
+    def rex(*args):
+        return run('rex', '-S', server, '--autostart=false', *args)
+
+    def start():
+        rex('server', 'start', '--state-dir', root / 'state', '--config', init)
+        assert json.loads(rex('whoami', '--json'))['endpoint'] == server
+
+    def sync(*args):
+        stream = run(binary, '--config', 'plugins.toml', '--data-dir', 'data',
+                     '--json-events', 'sync', *args)
+        last = json.loads(stream.splitlines()[-1])
+        assert last['ok'] and last['result']['reloaded'] == (not args), last
+
+    def screen(text, busy=False):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            frame = rex('capture', '-b', manager, '--trim')
+            if text in frame and (busy or '...' not in frame.partition('\n')[0]):
+                print('\n'.join(line for line in frame.splitlines() if line.strip()))
+                return frame
+            time.sleep(0.1)
+        raise AssertionError((text, frame, rex('server', 'status')))
+
+    def key(k):
+        rex('send-key', '-b', manager, k)
+
+    def open_manager():
+        result = rex('do', '-s', session['session_id'], 'rexipe_open', '--json')
+        return json.loads(result)['block_ids'][0]
+
+    def pending():
+        return [line for line in run('ps', '-axo', 'command').splitlines()
+                if str(cfg) in line and '--json-events outdated' in line]
+
+    def wait_for_child(running):
+        deadline = time.monotonic() + 5
+        while bool(pending()) != running:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'expected outdated running={running}')
+            time.sleep(0.1)
+
+    plugin = root / 'example'
+    plugin.mkdir()
+    (plugin / 'rex-plugin.toml').write_text('schema=1\nname="sample"\n[[blocks]]\n'
+                                            'name="sample"\nscript="my-panel.lua"\n'
+                                            'flavor="com.example.sample"\n')
+    (plugin / 'my-panel.lua').write_text('rex.block_type{name="com.example.sample",title="Sample",draw=function() end}\n')
+    raw = root / 'raw'
+    raw.mkdir()
+    (raw / 'init.lua').write_text('return {}\n')
+    run('git', '-C', raw, 'init', '-q', '-b', 'main')
+    run('git', '-C', raw, 'add', '.')
+    run('git', '-C', raw, '-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial')
+    config = f'schema=1\n[plugins.alpha]\nsource="path:{plugin}"\n[plugins.beta]\nsource="git:{raw}"\n'
+    cfg.write_text(config)
+    sync('--no-reload')
+    init.write_text(f'assert(dofile("{data}/loader.lua").load(nil, {{strict=true}}))\n')
+    run('rex', 'config', 'check', init)
+    start()
+    try:
+        session = json.loads(rex('new', 'Lifecycle', '--json'))
+        creators = json.loads(rex('block', 'types', '--json'))['creators']
+        assert 'com.example.sample' in [f['flavor'] for c in creators for f in c['flavors']]
+        manager = open_manager()
+        assert json.loads(rex('block', 'inspect', manager, '--json'))['block']['flavor'] == 'com.rexipe.manager'
+        key('r')
+        screen('alpha')
+        key('d')
+        screen('No issues found')
+        cfg.write_text(config + '[plugins.extra]\nsource="path:/no-such-rexipe-example"\n')
+        key('d')
+        screen('not installed')
+        cfg.write_text(config)
+        key('o')
+        screen('current')
+        upload = root / 'delay-upload'
+        upload.write_text(f'#!/bin/sh\necho $$ > "{root}/upload.pid"\nexec sleep 10\n')
+        upload.chmod(0o700)
+        repo = data / 'store' / 'beta'
+        run('git', '-C', repo, 'config', 'remote.origin.uploadpack', upload)
+        key('o')
+        screen('fetch')
+        deadline = time.monotonic() + 4
+        while not (root / 'upload.pid').exists():
+            if time.monotonic() > deadline:
+                raise AssertionError('Git did not start the local upload process')
+            time.sleep(0.05)
+        pid = int((root / 'upload.pid').read_text())
+        key('c')
+        screen('Cancelled')
+        wait_for_child(False)
+        assert str(pid) not in run('ps', '-axo', 'pid').split()
+        run('git', '-C', repo, 'config', '--unset', 'remote.origin.uploadpack')
+        key('r')
+        screen('installed')
+        with (data / '.lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            key('o')
+            wait_for_child(True)
+            key('j')
+            assert 'alpha' not in screen('beta', busy=True)
+            rex('config', 'reload')
+            assert pending()
+            key('c')
+            screen('Cancelled')
+            wait_for_child(False)
+            key('o')
+            wait_for_child(True)
+            rex('block', 'close', manager)
+            wait_for_child(False)
+        manager = open_manager()
+        key('r')
+        screen('alpha')
+        key('j')
+        assert 'alpha' not in screen('beta')
+        sync()
+        key('r')
+        assert 'alpha' not in screen('beta')
+        with (data / '.lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            key('o')
+            wait_for_child(True)
+            with (data / 'rexipe_manager.lua').open('a') as module:
+                module.write('\n')
+            rex('config', 'reload')
+            wait_for_child(False)
+        key('r')
+        assert 'alpha' not in screen('beta')
+        rex('server', 'stop')
+        start()
+        key('r')
+        assert 'alpha' not in screen('beta')
+        rex('block', 'close', manager)
+        init.write_text(f'local ui = dofile("{data}/ui.lua")\n'
+                        f'ui.register(dofile("{data}/manifest.lua").runtime)\n')
+        rex('config', 'reload')
+        fallback = open_manager()
+        assert json.loads(rex('block', 'inspect', fallback, '--json'))['block']['flavor'] == 'com.superlogical.terminal.shell'
+        print('PASS native declaration, palette, refresh, diagnostics, cancellation, close, reload, restart, fallback')
+    finally:
+        rex('server', 'stop')
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='rexipe-', dir='/tmp') as sandbox:
+        exercise(Path(sandbox), Path(sys.argv[1]).resolve())

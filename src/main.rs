@@ -1,16 +1,24 @@
+mod output;
+
 use clap::{Parser, Subcommand};
+use output::Output;
 use rexipe::commands::{
-    cmd_add, cmd_build_with_options, cmd_clean, cmd_doctor, cmd_init, cmd_list, cmd_outdated,
-    cmd_remove_many, cmd_rollback, cmd_service_disable, cmd_service_enable, cmd_service_run,
-    cmd_service_status, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_options, cmd_update,
-    load_user_config, InitLuaStatus, PluginBoolField, RuntimePaths,
+    cmd_add, cmd_build_plan, cmd_build_with_sink, cmd_clean, cmd_doctor, cmd_init, cmd_list,
+    cmd_outdated_with_sink, cmd_remove_many, cmd_rollback, cmd_service_disable, cmd_service_enable,
+    cmd_service_run, cmd_service_status, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_sink,
+    cmd_update_with_sink, load_user_config, BuildOptions, InitLuaStatus, PluginBoolField,
+    RuntimePaths,
 };
 use rexipe::error::RexipeError;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
-#[command(name = "rexipe", version, about = "Plugin manager for Superlogical Rex")]
+#[command(
+    name = "rexipe",
+    version,
+    about = "Plugin manager for Superlogical Rex"
+)]
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -23,6 +31,10 @@ struct Cli {
 
     #[arg(long, global = true)]
     json: bool,
+
+    /// Write versioned NDJSON progress and a final result to stdout.
+    #[arg(long, global = true, conflicts_with = "json")]
+    json_events: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -52,6 +64,12 @@ enum Commands {
         id: Option<String>,
         #[arg(long)]
         yes: bool,
+        /// Show the exact ordered build plan without running it.
+        #[arg(long, conflicts_with_all = ["yes", "expect_plan"])]
+        plan: bool,
+        /// Reject changes since --plan before running any command.
+        #[arg(long, requires = "yes", value_name = "HASH")]
+        expect_plan: Option<String>,
         #[arg(long)]
         force: bool,
         #[arg(long)]
@@ -129,7 +147,7 @@ fn short_rev(rev: &str) -> &str {
     }
 }
 
-fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
+fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
     let preview_paths = RuntimePaths::resolve(
         cli.config.clone(),
         cli.lockfile.clone(),
@@ -137,17 +155,24 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
         None,
     );
     let cfg_opt = load_user_config(&preview_paths.config_path).ok();
-    let paths = RuntimePaths::resolve(cli.config, cli.lockfile, cli.data_dir, cfg_opt.as_ref());
+    let mut paths = RuntimePaths::resolve(cli.config, cli.lockfile, cli.data_dir, cfg_opt.as_ref());
+    for path in [
+        &mut paths.config_path,
+        &mut paths.lockfile_path,
+        &mut paths.data_dir,
+    ] {
+        if path.is_relative() {
+            *path = std::path::absolute(&*path).map_err(|source| RexipeError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        }
+    }
 
     match cli.command {
         Commands::Init { no_sync } => {
             let report = cmd_init(&paths, no_sync)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if output.human(&report) {
                 println!(
                     "config: {} ({})",
                     report.config_path.display(),
@@ -178,13 +203,11 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
             no_reload,
             dry_run,
         } => {
-            let report = cmd_sync_with_options(&paths, locked, no_reload, dry_run)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else if dry_run {
+            let report = cmd_sync_with_sink(&paths, locked, no_reload, dry_run, output)?;
+            if !output.human(&report) {
+                return Ok(ExitCode::SUCCESS);
+            }
+            if dry_run {
                 for item in &report.planned {
                     println!("{}\t{}\t{}", item.id, item.action, item.detail);
                 }
@@ -204,12 +227,7 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
         }
         Commands::Lock => {
             let report = cmd_sync(&paths, false, true)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if output.human(&report) {
                 println!(
                     "locked {} plugin(s) into {}",
                     report.synced.len(),
@@ -218,13 +236,8 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
             }
         }
         Commands::Update { id, no_reload } => {
-            let report = cmd_update(&paths, id.as_deref(), no_reload)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            let report = cmd_update_with_sink(&paths, id.as_deref(), no_reload, output)?;
+            if output.human(&report) {
                 for entry in &report.updated {
                     if entry.changed {
                         println!(
@@ -252,17 +265,36 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
         Commands::Build {
             id,
             yes,
+            plan,
+            expect_plan,
             force,
             no_reload,
         } => {
-            let report =
-                cmd_build_with_options(&paths, id.as_deref(), yes, force, no_reload, !cli.json)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if plan {
+                let plan = cmd_build_plan(&paths, id.as_deref(), force)?;
+                if output.human(&plan) {
+                    for item in &plan.entries {
+                        println!("{} at {}: {}", item.id, item.rev, item.cmd);
+                    }
+                    println!("plan: {}", plan.plan_hash);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if cli.json_events && yes && expect_plan.is_none() {
+                return Err(RexipeError::Config(
+                    "--json-events build --yes requires --expect-plan from build --plan".into(),
+                ));
+            }
+            let options = BuildOptions {
+                target_id: id.as_deref(),
+                approve: yes,
+                force,
+                no_reload,
+                stream_output: !cli.json && !cli.json_events,
+                expect_plan: expect_plan.as_deref(),
+            };
+            let report = cmd_build_with_sink(&paths, &options, output)?;
+            if output.human(&report) {
                 for entry in &report.built {
                     println!("built {} at {}", entry.id, short_rev(&entry.rev));
                 }
@@ -286,23 +318,13 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                 build.as_deref(),
                 no_reload,
             )?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if output.human(&report) {
                 println!("added plugin; synced {} plugin(s)", report.synced.len());
             }
         }
         Commands::Remove { ids, no_reload } => {
             let report = cmd_remove_many(&paths, &ids, no_reload)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if output.human(&report) {
                 println!(
                     "removed '{}'; synced {} plugin(s)",
                     ids.join("', '"),
@@ -311,57 +333,34 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
             }
         }
         Commands::Enable { id, no_reload } => {
-            let report = cmd_set_plugin_flag(&paths, &id, PluginBoolField::Enabled, true, no_reload)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            let report =
+                cmd_set_plugin_flag(&paths, &id, PluginBoolField::Enabled, true, no_reload)?;
+            if output.human(&report) {
                 println!("enabled '{id}'; synced {} plugin(s)", report.synced.len());
             }
         }
         Commands::Disable { id, no_reload } => {
-            let report = cmd_set_plugin_flag(&paths, &id, PluginBoolField::Enabled, false, no_reload)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            let report =
+                cmd_set_plugin_flag(&paths, &id, PluginBoolField::Enabled, false, no_reload)?;
+            if output.human(&report) {
                 println!("disabled '{id}'; synced {} plugin(s)", report.synced.len());
             }
         }
         Commands::Pin { id, no_reload } => {
             let report = cmd_set_plugin_flag(&paths, &id, PluginBoolField::Pin, true, no_reload)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if output.human(&report) {
                 println!("pinned '{id}'; synced {} plugin(s)", report.synced.len());
             }
         }
         Commands::Unpin { id, no_reload } => {
             let report = cmd_set_plugin_flag(&paths, &id, PluginBoolField::Pin, false, no_reload)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if output.human(&report) {
                 println!("unpinned '{id}'; synced {} plugin(s)", report.synced.len());
             }
         }
         Commands::List => {
             let items = cmd_list(&paths)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&items).unwrap_or_default()
-                );
-            } else {
+            if output.human(&items) {
                 for item in items {
                     let ver = item
                         .locked_version
@@ -403,13 +402,8 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
             }
         }
         Commands::Outdated => {
-            let items = cmd_outdated(&paths)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&items).unwrap_or_default()
-                );
-            } else {
+            let items = cmd_outdated_with_sink(&paths, output)?;
+            if output.human(&items) {
                 let mut any_outdated = false;
                 for item in &items {
                     if item.outdated {
@@ -445,12 +439,12 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
         }
         Commands::Doctor => {
             let report = cmd_doctor(&paths)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            let failed = !report.issues.is_empty() || !report.missing_bins.is_empty();
+            if failed && cli.json_events {
+                output.doctor_failed(&report);
+                return Ok(ExitCode::from(3));
+            }
+            if output.human(&report) {
                 println!(
                     "config={} lockfile={} git={} rex={} issues={}",
                     report.config_exists,
@@ -466,7 +460,7 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                     eprintln!("  missing bins: {}", report.missing_bins.join(", "));
                 }
             }
-            if !report.issues.is_empty() || !report.missing_bins.is_empty() {
+            if failed {
                 return Err(RexipeError::Drift(
                     "doctor found environment or plugin issues".to_string(),
                 ));
@@ -474,12 +468,7 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
         }
         Commands::Clean { lock, dry_run } => {
             let report = cmd_clean(&paths, lock, dry_run)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if output.human(&report) {
                 println!(
                     "removed {} dir(s), pruned {} lock entry(s) (dry_run={})",
                     report.removed_dirs.len(),
@@ -490,12 +479,7 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
         }
         Commands::Rollback { no_reload } => {
             let report = cmd_rollback(&paths, no_reload)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-            } else {
+            if output.human(&report) {
                 println!(
                     "rolled back manifest={} lockfile={} checkouts={} reloaded={}",
                     report.manifest_restored,
@@ -508,36 +492,32 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
         Commands::Service { action } => match action {
             ServiceAction::Enable { id } => {
                 let report = cmd_service_enable(&paths, &id)?;
-                if cli.json {
+                if output.human(&report) {
                     println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                        "enabled service '{}' ({})",
+                        report.id,
+                        report.unit_path.display()
                     );
-                } else {
-                    println!("enabled service '{}' ({})", report.id, report.unit_path.display());
                 }
             }
             ServiceAction::Disable { id } => {
                 let report = cmd_service_disable(&id)?;
-                if cli.json {
+                if !output.human(&report) {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if report.removed_existing {
                     println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                        "disabled service '{}' (removed {})",
+                        report.id,
+                        report.unit_path.display()
                     );
-                } else if report.removed_existing {
-                    println!("disabled service '{}' (removed {})", report.id, report.unit_path.display());
                 } else {
                     println!("service '{}' is not enabled", report.id);
                 }
             }
             ServiceAction::Status { id } => {
                 let items = cmd_service_status(&paths, id.as_deref())?;
-                if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&items).unwrap_or_default()
-                    );
-                } else {
+                if output.human(&items) {
                     for item in items {
                         println!(
                             "{}\t{}\tinstalled={}\tactive={}\t{}",
@@ -551,22 +531,33 @@ fn run(cli: Cli) -> Result<ExitCode, RexipeError> {
                 }
             }
             ServiceAction::Run { id } => {
+                if cli.json_events {
+                    return Err(RexipeError::Config(
+                        "service run owns its output and cannot stream JSON events".into(),
+                    ));
+                }
                 let code = cmd_service_run(&paths, &id)?;
                 return Ok(ExitCode::from(code as u8));
             }
         },
-
     }
 
     Ok(ExitCode::from(0))
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
+    let matches = <Cli as clap::CommandFactory>::command().get_matches();
+    let mut output = Output::new(
+        matches.get_flag("json"),
+        matches.get_flag("json_events"),
+        matches.subcommand_name().unwrap(),
+    );
+    let cli =
+        <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    match run(cli, &mut output) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err}");
+            output.failure(&err);
             ExitCode::from(err.exit_code() as u8)
         }
     }

@@ -1,7 +1,5 @@
 use serde::Serialize;
 
-/// Structured progress events emitted by long-running operations so both CLI
-/// output and future Rex Block UIs can consume live status updates uniformly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ProgressEvent {
@@ -11,16 +9,13 @@ pub enum ProgressEvent {
     },
     StageDone {
         id: String,
+        stage: String,
         detail: String,
     },
     OutputLine {
         id: String,
         stream: String,
         line: String,
-    },
-    Summary {
-        ok: bool,
-        message: String,
     },
 }
 

@@ -1,6 +1,6 @@
 use super::paths::{
-    load_lockfile, load_user_config, resolve_effective_plugin_root, skipped_plugin_ids,
-    RuntimePaths,
+    is_config_readonly, load_lockfile, load_user_config, resolve_effective_plugin_root,
+    skipped_plugin_ids, RuntimePaths,
 };
 use super::transaction::{
     collect_active_specs, commit_generation_and_reload, Discovery, GenerationBackup,
@@ -9,11 +9,20 @@ use crate::adapter::AdapterRegistry;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::{compute_build_cmd_hash, GitRunner};
-use crate::model::config::TargetOs;
+use crate::model::config::{TargetOs, UserConfig};
+use crate::model::ir::ResolvedPlugin;
+use crate::model::lockfile::Lockfile;
 use crate::model::source::PluginId;
+use crate::progress::{NoopSink, ProgressEvent, ProgressSink};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
 #[derive(Debug, Serialize)]
 pub struct BuildEntry {
@@ -29,6 +38,35 @@ pub struct BuildReport {
     pub reloaded: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct BuildPlanItem {
+    pub id: String,
+    pub rev: String,
+    pub cmd: String,
+    pub source: String,
+    pub cwd: PathBuf,
+    pub data_dir: PathBuf,
+    pub requires_approval: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuildPlan {
+    pub target: Option<String>,
+    pub force: bool,
+    pub plan_hash: String,
+    pub entries: Vec<BuildPlanItem>,
+    pub skipped: Vec<String>,
+}
+
+pub struct BuildOptions<'a> {
+    pub target_id: Option<&'a str>,
+    pub approve: bool,
+    pub force: bool,
+    pub no_reload: bool,
+    pub stream_output: bool,
+    pub expect_plan: Option<&'a str>,
+}
+
 pub fn cmd_build(
     paths: &RuntimePaths,
     target_id: Option<&str>,
@@ -36,199 +74,298 @@ pub fn cmd_build(
     force: bool,
     no_reload: bool,
 ) -> Result<BuildReport, RexipeError> {
-    cmd_build_with_options(paths, target_id, approve, force, no_reload, false)
+    let opts = BuildOptions {
+        target_id,
+        approve,
+        force,
+        no_reload,
+        stream_output: false,
+        expect_plan: None,
+    };
+    cmd_build_with_sink(paths, &opts, &mut NoopSink)
 }
 
-pub fn cmd_build_with_options(
+pub fn cmd_build_plan(
     paths: &RuntimePaths,
     target_id: Option<&str>,
-    approve: bool,
     force: bool,
-    no_reload: bool,
-    stream_output: bool,
-) -> Result<BuildReport, RexipeError> {
+) -> Result<BuildPlan, RexipeError> {
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    let cfg = load_user_config(&paths.config_path)?;
-    let current_os = TargetOs::current();
-    let active_specs = collect_active_specs(paths, &cfg, current_os, Discovery::RequireComplete)?;
-    let filter_id = match target_id {
-        Some(raw) => {
-            let id = PluginId::new(raw)?;
-            if !active_specs.contains_key(&id) {
-                return Err(RexipeError::Config(format!(
-                    "plugin '{id}' is not declared in {}",
-                    paths.config_path.display()
-                )));
-            }
-            Some(id)
-        }
-        None => None,
-    };
+    Ok(prepare(paths, target_id, force)?.plan)
+}
 
-    let mut lockfile = load_lockfile(&paths.lockfile_path)?.ok_or_else(|| {
+struct PreparedBuild {
+    cfg: UserConfig,
+    lock: Lockfile,
+    plugins: Vec<ResolvedPlugin>,
+    plan: BuildPlan,
+}
+
+fn prepare(
+    paths: &RuntimePaths,
+    target: Option<&str>,
+    force: bool,
+) -> Result<PreparedBuild, RexipeError> {
+    let cfg = load_user_config(&paths.config_path)?;
+    let os = TargetOs::current();
+    let specs = collect_active_specs(paths, &cfg, os, Discovery::RequireComplete)?;
+    let filter = target.map(PluginId::new).transpose()?;
+    if let Some(id) = &filter {
+        if !specs.contains_key(id) {
+            return Err(RexipeError::Config(format!(
+                "plugin '{id}' is not declared in {}",
+                paths.config_path.display()
+            )));
+        }
+    }
+    let mut lock = load_lockfile(&paths.lockfile_path)?.ok_or_else(|| {
         RexipeError::Drift(format!(
             "missing lockfile at {}; run sync first",
             paths.lockfile_path.display()
         ))
     })?;
-
     let registry = AdapterRegistry::default();
     let config_dir = paths.config_dir();
-
-    let mut built = Vec::new();
+    let mut plugins = Vec::new();
+    let mut entries = Vec::new();
     let mut skipped = Vec::new();
-    let mut resolved_plugins = Vec::new();
-
-    for (id, (spec, _is_transitive)) in &active_specs {
-        if !spec.enabled || !spec.applies_to_os(current_os) {
+    for (id, (spec, _)) in &specs {
+        if !spec.enabled || !spec.applies_to_os(os) {
             continue;
         }
-        let plugin_data_dir = paths.plugin_data_dir(id);
-        fs::create_dir_all(&plugin_data_dir).map_err(|source| RexipeError::Io {
-            path: plugin_data_dir.clone(),
-            source,
-        })?;
-
-        let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
+        let data_dir = paths.plugin_data_dir(id);
+        let (root, dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
         if !root.is_dir() {
             return Err(RexipeError::Drift(format!(
                 "plugin '{id}' checkout missing at {}; run sync first",
                 root.display()
             )));
         }
-
-        let mut resolved = registry.resolve(id, spec, &root, &plugin_data_dir, &config_dir)?;
-        let is_target = filter_id.as_ref().is_none_or(|t| t == id);
-
-        if is_dev || spec.source.is_local() {
-            resolved_plugins.push(resolved);
-            continue;
-        }
-
-        let Some(cmd_str) = resolved.build_cmd.clone() else {
-            if is_target {
+        let mut plugin = registry.resolve(id, spec, &root, &data_dir, &config_dir)?;
+        if !dev && !spec.source.is_local() {
+            let selected = filter.as_ref().is_none_or(|t| t == id);
+            if let Some(cmd) = &plugin.build_cmd {
+                let hash = compute_build_cmd_hash(Some(cmd));
+                let entry = lock
+                    .plugin
+                    .iter_mut()
+                    .find(|e| &e.id == id)
+                    .ok_or_else(|| {
+                        RexipeError::Drift(format!(
+                            "plugin '{id}' missing from lockfile; run sync first"
+                        ))
+                    })?;
+                let pending = entry.needs_build(&hash);
+                if selected && (force || pending) {
+                    let head = GitRunner::rev_parse_head(&paths.store_dir().join(id.as_str()))?;
+                    if head != entry.rev || entry.source != spec.source {
+                        return Err(RexipeError::Drift(format!("plugin '{id}' checkout or source differs from locked rev ({}); run sync first", entry.rev)));
+                    }
+                    entries.push(BuildPlanItem {
+                        id: id.to_string(),
+                        rev: head,
+                        cmd: cmd.clone(),
+                        source: spec.source.canonical_string(),
+                        cwd: root,
+                        data_dir,
+                        requires_approval: pending,
+                    });
+                    entry.build_cmd_hash = hash;
+                    entry.built_rev.clone_from(&entry.rev);
+                    plugin.ready = true;
+                } else {
+                    plugin.ready = !pending;
+                    if selected {
+                        skipped.push(id.to_string());
+                    }
+                }
+            } else if selected {
                 skipped.push(id.to_string());
             }
-            resolved_plugins.push(resolved);
-            continue;
-        };
+        }
+        plugins.push(plugin);
+    }
+    let bytes = serde_json::to_vec(&("rexipe-build-v1", target, force, &entries))
+        .map_err(|e| RexipeError::Runtime(e.to_string()))?;
+    let plan_hash = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+    let plan = BuildPlan {
+        target: target.map(str::to_owned),
+        force,
+        plan_hash,
+        entries,
+        skipped,
+    };
+    Ok(PreparedBuild {
+        cfg,
+        lock,
+        plugins,
+        plan,
+    })
+}
 
-        let current_hash = compute_build_cmd_hash(Some(&cmd_str));
-        let mut entry = lockfile.find(id).cloned().ok_or_else(|| {
-            RexipeError::Drift(format!(
-                "plugin '{id}' missing from lockfile; run sync first"
-            ))
+pub fn cmd_build_with_sink(
+    paths: &RuntimePaths,
+    options: &BuildOptions<'_>,
+    sink: &mut dyn ProgressSink,
+) -> Result<BuildReport, RexipeError> {
+    if options.expect_plan.is_some() && !options.approve {
+        return Err(RexipeError::Config("--expect-plan requires --yes".into()));
+    }
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
+    let PreparedBuild {
+        cfg,
+        lock,
+        plugins,
+        plan,
+    } = prepare(paths, options.target_id, options.force)?;
+    if let Some(expected) = options.expect_plan {
+        if expected != plan.plan_hash {
+            return Err(RexipeError::PlanChanged {
+                expected: expected.into(),
+                actual: plan.plan_hash,
+            });
+        }
+    }
+    if !options.approve {
+        if let Some(item) = plan.entries.iter().find(|item| item.requires_approval) {
+            return Err(RexipeError::Drift(format!("plugin '{}' requires confirmation before running build command '{}'; re-run with --yes", item.id, item.cmd)));
+        }
+    }
+    if !plan.entries.is_empty() && is_config_readonly(&paths.lockfile_path) {
+        return Err(RexipeError::Config(format!(
+            "{} is read-only or a symlink",
+            paths.lockfile_path.display()
+        )));
+    }
+    let mut built = Vec::new();
+    for item in plan.entries {
+        fs::create_dir_all(&item.data_dir).map_err(|source| RexipeError::Io {
+            path: item.data_dir.clone(),
+            source,
         })?;
-
-        if !is_target || (!force && entry.is_ready(&current_hash)) {
-            if is_target {
-                skipped.push(id.to_string());
-            }
-            resolved.ready = entry.is_ready(&current_hash);
-            resolved_plugins.push(resolved);
-            continue;
-        }
-
-        let repo_dir = paths.store_dir().join(id.as_str());
-        let head = GitRunner::rev_parse_head(&repo_dir)?;
-        if head != entry.rev {
-            return Err(RexipeError::Drift(format!(
-                "plugin '{id}' checkout ({head}) differs from locked rev ({}); run sync first",
-                entry.rev
-            )));
-        }
-
-        let cmd_changed_or_unbuilt =
-            entry.built_rev.is_empty() || entry.build_cmd_hash != current_hash;
-        if cmd_changed_or_unbuilt && !approve {
-            return Err(RexipeError::Drift(format!(
-                "plugin '{id}' requires confirmation before running build command '{cmd_str}'; re-run with --yes"
-            )));
-        }
-
-        if stream_output {
-            eprintln!("[rexipe] building '{id}': {cmd_str}");
-            let status = Command::new("sh")
-                .args(["-c", &cmd_str])
-                .current_dir(&root)
-                .env("REXIPE_PLUGIN_ID", id.as_str())
-                .env("REXIPE_PLUGIN_DIR", &root)
-                .env("REXIPE_DATA_DIR", &plugin_data_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .map_err(|e| {
-                    RexipeError::Runtime(format!("failed to run build for '{id}': {e}"))
-                })?;
-            if !status.success() {
-                return Err(RexipeError::Runtime(format!(
-                    "build failed for '{id}' (exit code {})",
-                    status.code().unwrap_or(1)
-                )));
-            }
-        } else {
-            let output = Command::new("sh")
-                .args(["-c", &cmd_str])
-                .current_dir(&root)
-                .env("REXIPE_PLUGIN_ID", id.as_str())
-                .env("REXIPE_PLUGIN_DIR", &root)
-                .env("REXIPE_DATA_DIR", &plugin_data_dir)
-                .output()
-                .map_err(|e| {
-                    RexipeError::Runtime(format!("failed to run build for '{id}': {e}"))
-                })?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let detail = match (stdout.is_empty(), stderr.is_empty()) {
-                    (false, false) => format!("{stderr}\n{stdout}"),
-                    (true, false) => stderr,
-                    (false, true) => stdout,
-                    (true, true) => format!("exit code {}", output.status.code().unwrap_or(1)),
-                };
-                return Err(RexipeError::Runtime(format!(
-                    "build failed for '{id}': {detail}"
-                )));
-            }
-        }
-
-        entry.build_cmd_hash = current_hash;
-        entry.built_rev = entry.rev.clone();
-        let rev = entry.rev.clone();
-        lockfile.upsert(entry);
-
-        resolved.ready = true;
-        resolved_plugins.push(resolved);
+        sink.emit(ProgressEvent::StageStart {
+            id: item.id.clone(),
+            stage: "build".into(),
+        });
+        let result = execute(&item, options.stream_output, sink);
+        let detail = match &result {
+            Ok(()) => format!("rev {}", item.rev),
+            Err(e) => format!("failed: {e}"),
+        };
+        sink.emit(ProgressEvent::StageDone {
+            id: item.id.clone(),
+            stage: "build".into(),
+            detail,
+        });
+        result?;
         built.push(BuildEntry {
-            id: id.to_string(),
-            cmd: cmd_str,
-            rev,
+            id: item.id,
+            cmd: item.cmd,
+            rev: item.rev,
         });
     }
-
-    let reloaded = if !built.is_empty() {
-        let lock_text = lockfile.to_toml_string().map_err(RexipeError::Runtime)?;
-        let skipped_ids = skipped_plugin_ids(&cfg, current_os);
-        let mut backup = GenerationBackup::default();
-        commit_generation_and_reload(
-            &mut backup,
-            paths,
-            &cfg,
-            resolved_plugins,
-            &skipped_ids,
-            Some(&lock_text),
-            no_reload,
-        )
-        .map_err(|err| backup.rollback(err))?
-    } else {
+    let reloaded = if built.is_empty() {
         false
+    } else {
+        let text = lock.to_toml_string().map_err(RexipeError::Runtime)?;
+        let skipped = skipped_plugin_ids(&cfg, TargetOs::current());
+        GenerationBackup::run(|backup| {
+            commit_generation_and_reload(
+                backup,
+                paths,
+                &cfg,
+                plugins,
+                &skipped,
+                Some(&text),
+                options.no_reload,
+            )
+        })?
     };
-
     Ok(BuildReport {
         built,
-        skipped,
+        skipped: plan.skipped,
         reloaded,
     })
+}
+
+fn execute(
+    item: &BuildPlanItem,
+    inherit: bool,
+    sink: &mut dyn ProgressSink,
+) -> Result<(), RexipeError> {
+    let id = &item.id;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &item.cmd])
+        .current_dir(&item.cwd)
+        .env("REXIPE_PLUGIN_ID", id)
+        .env("REXIPE_PLUGIN_DIR", &item.cwd)
+        .env("REXIPE_DATA_DIR", &item.data_dir)
+        .stdin(Stdio::null());
+    if inherit {
+        eprintln!("[rexipe] building '{id}': {}", item.cmd);
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| RexipeError::Runtime(format!("failed to run build for '{id}': {e}")))?;
+    let mut tail = VecDeque::new();
+    let mut read_result = Ok(());
+    if let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) {
+        let (tx, rx) = mpsc::sync_channel(32);
+        let tx_out = tx.clone();
+        let out = thread::spawn(move || drain(stdout, "stdout", tx_out));
+        let err = thread::spawn(move || drain(stderr, "stderr", tx));
+        for (stream, line) in rx {
+            if tail.len() == 20 {
+                tail.pop_front();
+            }
+            tail.push_back(line.clone());
+            sink.emit(ProgressEvent::OutputLine {
+                id: id.clone(),
+                stream: stream.into(),
+                line,
+            });
+        }
+        read_result = out
+            .join()
+            .expect("stdout reader panicked")
+            .and(err.join().expect("stderr reader panicked"));
+    }
+    let status = child
+        .wait()
+        .map_err(|e| RexipeError::Runtime(format!("failed to wait for build '{id}': {e}")))?;
+    read_result.map_err(|e| RexipeError::Runtime(format!("reading output for '{id}': {e}")))?;
+    if !status.success() {
+        return Err(RexipeError::Runtime(format!(
+            "build failed for '{id}' ({status}): {}",
+            tail.make_contiguous().join("\n")
+        )));
+    }
+    Ok(())
+}
+
+fn drain(
+    pipe: impl Read,
+    stream: &'static str,
+    tx: mpsc::SyncSender<(&'static str, String)>,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.by_ref().take(65536).read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        let line = String::from_utf8_lossy(&buf).into_owned();
+        if tx.send((stream, line)).is_err() {
+            return Ok(());
+        }
+    }
 }

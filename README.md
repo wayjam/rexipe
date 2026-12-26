@@ -103,7 +103,7 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 | `rexipe outdated` | Fetch remote repositories in parallel and report available updates without modifying disk |
 | `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, download updated release assets, skip `pin = true` plugins, preserve transitive dependencies |
 | `rexipe rollback [--no-reload]` | Restore the previous `manifest.lua`, `plugins.lock`, and locked Git checkouts |
-| `rexipe build [id] [--yes] [--force]` | Stream gated plugin build commands (direct or transitive) and record `built_rev` plus `build_cmd_hash` |
+| `rexipe build [id] [--force] [--plan] [--yes --expect-plan HASH]` | Preview commands with `--plan` or execute the approved plan. Interactive use also accepts `--yes` alone. |
 | `rexipe add <source> [--id <id>] [--version <ver>] [--build <cmd>]` | Transactionally add a plugin to `plugins.toml` (preserving comments) and sync; rolls back `plugins.toml` if sync/check fails |
 | `rexipe remove <id>...` | Transactionally remove one or more plugins from `plugins.toml` or their included fragment files and `plugins.lock`, sync, and disable installed service units if present |
 | `rexipe enable\|disable\|pin\|unpin <id>` | Transactionally toggle `enabled` or `pin` in `plugins.toml` (or its fragment) and sync |
@@ -113,6 +113,8 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 | `rexipe clean [--lock] [--dry-run]` | Remove unused plugin directories and optionally prune stale lock entries. If an active plugin is missing or fails to resolve, cleanup stops before deletion. |
 
 Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.
+
+Use `--json` for a snapshot or `--json-events` for [NDJSON v1](docs/SPEC.md#7-machine-interface-v1). Run `rexipe build --plan --json`, review every command, and pass the returned `plan_hash` to `rexipe build --yes --expect-plan HASH`. Repeat the target and `--force` selection from the preview. If the plan changes, review a fresh preview.
 
 ## Adapters
 
@@ -165,7 +167,7 @@ See [the runtime example](examples/runtime/) for a library plugin (`rex-utils`),
 
 When `pm.load()` runs inside Rex, `loader.lua` automatically loads `ui.lua` and registers lightweight `rex.action` triggers under the `Plugins` category in the Command Palette:
 
-- `rexipe_open` (`Plugins: Open Manager`) opens the `com.rexipe.manager` block when available on Rex 1.1+ and falls back to launching `rexipe list` in a floating layer.
+- `rexipe_open` opens `com.rexipe.manager` on Rex API 69 when the creator is available. Use `r` for the list, `o` for updates, `d` for diagnostics, `j` and `k` to scroll, and `c` to cancel a query. The action falls back to a terminal running `rexipe list`. Run `rexipe sync` after upgrading Rex to regenerate the module declaration.
 - `rexipe_sync` (`Plugins: Sync`) and `rexipe_doctor` (`Plugins: Doctor`) run directly in a floating terminal layer (`rex.session.new_layer`).
 - `rexipe_add` (`Plugins: Install...`) and `rexipe_update` (`Plugins: Update All`) are registered when `plugins.toml` is writable, and automatically hidden when `plugins.toml` is a symlink or read-only file (such as Nix Home Manager).
 

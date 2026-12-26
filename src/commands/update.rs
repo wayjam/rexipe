@@ -1,8 +1,8 @@
 use super::paths::{
     check_plugin_rex_api, load_lockfile, load_user_config, resolve_effective_plugin_root,
-    resolve_plugin_root, run_git_tasks_parallel, skipped_plugin_ids, RuntimePaths,
-    MAX_PARALLEL_GIT_WORKERS,
+    resolve_plugin_root, skipped_plugin_ids, RuntimePaths,
 };
+use super::sync::{run_git_tasks_with_sink, short_rev, with_stage};
 use super::transaction::{
     collect_active_specs, commit_generation_and_reload, merge_transitive_deps, Discovery,
     GenerationBackup,
@@ -14,6 +14,7 @@ use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
 use crate::model::config::{TargetOs, UserPluginSpec};
 use crate::model::lockfile::LockedPlugin;
 use crate::model::source::PluginId;
+use crate::progress::{NoopSink, ProgressSink};
 use crate::release::ensure_release_asset;
 use crate::rex_api::detect_rex_api_revision;
 use serde::Serialize;
@@ -44,9 +45,18 @@ pub fn cmd_update(
     target_id: Option<&str>,
     no_reload: bool,
 ) -> Result<UpdateReport, RexipeError> {
+    let mut sink = NoopSink;
+    cmd_update_with_sink(paths, target_id, no_reload, &mut sink)
+}
+
+pub fn cmd_update_with_sink(
+    paths: &RuntimePaths,
+    target_id: Option<&str>,
+    no_reload: bool,
+    sink: &mut dyn ProgressSink,
+) -> Result<UpdateReport, RexipeError> {
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    let mut backup = GenerationBackup::default();
-    update(paths, target_id, no_reload, &mut backup).map_err(|err| backup.rollback(err))
+    GenerationBackup::run(|backup| update(paths, target_id, no_reload, backup, sink))
 }
 
 fn update(
@@ -54,6 +64,7 @@ fn update(
     target_id: Option<&str>,
     no_reload: bool,
     backup: &mut GenerationBackup,
+    sink: &mut dyn ProgressSink,
 ) -> Result<UpdateReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
     let filter_id = match target_id {
@@ -107,7 +118,7 @@ fn update(
             break;
         }
 
-        let mut fetch_tasks: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut fetch_tasks: Vec<(PluginId, String, PathBuf, bool)> = Vec::new();
         for (id, spec) in &wave {
             let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
             if is_dev || spec.source.is_local() {
@@ -126,28 +137,17 @@ fn update(
                 let url = spec.source.clone_url().ok_or_else(|| {
                     RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
                 })?;
-                fetch_tasks.push((url, repo_dir, false));
+                fetch_tasks.push((id.clone(), url, repo_dir, false));
             } else if is_target && !spec.pin {
-                fetch_tasks.push((String::new(), repo_dir, true));
+                fetch_tasks.push((id.clone(), String::new(), repo_dir, true));
             } else if let Some(entry) = lockfile.find(id) {
                 let head = GitRunner::rev_parse_head(&repo_dir)?;
                 if head != entry.rev {
-                    fetch_tasks.push((String::new(), repo_dir, true));
+                    fetch_tasks.push((id.clone(), String::new(), repo_dir, true));
                 }
             }
         }
-        run_git_tasks_parallel(
-            fetch_tasks,
-            MAX_PARALLEL_GIT_WORKERS,
-            |(url, repo_dir, is_fetch)| {
-                if is_fetch {
-                    GitRunner::fetch(&repo_dir)?;
-                } else {
-                    GitRunner::clone(&url, &repo_dir)?;
-                }
-                Ok(())
-            },
-        )?;
+        run_git_tasks_with_sink(fetch_tasks, sink)?;
 
         let mut next_discovered: Vec<(PluginId, UserPluginSpec)> = Vec::new();
         for (id, spec) in wave {
@@ -162,16 +162,34 @@ fn update(
             let is_local = is_dev || spec.source.is_local();
 
             let (resolved, resolved_ver_label) = if is_local {
-                let resolved = registry.resolve(
-                    &id,
-                    &spec,
-                    &effective_root,
-                    &plugin_data_dir,
-                    &config_dir,
-                )?;
-                check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
+                let resolved = with_stage(sink, id.as_str(), "verify", || {
+                    let resolved = registry.resolve(
+                        &id,
+                        &spec,
+                        &effective_root,
+                        &plugin_data_dir,
+                        &config_dir,
+                    )?;
+                    check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
+                    let detail = if is_dev {
+                        "dev override".to_string()
+                    } else {
+                        "local source".to_string()
+                    };
+                    Ok((resolved, detail))
+                })?;
                 if let Some(asset) = &resolved.release_asset {
-                    ensure_release_asset(&id, asset)?;
+                    with_stage(sink, id.as_str(), "release", || {
+                        let downloaded = ensure_release_asset(&id, asset)?;
+                        Ok((
+                            (),
+                            if downloaded {
+                                format!("downloaded {}", asset.dest.display())
+                            } else {
+                                format!("verified {}", asset.dest.display())
+                            },
+                        ))
+                    })?;
                 }
                 (resolved, String::new())
             } else {
@@ -182,46 +200,76 @@ fn update(
                     }
                     let locked_entry = lockfile.find(&id).cloned();
                     let label = if let Some(entry) = &locked_entry {
-                        backup.checkout(&repo_dir, &entry.rev)?;
+                        with_stage(sink, id.as_str(), "checkout", || {
+                            backup.checkout(&repo_dir, &entry.rev)?;
+                            Ok(((), format!("rev {}", short_rev(&entry.rev))))
+                        })?;
                         entry.resolved_version.clone()
                     } else {
-                        let (target_ref, label) =
-                            GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-                        backup.checkout(&repo_dir, &target_ref)?;
+                        let (_, label) = with_stage(sink, id.as_str(), "checkout", || {
+                            let (target_ref, label) =
+                                GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                            backup.checkout(&repo_dir, &target_ref)?;
+                            Ok((
+                                (target_ref.clone(), label.clone()),
+                                format!("{label} ({})", short_rev(&target_ref)),
+                            ))
+                        })?;
                         label
                     };
 
                     let root = resolve_plugin_root(paths, &id, &spec);
-                    let mut resolved =
-                        registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
-                    check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
-                    let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                    if let Some(entry) = &locked_entry {
-                        resolved.ready = entry.is_ready(&build_hash);
-                    } else {
-                        let rev = GitRunner::rev_parse_head(&repo_dir)?;
-                        let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
-                        let new_entry = LockedPlugin {
-                            id: id.clone(),
-                            source: spec.source.clone(),
-                            subdir: spec.source.subdir().unwrap_or("").to_string(),
-                            adapter: resolved.adapter,
-                            resolved_version: label.clone(),
-                            rev: rev.clone(),
-                            tree_hash,
-                            build_cmd_hash: build_hash.clone(),
-                            built_rev: if build_hash.is_empty() {
-                                rev
-                            } else {
-                                String::new()
-                            },
-                            release_assets: resolved.release_asset_hashes.clone(),
-                        };
-                        resolved.ready = new_entry.is_ready(&build_hash);
-                        lockfile.upsert(new_entry);
-                    }
+                    let resolved = with_stage(sink, id.as_str(), "verify", || {
+                        let mut resolved =
+                            registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
+                        check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
+                        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                        let detail;
+                        if let Some(entry) = &locked_entry {
+                            resolved.ready = entry.is_ready(&build_hash);
+                            detail = format!(
+                                "rev {} tree {}",
+                                short_rev(&entry.rev),
+                                short_rev(&entry.tree_hash)
+                            );
+                        } else {
+                            let rev = GitRunner::rev_parse_head(&repo_dir)?;
+                            let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
+                            let new_entry = LockedPlugin {
+                                id: id.clone(),
+                                source: spec.source.clone(),
+                                subdir: spec.source.subdir().unwrap_or("").to_string(),
+                                adapter: resolved.adapter,
+                                resolved_version: label.clone(),
+                                rev: rev.clone(),
+                                tree_hash: tree_hash.clone(),
+                                build_cmd_hash: build_hash.clone(),
+                                built_rev: if build_hash.is_empty() {
+                                    rev.clone()
+                                } else {
+                                    String::new()
+                                },
+                                release_assets: resolved.release_asset_hashes.clone(),
+                            };
+                            resolved.ready = new_entry.is_ready(&build_hash);
+                            lockfile.upsert(new_entry);
+                            detail =
+                                format!("rev {} tree {}", short_rev(&rev), short_rev(&tree_hash));
+                        }
+                        Ok((resolved, detail))
+                    })?;
                     if let Some(asset) = &resolved.release_asset {
-                        ensure_release_asset(&id, asset)?;
+                        with_stage(sink, id.as_str(), "release", || {
+                            let downloaded = ensure_release_asset(&id, asset)?;
+                            Ok((
+                                (),
+                                if downloaded {
+                                    format!("downloaded {}", asset.dest.display())
+                                } else {
+                                    format!("verified {}", asset.dest.display())
+                                },
+                            ))
+                        })?;
                     }
                     (resolved, label)
                 } else {
@@ -231,64 +279,94 @@ fn update(
                         .map(|e| e.rev.clone())
                         .unwrap_or_default();
 
-                    let (target_ref, resolved_version) =
-                        GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-                    backup.checkout(&repo_dir, &target_ref)?;
+                    let resolved_version = with_stage(sink, id.as_str(), "checkout", || {
+                        let (target_ref, resolved_version) =
+                            GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                        backup.checkout(&repo_dir, &target_ref)?;
+                        Ok((
+                            resolved_version.clone(),
+                            format!("{resolved_version} ({})", short_rev(&target_ref)),
+                        ))
+                    })?;
 
-                    let new_rev = GitRunner::rev_parse_head(&repo_dir)?;
                     let root = resolve_plugin_root(paths, &id, &spec);
-                    let mut resolved =
-                        registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
-                    check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
-                    if let Some(asset) = &resolved.release_asset {
-                        ensure_release_asset(&id, asset)?;
-                    }
-                    let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                    let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
+                    let (resolved, update_entry) = with_stage(sink, id.as_str(), "verify", || {
+                        let new_rev = GitRunner::rev_parse_head(&repo_dir)?;
+                        let mut resolved =
+                            registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
+                        check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
+                        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                        let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
 
-                    let built_rev = if build_hash.is_empty() {
-                        new_rev.clone()
-                    } else if let Some(prev) = &old_entry {
-                        if prev.rev == new_rev
-                            && prev.build_cmd_hash == build_hash
-                            && prev.built_rev == new_rev
-                        {
+                        let built_rev = if build_hash.is_empty() {
                             new_rev.clone()
+                        } else if let Some(prev) = &old_entry {
+                            if prev.rev == new_rev
+                                && prev.build_cmd_hash == build_hash
+                                && prev.built_rev == new_rev
+                            {
+                                new_rev.clone()
+                            } else {
+                                String::new()
+                            }
                         } else {
                             String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
+                        };
 
-                    let new_entry = LockedPlugin {
-                        id: id.clone(),
-                        source: spec.source.clone(),
-                        subdir: spec.source.subdir().unwrap_or("").to_string(),
-                        adapter: resolved.adapter,
-                        resolved_version: resolved_version.clone(),
-                        rev: new_rev.clone(),
-                        tree_hash,
-                        build_cmd_hash: build_hash.clone(),
-                        built_rev,
-                        release_assets: resolved.release_asset_hashes.clone(),
-                    };
+                        let new_entry = LockedPlugin {
+                            id: id.clone(),
+                            source: spec.source.clone(),
+                            subdir: spec.source.subdir().unwrap_or("").to_string(),
+                            adapter: resolved.adapter,
+                            resolved_version: resolved_version.clone(),
+                            rev: new_rev.clone(),
+                            tree_hash: tree_hash.clone(),
+                            build_cmd_hash: build_hash.clone(),
+                            built_rev,
+                            release_assets: resolved.release_asset_hashes.clone(),
+                        };
 
-                    let needs_build = new_entry.needs_build(&build_hash);
-                    resolved.ready = !needs_build;
-                    let commits = GitRunner::commit_summary(&repo_dir, &old_rev, &new_rev);
-                    let changed = old_rev != new_rev;
+                        let needs_build = new_entry.needs_build(&build_hash);
+                        resolved.ready = !needs_build;
+                        let commits = GitRunner::commit_summary(&repo_dir, &old_rev, &new_rev);
+                        let changed = old_rev != new_rev;
+                        let detail = if changed {
+                            format!(
+                                "rev {} -> {} tree {}",
+                                short_rev(&old_rev),
+                                short_rev(&new_rev),
+                                short_rev(&tree_hash)
+                            )
+                        } else {
+                            format!("rev {} unchanged", short_rev(&new_rev))
+                        };
 
-                    lockfile.upsert(new_entry);
-                    updated.push(UpdateEntry {
-                        id: id.to_string(),
-                        old_rev,
-                        new_rev,
-                        resolved_version: resolved_version.clone(),
-                        changed,
-                        commits,
-                        needs_build,
-                    });
+                        lockfile.upsert(new_entry);
+                        let entry = UpdateEntry {
+                            id: id.to_string(),
+                            old_rev,
+                            new_rev,
+                            resolved_version: resolved_version.clone(),
+                            changed,
+                            commits,
+                            needs_build,
+                        };
+                        Ok(((resolved, entry), detail))
+                    })?;
+                    if let Some(asset) = &resolved.release_asset {
+                        with_stage(sink, id.as_str(), "release", || {
+                            let downloaded = ensure_release_asset(&id, asset)?;
+                            Ok((
+                                (),
+                                if downloaded {
+                                    format!("downloaded {}", asset.dest.display())
+                                } else {
+                                    format!("verified {}", asset.dest.display())
+                                },
+                            ))
+                        })?;
+                    }
+                    updated.push(update_entry);
                     (resolved, resolved_version)
                 }
             };
@@ -345,12 +423,21 @@ pub struct OutdatedEntry {
 }
 
 pub fn cmd_outdated(paths: &RuntimePaths) -> Result<Vec<OutdatedEntry>, RexipeError> {
+    let mut sink = NoopSink;
+    cmd_outdated_with_sink(paths, &mut sink)
+}
+
+pub fn cmd_outdated_with_sink(
+    paths: &RuntimePaths,
+    sink: &mut dyn ProgressSink,
+) -> Result<Vec<OutdatedEntry>, RexipeError> {
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
     let cfg = load_user_config(&paths.config_path)?;
     let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
     let current_os = TargetOs::current();
     let active_specs = collect_active_specs(paths, &cfg, current_os, Discovery::BestEffort)?;
 
-    let mut fetch_repos: Vec<PathBuf> = Vec::new();
+    let mut fetch_repos: Vec<(PluginId, String, PathBuf, bool)> = Vec::new();
     for (id, (spec, _)) in &active_specs {
         if !spec.enabled || !spec.applies_to_os(current_os) {
             continue;
@@ -361,13 +448,10 @@ pub fn cmd_outdated(paths: &RuntimePaths) -> Result<Vec<OutdatedEntry>, RexipeEr
         }
         let repo_dir = paths.store_dir().join(id.as_str());
         if repo_dir.is_dir() {
-            fetch_repos.push(repo_dir);
+            fetch_repos.push((id.clone(), String::new(), repo_dir, true));
         }
     }
-    run_git_tasks_parallel(fetch_repos, MAX_PARALLEL_GIT_WORKERS, |repo_dir| {
-        GitRunner::fetch(&repo_dir)?;
-        Ok(())
-    })?;
+    run_git_tasks_with_sink(fetch_repos, sink)?;
 
     let mut results = Vec::new();
     for (id, (spec, is_transitive)) in &active_specs {
@@ -375,78 +459,96 @@ pub fn cmd_outdated(paths: &RuntimePaths) -> Result<Vec<OutdatedEntry>, RexipeEr
             continue;
         }
         let (_, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
-        if is_dev || spec.source.is_local() {
-            results.push(OutdatedEntry {
-                id: id.to_string(),
-                source: spec.source.canonical_string(),
-                current_version: None,
-                current_rev: None,
-                latest_version: None,
-                latest_rev: None,
-                outdated: false,
-                pinned: spec.pin,
-                dev: is_dev,
-                transitive: *is_transitive,
-                commits: Vec::new(),
-            });
-            continue;
-        }
+        let entry = with_stage(sink, id.as_str(), "check", || {
+            if is_dev || spec.source.is_local() {
+                let entry = OutdatedEntry {
+                    id: id.to_string(),
+                    source: spec.source.canonical_string(),
+                    current_version: None,
+                    current_rev: None,
+                    latest_version: None,
+                    latest_rev: None,
+                    outdated: false,
+                    pinned: spec.pin,
+                    dev: is_dev,
+                    transitive: *is_transitive,
+                    commits: Vec::new(),
+                };
+                let detail = if is_dev {
+                    "dev override".to_string()
+                } else {
+                    "local source".to_string()
+                };
+                return Ok((entry, detail));
+            }
 
-        let repo_dir = paths.store_dir().join(id.as_str());
-        let locked = lock.find(id);
-        let current_version = locked
-            .map(|e| e.resolved_version.clone())
-            .filter(|v| !v.is_empty());
-        let current_rev = locked
-            .map(|e| e.rev.clone())
-            .or_else(|| {
+            let repo_dir = paths.store_dir().join(id.as_str());
+            let locked = lock.find(id);
+            let current_version = locked
+                .map(|e| e.resolved_version.clone())
+                .filter(|v| !v.is_empty());
+            let current_rev = locked.map(|e| e.rev.clone()).or_else(|| {
                 repo_dir
                     .is_dir()
                     .then(|| GitRunner::rev_parse_head(&repo_dir).ok())
                     .flatten()
             });
 
-        if !repo_dir.is_dir() {
-            results.push(OutdatedEntry {
+            if !repo_dir.is_dir() {
+                let entry = OutdatedEntry {
+                    id: id.to_string(),
+                    source: spec.source.canonical_string(),
+                    current_version,
+                    current_rev,
+                    latest_version: None,
+                    latest_rev: None,
+                    outdated: false,
+                    pinned: spec.pin,
+                    dev: false,
+                    transitive: *is_transitive,
+                    commits: Vec::new(),
+                };
+                return Ok((entry, "checkout missing".to_string()));
+            }
+
+            let (target_ref, latest_version) =
+                GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+            let latest_rev = GitRunner::rev_parse(&repo_dir, &target_ref)?;
+            let outdated = current_rev.as_deref() != Some(latest_rev.as_str());
+            let commits = match current_rev.as_deref() {
+                Some(cur) if cur != latest_rev => {
+                    GitRunner::commit_summary(&repo_dir, cur, &latest_rev)
+                }
+                _ => Vec::new(),
+            };
+            let detail = if outdated {
+                format!(
+                    "outdated: {} -> {}",
+                    current_rev.as_deref().map(short_rev).unwrap_or("unlocked"),
+                    short_rev(&latest_rev)
+                )
+            } else if spec.pin {
+                format!("pinned at {}", short_rev(&latest_rev))
+            } else {
+                format!("up to date at {}", short_rev(&latest_rev))
+            };
+
+            let entry = OutdatedEntry {
                 id: id.to_string(),
                 source: spec.source.canonical_string(),
                 current_version,
                 current_rev,
-                latest_version: None,
-                latest_rev: None,
-                outdated: false,
+                latest_version: Some(latest_version),
+                latest_rev: Some(latest_rev),
+                outdated,
                 pinned: spec.pin,
                 dev: false,
                 transitive: *is_transitive,
-                commits: Vec::new(),
-            });
-            continue;
-        }
-
-        let (target_ref, latest_version) =
-            GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-        let latest_rev = GitRunner::rev_parse(&repo_dir, &target_ref)?;
-        let outdated = current_rev.as_deref() != Some(latest_rev.as_str());
-        let commits = match current_rev.as_deref() {
-            Some(cur) if cur != latest_rev => {
-                GitRunner::commit_summary(&repo_dir, cur, &latest_rev)
-            }
-            _ => Vec::new(),
-        };
-
-        results.push(OutdatedEntry {
-            id: id.to_string(),
-            source: spec.source.canonical_string(),
-            current_version,
-            current_rev,
-            latest_version: Some(latest_version),
-            latest_rev: Some(latest_rev),
-            outdated,
-            pinned: spec.pin,
-            dev: false,
-            transitive: *is_transitive,
-            commits,
-        });
+                commits,
+            };
+            Ok((entry, detail))
+        })?;
+        results.push(entry);
     }
 
     Ok(results)

@@ -338,6 +338,16 @@ local function register(manifest)
   package.loaded.rexipe = api
 end
 
+local function declare_module(name, script, settings)
+  local dir, module = script:match("^(.*)[/\\]([^./\\]+)%.lua$")
+  if not dir or dir:find("[;?]") then error("invalid Rex Lua module path: " .. script) end
+  local old = package.path
+  package.path = dir .. "/?.lua;" .. old
+  local ok, err = pcall(function() rex.plugin{ name = name, module = module, settings = settings } end)
+  package.path = old
+  if not ok then error(err) end
+end
+
 local function load_single_plugin(record)
   local plugin = record.plugin
   add_lua_paths(plugin.lua_paths, record.paths)
@@ -389,14 +399,10 @@ local function load_single_plugin(record)
       end
       rex.plugin(bp_spec)
     elseif block.kind == "lua" and block.enabled ~= false then
-      if type(rex) ~= "table" or type(rex.block_type) ~= "function" then
-        log("warn", "plugin '" .. plugin.id .. "' skipped Lua block '" .. tostring(block.name) .. "': rex.block_type requires Rex 1.1+")
+      if not record.lua_blocks then
+        log("warn", "plugin '" .. plugin.id .. "' skipped Lua block '" .. block.name .. "': requires Rex API 69+")
       else
-        local chunk, load_err = loadfile(block.script)
-        if not chunk then
-          error("failed to load Lua block '" .. tostring(block.script) .. "': " .. tostring(load_err))
-        end
-        chunk(ctx, opts)
+        declare_module(block.name, block.script, nil)
       end
     end
   end
@@ -464,6 +470,7 @@ function M.load(manifest_path, load_opts)
   for _, plugin in ipairs(manifest.plugins) do
     local record = runtime.records[plugin.id]
     record.rex_bin = manifest.runtime and manifest.runtime.rex_bin
+    record.lua_blocks = manifest.runtime and manifest.runtime.lua_blocks
     initialize(record)
     if record.state ~= "loaded" then
       all_ok = false
@@ -475,9 +482,17 @@ function M.load(manifest_path, load_opts)
     end
   end
 
-  if type(manifest.runtime) == "table" and manifest.runtime.ui_actions ~= false then
+  local meta = manifest.runtime
+  if meta and meta.lua_blocks and rex and rex.plugin then
+    local ok, err = pcall(declare_module, "com.rexipe", meta.data_dir .. "/rexipe_manager.lua", {
+      rexipe_bin = meta.rexipe_bin, config_path = meta.config_path,
+      lockfile_path = meta.lockfile_path, data_dir = meta.data_dir,
+    })
+    if not ok then log_error(err) end
+  end
+  if meta and meta.ui_actions ~= false then
     if type(rex) == "table" and type(rex.action) == "function" then
-      local ui_path = script_dir() .. "/ui.lua"
+      local ui_path = meta.data_dir .. "/ui.lua"
       local ui_ok, ui_mod = pcall(dofile, ui_path)
       if not ui_ok then
         local msg = "failed to load ui.lua '" .. tostring(ui_path) .. "': " .. tostring(ui_mod)

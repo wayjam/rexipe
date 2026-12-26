@@ -205,6 +205,15 @@ impl PluginAdapter for NativeAdapter {
                         &format!("blocks[{idx}].script"),
                         id,
                     )?;
+                    if !script.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".lua"))
+                        .is_some_and(|stem| !stem.is_empty() && !stem.contains(['.', '\\']))
+                        || script.to_string_lossy().contains([';', '?'])
+                    {
+                        return Err(AdapterError::ResolutionFailed {
+                            id: id.clone(), adapter: AdapterKind::Native, root: root.to_path_buf(),
+                            reason: format!("blocks[{idx}].script must resolve to a Rex module file such as blocks/panel.lua"),
+                        });
+                    }
                     BlockRuntime::Lua { script }
                 }
                 BlockKind::Binary => {

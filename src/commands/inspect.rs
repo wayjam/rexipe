@@ -1,11 +1,11 @@
 use super::paths::{
-    bin_in_path, check_plugin_rex_api, load_lockfile, load_user_config,
+    bin_in_path, check_plugin_rex_api, is_config_readonly, load_lockfile, load_user_config,
     resolve_effective_plugin_root, skipped_plugin_ids, RuntimePaths,
 };
 use super::transaction::{collect_active_specs, Discovery};
 use crate::adapter::AdapterRegistry;
 use crate::deps::sort_resolved_plugins;
-use crate::error::RexipeError;
+use crate::error::{CleanupFailure, PostCommitFailure, RexipeError};
 use crate::fs_util::{write_file_atomic, ProcessLock};
 use crate::git::compute_build_cmd_hash;
 use crate::model::config::TargetOs;
@@ -42,7 +42,8 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
     let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
     let registry = AdapterRegistry::default();
     let config_dir = paths.config_dir();
-    let active_specs = collect_active_specs(paths, &cfg, TargetOs::current(), Discovery::BestEffort)?;
+    let active_specs =
+        collect_active_specs(paths, &cfg, TargetOs::current(), Discovery::BestEffort)?;
 
     let mut items = Vec::new();
     for (id, (spec, is_transitive)) in &active_specs {
@@ -61,13 +62,9 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
         let mut deps: Vec<String> = spec.deps.iter().map(ToString::to_string).collect();
 
         if installed {
-            if let Ok(resolved) = registry.resolve(
-                id,
-                spec,
-                &root,
-                &paths.plugin_data_dir(id),
-                &config_dir,
-            ) {
+            if let Ok(resolved) =
+                registry.resolve(id, spec, &root, &paths.plugin_data_dir(id), &config_dir)
+            {
                 adapter = Some(resolved.adapter.as_str().to_string());
                 deps = resolved.deps.iter().map(ToString::to_string).collect();
                 blocks = resolved
@@ -79,8 +76,8 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
                 if !is_dev && !spec.source.is_local() {
                     build_cmd = resolved.build_cmd.clone();
                     let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                    needs_build = locked
-                        .map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
+                    needs_build =
+                        locked.map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
                 }
             }
         }
@@ -168,78 +165,83 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                         issues.push(format!("plugin '{id}' not installed at {}", root.display()));
                         continue;
                     }
-                    if let Ok(resolved) =
-                        registry.resolve(id, spec, &root, &paths.plugin_data_dir(id), &config_dir)
+                    match registry.resolve(id, spec, &root, &paths.plugin_data_dir(id), &config_dir)
                     {
-                        for bin in &resolved.required_bins {
-                            if !bin_in_path(bin) {
-                                missing_bins.insert(bin.clone());
+                        Err(err) => issues.push(err.to_string()),
+                        Ok(resolved) => {
+                            for bin in &resolved.required_bins {
+                                if !bin_in_path(bin) {
+                                    missing_bins.insert(bin.clone());
+                                }
                             }
-                        }
 
-                        if let Err(err) =
-                            check_plugin_rex_api(id, resolved.rex_api.as_deref(), rex_api_revision)
-                        {
-                            issues.push(err.to_string());
-                        }
+                            if let Err(err) = check_plugin_rex_api(
+                                id,
+                                resolved.rex_api.as_deref(),
+                                rex_api_revision,
+                            ) {
+                                issues.push(err.to_string());
+                            }
 
-                        if !is_dev && !spec.source.is_local() {
-                            let build_hash =
-                                compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                            let needs_build = lock
-                                .find(id)
-                                .map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
-                            if needs_build {
-                                issues.push(format!(
+                            if !is_dev && !spec.source.is_local() {
+                                let build_hash =
+                                    compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                                let needs_build = lock
+                                    .find(id)
+                                    .map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
+                                if needs_build {
+                                    issues.push(format!(
                                     "plugin '{id}' requires build: run 'rexipe build {id} --yes'"
                                 ));
+                                }
                             }
-                        }
 
-                        if let Some(asset) = &resolved.release_asset {
-                            if !asset.dest.is_file() {
-                                issues.push(format!(
+                            if let Some(asset) = &resolved.release_asset {
+                                if !asset.dest.is_file() {
+                                    issues.push(format!(
                                     "plugin '{id}' release asset missing at {}; run 'rexipe sync'",
                                     asset.dest.display()
                                 ));
-                            }
-                        }
-                        if !is_dev && !spec.source.is_local() {
-                            if let Some(entry) = lock.find(id) {
-                                if !resolved.release_asset_hashes.is_empty()
-                                    && entry.release_assets != resolved.release_asset_hashes
-                                {
-                                    issues.push(format!(
-                                        "plugin '{id}' release_assets lockfile drift; run 'rexipe sync'"
-                                    ));
                                 }
                             }
-                        }
-
-                        let package_json_path = root.join("package.json");
-                        if package_json_path.is_file() {
-                            if !bin_in_path("node") {
-                                missing_bins.insert("node".to_string());
-                            }
-                            if let Ok(raw) = fs::read_to_string(&package_json_path) {
-                                if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw) {
-                                    let has_deps = pkg
-                                        .get("dependencies")
-                                        .and_then(|d| d.as_object())
-                                        .is_some_and(|m| !m.is_empty());
-                                    if has_deps
-                                        && !root.join("node_modules").is_dir()
-                                        && resolved.build_cmd.is_none()
+                            if !is_dev && !spec.source.is_local() {
+                                if let Some(entry) = lock.find(id) {
+                                    if !resolved.release_asset_hashes.is_empty()
+                                        && entry.release_assets != resolved.release_asset_hashes
                                     {
                                         issues.push(format!(
-                                            "plugin '{id}' has package.json dependencies without node_modules; set build = \"npm ci\" in plugins.toml and run 'rexipe build {id} --yes'"
-                                        ));
+                                        "plugin '{id}' release_assets lockfile drift; run 'rexipe sync'"
+                                    ));
                                     }
                                 }
                             }
-                        }
 
-                        resolved_all.push(resolved);
+                            let package_json_path = root.join("package.json");
+                            if package_json_path.is_file() {
+                                if !bin_in_path("node") {
+                                    missing_bins.insert("node".to_string());
+                                }
+                                if let Ok(raw) = fs::read_to_string(&package_json_path) {
+                                    if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw)
+                                    {
+                                        let has_deps = pkg
+                                            .get("dependencies")
+                                            .and_then(|d| d.as_object())
+                                            .is_some_and(|m| !m.is_empty());
+                                        if has_deps
+                                            && !root.join("node_modules").is_dir()
+                                            && resolved.build_cmd.is_none()
+                                        {
+                                            issues.push(format!(
+                                            "plugin '{id}' has package.json dependencies without node_modules; set build = \"npm ci\" in plugins.toml and run 'rexipe build {id} --yes'"
+                                        ));
+                                        }
+                                    }
+                                }
+                            }
+
+                            resolved_all.push(resolved);
+                        }
                     }
                 }
                 let skipped_ids = skipped_plugin_ids(&cfg, current_os);
@@ -302,14 +304,7 @@ pub fn cmd_clean(
             })?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if !declared.contains(name.as_str()) {
-                let path = entry.path();
-                if !dry_run {
-                    fs::remove_dir_all(&path).map_err(|source| RexipeError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
-                }
-                removed_dirs.push(path);
+                removed_dirs.push(entry.path());
             }
         }
     }
@@ -324,11 +319,35 @@ pub fn cmd_clean(
             keep
         });
         if !pruned_lock_entries.is_empty() && !dry_run {
+            if is_config_readonly(&paths.lockfile_path) {
+                return Err(RexipeError::Config(format!(
+                    "{} is read-only or a symlink",
+                    paths.lockfile_path.display()
+                )));
+            }
             let text = lock.to_toml_string().map_err(RexipeError::Runtime)?;
             write_file_atomic(&paths.lockfile_path, &text)?;
         }
     }
 
+    if !dry_run {
+        let mut failures = Vec::new();
+        for path in &removed_dirs {
+            if let Err(err) = fs::remove_dir_all(path) {
+                failures.push(CleanupFailure {
+                    id: path.file_name().unwrap().to_string_lossy().into_owned(),
+                    operation: "remove_checkout".into(),
+                    message: err.to_string(),
+                });
+            }
+        }
+        if !failures.is_empty() {
+            return Err(RexipeError::PostCommit(Box::new(PostCommitFailure {
+                operation: "clean".into(),
+                failures,
+            })));
+        }
+    }
     Ok(CleanReport {
         removed_dirs,
         pruned_lock_entries,

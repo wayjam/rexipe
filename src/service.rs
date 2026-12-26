@@ -26,7 +26,10 @@ pub fn systemd_unit_path(id: &PluginId) -> Result<PathBuf, RexipeError> {
             .ok_or_else(|| RexipeError::Runtime("cannot determine HOME directory".to_string()))?
             .join(".config")
     };
-    Ok(base.join("systemd").join("user").join(systemd_unit_name(id)))
+    Ok(base
+        .join("systemd")
+        .join("user")
+        .join(systemd_unit_name(id)))
 }
 
 pub fn launchd_label(id: &PluginId) -> String {
@@ -168,7 +171,11 @@ pub fn render_launchd_plist(
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
     out.push_str("<plist version=\"1.0\">\n<dict>\n");
-    let _ = writeln!(out, "  <key>Label</key>\n  <string>{}</string>", escape_xml(&label));
+    let _ = writeln!(
+        out,
+        "  <key>Label</key>\n  <string>{}</string>",
+        escape_xml(&label)
+    );
     out.push_str("  <key>ProgramArguments</key>\n  <array>\n");
     for arg in &cmd {
         let _ = writeln!(out, "    <string>{}</string>", escape_xml(arg));
@@ -310,35 +317,50 @@ pub fn enable_service(
 
 pub fn disable_service(id: &PluginId) -> Result<(PathBuf, bool), RexipeError> {
     let unit_path = current_unit_path(id)?;
-    let existed = unit_path.exists();
-    #[cfg(target_os = "macos")]
-    {
-        let target = format!("gui/{}/{}", current_uid(), launchd_label(id));
-        let _ = Command::new("launchctl")
-            .args(["bootout", &target])
-            .output();
+    if !unit_path.try_exists().map_err(|source| RexipeError::Io {
+        path: unit_path.clone(),
+        source,
+    })? {
+        return Ok((unit_path, false));
     }
+    #[cfg(target_os = "macos")]
+    let stop = Command::new("launchctl")
+        .args([
+            "bootout",
+            &format!("gui/{}/{}", current_uid(), launchd_label(id)),
+        ])
+        .output();
+    #[cfg(not(target_os = "macos"))]
+    let stop = Command::new("systemctl")
+        .args(["--user", "disable", "--now", &systemd_unit_name(id)])
+        .output();
+    let out = stop.map_err(|e| RexipeError::Runtime(format!("cannot disable '{id}': {e}")))?;
+    let absent = cfg!(target_os = "macos") && matches!(out.status.code(), Some(3 | 113));
+    if !out.status.success() && !absent {
+        return Err(RexipeError::Runtime(format!(
+            "disable '{id}' failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    fs::remove_file(&unit_path).map_err(|source| RexipeError::Io {
+        path: unit_path.clone(),
+        source,
+    })?;
     #[cfg(not(target_os = "macos"))]
     {
-        let unit = systemd_unit_name(id);
-        let _ = Command::new("systemctl")
-            .args(["--user", "disable", "--now", &unit])
-            .output();
-    }
-
-    if existed {
-        fs::remove_file(&unit_path).map_err(|source| RexipeError::Io {
-            path: unit_path.clone(),
-            source,
-        })?;
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = Command::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .output();
+        let reload = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output()
+            .map_err(|e| RexipeError::Runtime(format!("daemon-reload failed: {e}")))?;
+        if !reload.status.success() {
+            return Err(RexipeError::Runtime(format!(
+                "daemon-reload failed: {}",
+                String::from_utf8_lossy(&reload.stderr).trim()
+            )));
         }
     }
-    Ok((unit_path, existed))
+    Ok((unit_path, true))
 }
 
 pub fn is_service_active(id: &PluginId) -> bool {
@@ -385,8 +407,8 @@ pub fn run_service_foreground(
     for (k, v) in &svc.env {
         child.env(k, v);
     }
-    let status = child.status().map_err(|e| {
-        RexipeError::Runtime(format!("failed to run service '{id}' ({prog}): {e}"))
-    })?;
+    let status = child
+        .status()
+        .map_err(|e| RexipeError::Runtime(format!("failed to run service '{id}' ({prog}): {e}")))?;
     Ok(status.code().unwrap_or(1))
 }

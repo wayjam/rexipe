@@ -66,14 +66,21 @@ local function run_in_layer(argv)
   return open_block_or_layer(layout, "failed to open terminal for rexipe")
 end
 
-local function open_manager_block()
-  local layout = rex.layout.block{
-    flavor = MANAGER_BLOCK_FLAVOR,
-  }
-  return open_block_or_layer(
-    layout,
-    "failed to open " .. MANAGER_BLOCK_FLAVOR .. " block (requires Rex 1.1+)"
-  )
+local function open_manager_block(runtime)
+  if runtime.lua_blocks then
+    local available, creators = pcall(rex.call, "block_creator.list", {})
+    for _, creator in ipairs(available and creators and creators.creators or {}) do
+      for _, item in ipairs(creator.flavors or {}) do
+        if item.flavor == MANAGER_BLOCK_FLAVOR then
+          local layout = rex.layout.block{ flavor = MANAGER_BLOCK_FLAVOR }
+          local ok, res = pcall(open_block_or_layer, layout, "cannot open manager")
+          if ok then return res end
+          log_warn(res)
+        end
+      end
+    end
+  end
+  return run_in_layer(build_argv(runtime, { "list" }))
 end
 
 local function prompt_input(spec)
@@ -153,7 +160,7 @@ function M.register(runtime)
     category = "Plugins",
     keywords = "rexipe plugins manager block list",
     run = function()
-      return open_manager_block()
+      return open_manager_block(runtime)
     end,
   }
 

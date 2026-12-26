@@ -14,12 +14,90 @@ use crate::model::config::{TargetOs, UserPluginSpec};
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::LockedPlugin;
 use crate::model::source::PluginId;
+use crate::progress::{NoopSink, ProgressEvent, ProgressSink};
 use crate::release::ensure_release_asset;
 use crate::rex_api::detect_rex_api_revision;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc;
+
+pub(super) fn short_rev(rev: &str) -> &str {
+    let value = rev.strip_prefix("sha256:").unwrap_or(rev);
+    value.get(..8).unwrap_or(value)
+}
+
+pub(super) fn with_stage<T>(
+    sink: &mut dyn ProgressSink,
+    id: &str,
+    stage: &str,
+    run: impl FnOnce() -> Result<(T, String), RexipeError>,
+) -> Result<T, RexipeError> {
+    sink.emit(ProgressEvent::StageStart {
+        id: id.to_string(),
+        stage: stage.to_string(),
+    });
+    match run() {
+        Ok((value, detail)) => {
+            sink.emit(ProgressEvent::StageDone {
+                id: id.to_string(),
+                stage: stage.to_string(),
+                detail,
+            });
+            Ok(value)
+        }
+        Err(err) => {
+            sink.emit(ProgressEvent::StageDone {
+                id: id.to_string(),
+                stage: stage.to_string(),
+                detail: format!("failed: {err}"),
+            });
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn run_git_tasks_with_sink(
+    tasks: Vec<(PluginId, String, PathBuf, bool)>,
+    sink: &mut dyn ProgressSink,
+) -> Result<(), RexipeError> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let workers = scope.spawn(move || {
+            run_git_tasks_parallel(tasks, MAX_PARALLEL_GIT_WORKERS, |(id, url, repo, fetch)| {
+                let stage = if fetch { "fetch" } else { "clone" };
+                let _ = tx.send(ProgressEvent::StageStart {
+                    id: id.to_string(),
+                    stage: stage.into(),
+                });
+                let result = if fetch {
+                    GitRunner::fetch(&repo)
+                } else {
+                    GitRunner::clone(&url, &repo)
+                };
+                let detail = match &result {
+                    Ok(()) if fetch => "fetched".into(),
+                    Ok(()) => "cloned".into(),
+                    Err(err) => format!("failed: {err}"),
+                };
+                let _ = tx.send(ProgressEvent::StageDone {
+                    id: id.to_string(),
+                    stage: stage.into(),
+                    detail,
+                });
+                result.map_err(Into::into)
+            })
+        });
+        for event in rx {
+            sink.emit(event);
+        }
+        workers.join().expect("git worker panicked")
+    })
+}
 
 #[derive(Debug, Serialize)]
 pub struct SyncPlanItem {
@@ -54,15 +132,31 @@ pub fn cmd_sync_with_options(
     no_reload: bool,
     dry_run: bool,
 ) -> Result<SyncReport, RexipeError> {
-    if dry_run {
-        return sync_dry_run(paths, locked);
-    }
-    let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    let mut backup = GenerationBackup::default();
-    sync_inner(paths, locked, no_reload, &[], &mut backup).map_err(|err| backup.rollback(err))
+    let mut sink = NoopSink;
+    cmd_sync_with_sink(paths, locked, no_reload, dry_run, &mut sink)
 }
 
-fn sync_dry_run(paths: &RuntimePaths, locked: bool) -> Result<SyncReport, RexipeError> {
+pub fn cmd_sync_with_sink(
+    paths: &RuntimePaths,
+    locked: bool,
+    no_reload: bool,
+    dry_run: bool,
+    sink: &mut dyn ProgressSink,
+) -> Result<SyncReport, RexipeError> {
+    if dry_run {
+        return sync_dry_run(paths, locked, sink);
+    }
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
+    GenerationBackup::run(|backup| {
+        sync_inner_with_sink(paths, locked, no_reload, &[], backup, sink)
+    })
+}
+
+fn sync_dry_run(
+    paths: &RuntimePaths,
+    locked: bool,
+    sink: &mut dyn ProgressSink,
+) -> Result<SyncReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
     let existing_lock = load_lockfile(&paths.lockfile_path)?;
     if locked && existing_lock.is_none() {
@@ -112,16 +206,122 @@ fn sync_dry_run(paths: &RuntimePaths, locked: bool) -> Result<SyncReport, Rexipe
 
         let mut next_discovered = Vec::new();
         for (id, spec) in wave {
-            let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, &id, &spec)?;
-            let is_local = is_dev || spec.source.is_local();
-            if is_local {
-                if !effective_root.is_dir() {
-                    let kind = if is_dev { "dev override" } else { "local" };
-                    return Err(RexipeError::Config(format!(
-                        "{kind} plugin '{id}' directory does not exist: {}",
-                        effective_root.display()
+            with_stage(sink, id.as_str(), "plan", || {
+                let (effective_root, is_dev) =
+                    resolve_effective_plugin_root(paths, &cfg, &id, &spec)?;
+                let is_local = is_dev || spec.source.is_local();
+                if is_local {
+                    if !effective_root.is_dir() {
+                        let kind = if is_dev { "dev override" } else { "local" };
+                        return Err(RexipeError::Config(format!(
+                            "{kind} plugin '{id}' directory does not exist: {}",
+                            effective_root.display()
+                        )));
+                    }
+                    let resolved = registry.resolve(
+                        &id,
+                        &spec,
+                        &effective_root,
+                        &paths.plugin_data_dir(&id),
+                        &config_dir,
+                    )?;
+                    check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
+                    let mut actions = Vec::new();
+                    if let Some(asset) = &resolved.release_asset {
+                        if !asset.dest.is_file() {
+                            actions.push(format!("download asset {}", asset.dest.display()));
+                        }
+                    }
+                    let item = SyncPlanItem {
+                        id: id.to_string(),
+                        action: if actions.is_empty() {
+                            "up_to_date".to_string()
+                        } else {
+                            "download_asset".to_string()
+                        },
+                        detail: if actions.is_empty() {
+                            if is_dev { "dev" } else { "local" }.to_string()
+                        } else {
+                            actions.join(", ")
+                        },
+                    };
+                    let detail = format!("{}: {}", item.action, item.detail);
+                    planned.push(item);
+                    resolved_versions.insert(id.clone(), String::new());
+                    merge_transitive_deps(
+                        &id,
+                        &resolved.transitive_deps,
+                        &mut effective_specs,
+                        &mut next_discovered,
+                        &resolved_versions,
+                    )?;
+                    processed.insert(id.clone());
+                    synced.push(id.to_string());
+                    return Ok(((), detail));
+                }
+
+                let repo_dir = paths.store_dir().join(id.as_str());
+                let locked_entry = lockfile.find(&id);
+                if locked && locked_entry.is_none() {
+                    return Err(RexipeError::Drift(format!(
+                        "plugin '{id}' is missing from {} under --locked mode",
+                        paths.lockfile_path.display()
                     )));
                 }
+                if let Some(entry) = locked_entry {
+                    if entry.source != spec.source {
+                        return Err(RexipeError::Drift(format!(
+                            "plugin '{id}' source changed ({} vs locked {}); run update or lock",
+                            spec.source, entry.source
+                        )));
+                    }
+                }
+
+                if !repo_dir.exists() {
+                    let item = SyncPlanItem {
+                        id: id.to_string(),
+                        action: "clone".to_string(),
+                        detail: match locked_entry {
+                            Some(entry) => {
+                                format!("clone and checkout {}", short_rev(&entry.rev))
+                            }
+                            None => format!("clone {} and lock", spec.source),
+                        },
+                    };
+                    let detail = format!("{}: {}", item.action, item.detail);
+                    planned.push(item);
+                    if let Some(entry) = locked_entry {
+                        resolved_versions.insert(id.clone(), entry.resolved_version.clone());
+                    }
+                    processed.insert(id.clone());
+                    synced.push(id.to_string());
+                    return Ok(((), detail));
+                }
+
+                let head = GitRunner::rev_parse_head(&repo_dir)?;
+                let mut details = Vec::new();
+                let mut action = "up_to_date".to_string();
+                let resolved_label = if let Some(entry) = locked_entry {
+                    if head != entry.rev {
+                        action = "checkout".to_string();
+                        details.push(format!(
+                            "checkout {} -> {}",
+                            short_rev(&head),
+                            short_rev(&entry.rev)
+                        ));
+                    }
+                    entry.resolved_version.clone()
+                } else {
+                    let (target_ref, label) =
+                        GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                    action = "lock".to_string();
+                    details.push(format!(
+                        "resolve {target_ref} ({label}) and write lock entry"
+                    ));
+                    label
+                };
+                resolved_versions.insert(id.clone(), resolved_label);
+
                 let resolved = registry.resolve(
                     &id,
                     &spec,
@@ -130,26 +330,52 @@ fn sync_dry_run(paths: &RuntimePaths, locked: bool) -> Result<SyncReport, Rexipe
                     &config_dir,
                 )?;
                 check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
-                let mut actions = Vec::new();
-                if let Some(asset) = &resolved.release_asset {
-                    if !asset.dest.is_file() {
-                        actions.push(format!("download asset {}", asset.dest.display()));
+                if let Some(entry) = locked_entry {
+                    let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
+                    if locked && entry.tree_hash != tree_hash {
+                        return Err(RexipeError::Drift(format!(
+                            "tree_hash mismatch for plugin '{id}': expected {}, got {tree_hash}",
+                            entry.tree_hash
+                        )));
+                    }
+                    let mut cloned_entry = entry.clone();
+                    let mut dummy_dirty = false;
+                    check_locked_release_assets(
+                        &id,
+                        locked,
+                        &mut cloned_entry,
+                        &resolved.release_asset_hashes,
+                        &mut dummy_dirty,
+                    )?;
+                    let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                    if entry.needs_build(&build_hash) {
+                        if action == "up_to_date" {
+                            action = "needs_build".to_string();
+                        }
+                        details.push("build required before loading".to_string());
                     }
                 }
-                planned.push(SyncPlanItem {
+                if let Some(asset) = &resolved.release_asset {
+                    if !asset.dest.is_file() {
+                        if action == "up_to_date" {
+                            action = "download_asset".to_string();
+                        }
+                        details.push(format!("download asset {}", asset.dest.display()));
+                    }
+                }
+
+                let item = SyncPlanItem {
                     id: id.to_string(),
-                    action: if actions.is_empty() {
-                        "up_to_date".to_string()
+                    action,
+                    detail: if details.is_empty() {
+                        format!("at {}", short_rev(&head))
                     } else {
-                        "download_asset".to_string()
+                        details.join("; ")
                     },
-                    detail: if actions.is_empty() {
-                        if is_dev { "dev" } else { "local" }.to_string()
-                    } else {
-                        actions.join(", ")
-                    },
-                });
-                resolved_versions.insert(id.clone(), String::new());
+                };
+                let detail = format!("{}: {}", item.action, item.detail);
+                planned.push(item);
+
                 merge_transitive_deps(
                     &id,
                     &resolved.transitive_deps,
@@ -159,130 +385,8 @@ fn sync_dry_run(paths: &RuntimePaths, locked: bool) -> Result<SyncReport, Rexipe
                 )?;
                 processed.insert(id.clone());
                 synced.push(id.to_string());
-                continue;
-            }
-
-            let repo_dir = paths.store_dir().join(id.as_str());
-            let locked_entry = lockfile.find(&id);
-            if locked && locked_entry.is_none() {
-                return Err(RexipeError::Drift(format!(
-                    "plugin '{id}' is missing from {} under --locked mode",
-                    paths.lockfile_path.display()
-                )));
-            }
-            if let Some(entry) = locked_entry {
-                if entry.source != spec.source {
-                    return Err(RexipeError::Drift(format!(
-                        "plugin '{id}' source changed ({} vs locked {}); run update or lock",
-                        spec.source, entry.source
-                    )));
-                }
-            }
-
-            if !repo_dir.exists() {
-                planned.push(SyncPlanItem {
-                    id: id.to_string(),
-                    action: "clone".to_string(),
-                    detail: match locked_entry {
-                        Some(entry) => {
-                            format!("clone and checkout {}", &entry.rev[..entry.rev.len().min(8)])
-                        }
-                        None => format!("clone {} and lock", spec.source),
-                    },
-                });
-                if let Some(entry) = locked_entry {
-                    resolved_versions.insert(id.clone(), entry.resolved_version.clone());
-                }
-                processed.insert(id.clone());
-                synced.push(id.to_string());
-                continue;
-            }
-
-            let head = GitRunner::rev_parse_head(&repo_dir)?;
-            let mut details = Vec::new();
-            let mut action = "up_to_date".to_string();
-            let resolved_label = if let Some(entry) = locked_entry {
-                if head != entry.rev {
-                    action = "checkout".to_string();
-                    details.push(format!(
-                        "checkout {} -> {}",
-                        &head[..head.len().min(8)],
-                        &entry.rev[..entry.rev.len().min(8)]
-                    ));
-                }
-                entry.resolved_version.clone()
-            } else {
-                let (target_ref, label) =
-                    GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-                action = "lock".to_string();
-                details.push(format!(
-                    "resolve {target_ref} ({label}) and write lock entry"
-                ));
-                label
-            };
-            resolved_versions.insert(id.clone(), resolved_label);
-
-            let resolved = registry.resolve(
-                &id,
-                &spec,
-                &effective_root,
-                &paths.plugin_data_dir(&id),
-                &config_dir,
-            )?;
-            check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
-            if let Some(entry) = locked_entry {
-                let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
-                if locked && entry.tree_hash != tree_hash {
-                    return Err(RexipeError::Drift(format!(
-                        "tree_hash mismatch for plugin '{id}': expected {}, got {tree_hash}",
-                        entry.tree_hash
-                    )));
-                }
-                let mut cloned_entry = entry.clone();
-                let mut dummy_dirty = false;
-                check_locked_release_assets(
-                    &id,
-                    locked,
-                    &mut cloned_entry,
-                    &resolved.release_asset_hashes,
-                    &mut dummy_dirty,
-                )?;
-                let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                if entry.needs_build(&build_hash) {
-                    if action == "up_to_date" {
-                        action = "needs_build".to_string();
-                    }
-                    details.push("build required before loading".to_string());
-                }
-            }
-            if let Some(asset) = &resolved.release_asset {
-                if !asset.dest.is_file() {
-                    if action == "up_to_date" {
-                        action = "download_asset".to_string();
-                    }
-                    details.push(format!("download asset {}", asset.dest.display()));
-                }
-            }
-
-            planned.push(SyncPlanItem {
-                id: id.to_string(),
-                action,
-                detail: if details.is_empty() {
-                    format!("at {}", &head[..head.len().min(8)])
-                } else {
-                    details.join("; ")
-                },
-            });
-
-            merge_transitive_deps(
-                &id,
-                &resolved.transitive_deps,
-                &mut effective_specs,
-                &mut next_discovered,
-                &resolved_versions,
-            )?;
-            processed.insert(id.clone());
-            synced.push(id.to_string());
+                Ok(((), detail))
+            })?;
         }
 
         for (dep_id, dep_spec) in next_discovered {
@@ -306,6 +410,18 @@ pub(super) fn sync_inner(
     no_reload: bool,
     prune_lock_ids: &[PluginId],
     backup: &mut GenerationBackup,
+) -> Result<SyncReport, RexipeError> {
+    let mut sink = NoopSink;
+    sync_inner_with_sink(paths, locked, no_reload, prune_lock_ids, backup, &mut sink)
+}
+
+fn sync_inner_with_sink(
+    paths: &RuntimePaths,
+    locked: bool,
+    no_reload: bool,
+    prune_lock_ids: &[PluginId],
+    backup: &mut GenerationBackup,
+    sink: &mut dyn ProgressSink,
 ) -> Result<SyncReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
     let existing_lock = load_lockfile(&paths.lockfile_path)?;
@@ -403,18 +519,7 @@ pub(super) fn sync_inner(
             }
         }
 
-        run_git_tasks_parallel(
-            git_tasks,
-            MAX_PARALLEL_GIT_WORKERS,
-            |(_id, url, repo_dir, is_fetch)| {
-                if is_fetch {
-                    GitRunner::fetch(&repo_dir)?;
-                } else {
-                    GitRunner::clone(&url, &repo_dir)?;
-                }
-                Ok(())
-            },
-        )?;
+        run_git_tasks_with_sink(git_tasks, sink)?;
 
         let mut next_discovered: Vec<(PluginId, UserPluginSpec)> = Vec::new();
         for (id, spec) in wave {
@@ -447,73 +552,102 @@ pub(super) fn sync_inner(
                             }
                         }
                     }
-                    backup.checkout(&repo_dir, &entry.rev)?;
+                    with_stage(sink, id.as_str(), "checkout", || {
+                        backup.checkout(&repo_dir, &entry.rev)?;
+                        Ok(((), format!("rev {}", short_rev(&entry.rev))))
+                    })?;
                     resolved_version_label = entry.resolved_version.clone();
                 } else {
-                    let (target_ref, label) =
-                        GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-                    backup.checkout(&repo_dir, &target_ref)?;
+                    let (_, label) = with_stage(sink, id.as_str(), "checkout", || {
+                        let (target_ref, label) =
+                            GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                        backup.checkout(&repo_dir, &target_ref)?;
+                        Ok((
+                            (target_ref.clone(), label.clone()),
+                            format!("{label} ({})", short_rev(&target_ref)),
+                        ))
+                    })?;
                     resolved_version_label = label;
                 }
 
                 effective_root
             };
 
-            let mut resolved =
-                registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
-            check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
-            let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+            let resolved = with_stage(sink, id.as_str(), "verify", || {
+                let mut resolved =
+                    registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
+                check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
+                let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                let detail;
 
-            if !is_local {
-                let repo_dir = paths.store_dir().join(id.as_str());
-                let rev = GitRunner::rev_parse_head(&repo_dir)?;
-                let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
+                if !is_local {
+                    let repo_dir = paths.store_dir().join(id.as_str());
+                    let rev = GitRunner::rev_parse_head(&repo_dir)?;
+                    let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
 
-                if let Some(mut entry) = lockfile.find(&id).cloned() {
-                    if locked && entry.tree_hash != tree_hash {
-                        return Err(RexipeError::Drift(format!(
-                            "tree_hash mismatch for plugin '{id}': expected {}, got {tree_hash}",
-                            entry.tree_hash
-                        )));
-                    }
-                    let mut entry_dirty = false;
-                    check_locked_release_assets(
-                        &id,
-                        locked,
-                        &mut entry,
-                        &resolved.release_asset_hashes,
-                        &mut entry_dirty,
-                    )?;
-                    if entry_dirty {
-                        lockfile.upsert(entry.clone());
+                    if let Some(mut entry) = lockfile.find(&id).cloned() {
+                        if locked && entry.tree_hash != tree_hash {
+                            return Err(RexipeError::Drift(format!(
+                                "tree_hash mismatch for plugin '{id}': expected {}, got {tree_hash}",
+                                entry.tree_hash
+                            )));
+                        }
+                        let mut entry_dirty = false;
+                        check_locked_release_assets(
+                            &id,
+                            locked,
+                            &mut entry,
+                            &resolved.release_asset_hashes,
+                            &mut entry_dirty,
+                        )?;
+                        if entry_dirty {
+                            lockfile.upsert(entry.clone());
+                            lock_dirty = true;
+                        }
+                        resolved.ready = entry.is_ready(&build_hash);
+                    } else {
+                        let new_entry = LockedPlugin {
+                            id: id.clone(),
+                            source: spec.source.clone(),
+                            subdir: spec.source.subdir().unwrap_or("").to_string(),
+                            adapter: resolved.adapter,
+                            resolved_version: resolved_version_label.clone(),
+                            rev: rev.clone(),
+                            tree_hash: tree_hash.clone(),
+                            build_cmd_hash: build_hash.clone(),
+                            built_rev: if build_hash.is_empty() {
+                                rev.clone()
+                            } else {
+                                String::new()
+                            },
+                            release_assets: resolved.release_asset_hashes.clone(),
+                        };
+                        resolved.ready = new_entry.is_ready(&build_hash);
+                        lockfile.upsert(new_entry);
                         lock_dirty = true;
                     }
-                    resolved.ready = entry.is_ready(&build_hash);
+                    detail = format!("rev {} tree {}", short_rev(&rev), short_rev(&tree_hash));
+                } else if is_dev {
+                    detail = "dev override".to_string();
                 } else {
-                    let new_entry = LockedPlugin {
-                        id: id.clone(),
-                        source: spec.source.clone(),
-                        subdir: spec.source.subdir().unwrap_or("").to_string(),
-                        adapter: resolved.adapter,
-                        resolved_version: resolved_version_label.clone(),
-                        rev: rev.clone(),
-                        tree_hash,
-                        build_cmd_hash: build_hash.clone(),
-                        built_rev: if build_hash.is_empty() {
-                            rev
-                        } else {
-                            String::new()
-                        },
-                        release_assets: resolved.release_asset_hashes.clone(),
-                    };
-                    resolved.ready = new_entry.is_ready(&build_hash);
-                    lockfile.upsert(new_entry);
-                    lock_dirty = true;
+                    detail = "local source".to_string();
                 }
-            }
+
+                Ok((resolved, detail))
+            })?;
 
             if let Some(asset) = &resolved.release_asset {
-                ensure_release_asset(&id, asset)?;
+                with_stage(sink, id.as_str(), "release", || {
+                    let downloaded = ensure_release_asset(&id, asset)?;
+                    Ok((
+                        (),
+                        if downloaded {
+                            format!("downloaded {}", asset.dest.display())
+                        } else {
+                            format!("verified {}", asset.dest.display())
+                        },
+                    ))
+                })?;
             }
 
             resolved_versions.insert(id.clone(), resolved_version_label);

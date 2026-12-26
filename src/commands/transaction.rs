@@ -4,11 +4,13 @@ use super::paths::{
 };
 use crate::adapter::AdapterRegistry;
 use crate::deps::sort_resolved_plugins;
-use crate::error::RexipeError;
+use crate::error::{RexipeError, RollbackOutcome, RollbackStatus, RolledBackError};
 use crate::fs_util::{write_file_atomic, ProcessLock};
 use crate::git::GitRunner;
 use crate::manifest_gen::{render_generation, ManifestRuntimeMeta};
-use crate::model::config::{AdapterPreference, PluginFragment, TargetOs, UserConfig, UserPluginSpec};
+use crate::model::config::{
+    AdapterPreference, PluginFragment, TargetOs, UserConfig, UserPluginSpec,
+};
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
 use crate::model::source::{PluginId, VersionSpec};
@@ -20,6 +22,7 @@ use std::process::Command;
 
 const LOADER_LUA: &str = include_str!("../../lua/loader.lua");
 const UI_LUA: &str = include_str!("../../lua/ui.lua");
+const MANAGER_LUA: &str = include_str!("../../lua/rexipe_manager.lua");
 
 fn restore_file(path: &Path, text: Option<&str>) -> Result<(), RexipeError> {
     if let Some(text) = text {
@@ -42,6 +45,13 @@ pub(super) struct GenerationBackup {
 }
 
 impl GenerationBackup {
+    pub(super) fn run<T>(
+        operation: impl FnOnce(&mut Self) -> Result<T, RexipeError>,
+    ) -> Result<T, RexipeError> {
+        let mut backup = Self::default();
+        operation(&mut backup).map_err(|err| backup.rollback(err))
+    }
+
     pub(super) fn checkout(&mut self, repo: &Path, target: &str) -> Result<(), RexipeError> {
         let head = GitRunner::rev_parse_head(repo)?;
         if head != target {
@@ -58,43 +68,63 @@ impl GenerationBackup {
         previous: Option<PathBuf>,
     ) -> Result<(), RexipeError> {
         let old = read_optional(&path)?;
+        let snapshot = previous.is_some();
         if let Some(previous) = previous {
             self.replace(previous, old.as_deref(), None)?;
         }
-        if old.is_some() || text.is_some() {
+        if old.as_deref() != text || snapshot {
             restore_file(&path, text)?;
             self.files.push((path, old));
         }
         Ok(())
     }
 
-    pub(super) fn rollback(self, err: RexipeError) -> RexipeError {
+    fn execute_rollback(self) -> RollbackOutcome {
         let mut errors = Vec::new();
-        let wrote_files = !self.files.is_empty();
+        let mut files_restored = Vec::new();
+        let mut checkouts_restored = Vec::new();
+
         for (path, old) in self.files.into_iter().rev() {
-            if let Err(e) = restore_file(&path, old.as_deref()) {
-                errors.push(e.to_string());
+            match restore_file(&path, old.as_deref()) {
+                Ok(()) => files_restored.push(path),
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
             }
         }
+
         for (repo, head) in self.checkouts.into_iter().rev() {
             if GitRunner::rev_parse_head(&repo).as_ref().ok() != Some(&head) {
-                if let Err(e) = GitRunner::checkout(&repo, &head) {
-                    errors.push(format!("{}: {e}", repo.display()));
+                match GitRunner::checkout(&repo, &head) {
+                    Ok(()) => checkouts_restored.push(repo),
+                    Err(e) => errors.push(format!("{}: {e}", repo.display())),
                 }
             }
         }
-        let outcome = if !errors.is_empty() {
-            format!("rollback failed: {}", errors.join("; "))
-        } else if wrote_files {
-            "rolled back previous generation".to_owned()
+
+        let status = if !errors.is_empty() {
+            RollbackStatus::Incomplete
+        } else if !files_restored.is_empty() || !checkouts_restored.is_empty() {
+            RollbackStatus::Restored
         } else {
-            return err;
+            RollbackStatus::NotNeeded
         };
-        match err {
-            RexipeError::Config(reason) => RexipeError::Config(format!("{reason} ({outcome})")),
-            RexipeError::Drift(reason) => RexipeError::Drift(format!("{reason} ({outcome})")),
-            other => RexipeError::Drift(format!("{other} ({outcome})")),
+
+        RollbackOutcome {
+            status,
+            files_restored,
+            checkouts_restored,
+            errors,
         }
+    }
+
+    fn rollback(self, err: RexipeError) -> RexipeError {
+        let outcome = self.execute_rollback();
+        if outcome.status == RollbackStatus::NotNeeded {
+            return err;
+        }
+        RexipeError::RolledBack(Box::new(RolledBackError {
+            cause: Box::new(err),
+            outcome,
+        }))
     }
 }
 
@@ -108,6 +138,23 @@ pub(super) fn commit_generation_and_reload(
     no_reload: bool,
 ) -> Result<bool, RexipeError> {
     let sorted = sort_resolved_plugins(resolved_plugins, skipped_ids)?;
+    let mut names = BTreeSet::new();
+    let mut flavors = BTreeSet::from(["com.rexipe.manager"]);
+    for block in sorted.iter().filter(|p| p.ready).flat_map(|p| &p.blocks) {
+        if block.name == "com.rexipe" || !names.insert(&block.name) {
+            return Err(RexipeError::Config(format!(
+                "reserved or duplicate Rex plugin name '{}'",
+                block.name
+            )));
+        }
+        if let Some(flavor) = &block.flavor {
+            if !flavors.insert(flavor) {
+                return Err(RexipeError::Config(format!(
+                    "reserved or duplicate block flavor '{flavor}'"
+                )));
+            }
+        }
+    }
     let meta = ManifestRuntimeMeta {
         rexipe_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rexipe")),
         rex_bin: find_bin_in_path("rex").filter(|path| path.is_absolute()),
@@ -115,12 +162,19 @@ pub(super) fn commit_generation_and_reload(
         lockfile_path: paths.lockfile_path.clone(),
         data_dir: paths.data_dir.clone(),
         config_readonly: is_config_readonly(&paths.config_path),
+        lua_blocks: crate::rex_api::detect_rex_api_revision().is_some_and(|rev| rev >= 69),
         ui_actions: cfg.settings.ui_actions,
         strict: cfg.settings.strict,
     };
     let manifest_lua = render_generation(&sorted, Some(&meta), skipped_ids);
     let previous_lock = paths.previous_lockfile_path();
     if let Some(text) = new_lock_text {
+        if is_config_readonly(&paths.lockfile_path) {
+            return Err(RexipeError::Config(format!(
+                "{} is read-only or a symlink",
+                paths.lockfile_path.display()
+            )));
+        }
         backup.replace(paths.lockfile_path.clone(), Some(text), Some(previous_lock))?;
     } else {
         let current_lock = read_optional(&paths.lockfile_path)?;
@@ -133,6 +187,11 @@ pub(super) fn commit_generation_and_reload(
     )?;
     backup.replace(paths.loader_path(), Some(LOADER_LUA), None)?;
     backup.replace(paths.ui_path(), Some(UI_LUA), None)?;
+    backup.replace(
+        paths.data_dir.join("rexipe_manager.lua"),
+        Some(MANAGER_LUA),
+        None,
+    )?;
     if !no_reload && cfg.settings.auto_reload {
         reload_rex_if_present()
     } else {
@@ -171,57 +230,35 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
             paths.lockfile_path.display()
         )));
     }
-    let mut errors = Vec::new();
-    let mut checkouts_restored = Vec::new();
-    if let Err(e) = write_file_atomic(&paths.manifest_path(), &prev_manifest) {
-        errors.push(e.to_string());
-    }
-    if let (Some(text), Some(lock)) = (&prev_lock, lock) {
-        if restore_lock {
-            if let Err(e) = write_file_atomic(&paths.lockfile_path, text) {
-                errors.push(e.to_string());
-            }
-        }
-        for entry in lock.plugin {
-            let repo = paths.store_dir().join(entry.id.as_str());
-            if entry.source.is_local() {
-                continue;
-            }
-            match GitRunner::rev_parse_head(&repo) {
-                Ok(head) if head == entry.rev => continue,
-                Err(e) => errors.push(format!("{}: {e}", repo.display())),
-                Ok(_) => {
-                    if let Err(first) = GitRunner::checkout(&repo, &entry.rev) {
-                        if let Err(e) = GitRunner::fetch(&repo)
-                            .and_then(|_| GitRunner::checkout(&repo, &entry.rev))
-                        {
-                            errors.push(format!("{}: {first}; {e}", repo.display()));
-                            continue;
-                        }
-                    }
-                    checkouts_restored.push(entry.id.to_string());
+    GenerationBackup::run(|backup| {
+        let mut checkouts_restored = Vec::new();
+        if let Some(lock) = lock {
+            for entry in lock.plugin {
+                if entry.source.is_local() {
+                    continue;
                 }
+                let repo = paths.store_dir().join(entry.id.as_str());
+                if GitRunner::rev_parse_head(&repo)? == entry.rev {
+                    continue;
+                }
+                if GitRunner::rev_parse(&repo, &entry.rev).is_err() {
+                    GitRunner::fetch(&repo)?;
+                }
+                backup.checkout(&repo, &entry.rev)?;
+                checkouts_restored.push(entry.id.to_string());
             }
         }
-    }
-    if !errors.is_empty() {
-        return Err(RexipeError::Drift(format!(
-            "rollback failed: {}",
-            errors.join("; ")
-        )));
-    }
-    let lockfile_restored = prev_lock.is_some();
-    let reloaded = if auto_reload {
-        reload_rex_if_present()?
-    } else {
-        false
-    };
-
-    Ok(RollbackReport {
-        manifest_restored: true,
-        lockfile_restored,
-        checkouts_restored,
-        reloaded,
+        if restore_lock {
+            backup.replace(paths.lockfile_path.clone(), prev_lock.as_deref(), None)?;
+        }
+        backup.replace(paths.manifest_path(), Some(&prev_manifest), None)?;
+        let reloaded = auto_reload && reload_rex_if_present()?;
+        Ok(RollbackReport {
+            manifest_restored: true,
+            lockfile_restored: restore_lock,
+            checkouts_restored,
+            reloaded,
+        })
     })
 }
 
@@ -392,13 +429,7 @@ pub(super) fn collect_active_specs(
                     root.display()
                 )));
             }
-            Ok(registry.resolve(
-                &id,
-                spec,
-                &root,
-                &paths.plugin_data_dir(&id),
-                &config_dir,
-            )?)
+            Ok(registry.resolve(&id, spec, &root, &paths.plugin_data_dir(&id), &config_dir)?)
         });
         let resolved = match result {
             Ok(plugin) => plugin,

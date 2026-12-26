@@ -124,13 +124,14 @@ version = "^1.0"
 Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.teardown(ctx)`. The `ctx` table provides `id`, `adapter`, `dir`, `plugin_dir`, `data_dir`, `bin_dir`, `rex`, and `rexipe`. User `config` hooks run via `loadfile` with `(ctx, opts, mod)`. If the file returns a function, the loader calls that function with `(ctx, opts, mod)`.
 
 - `rex_api` constraints (for example `>=24` or `>=24, <60`) are checked against `api: revision N` from `rex version` during `sync`, `update`, and `doctor`.
-- `[[blocks]]` supports both `kind = "binary"` (external process block plugins registered via `rex.plugin{ name, command, env, enabled }` with relative or `$BIN_DIR/` / `$DATA_DIR/` path resolution once built) and `kind = "lua"` (Rex 1.1+ native Lua blocks registered via `rex.block_type(flavor, def)` from `script`, skipped with a warning on Rex 1.0).
+- `[[blocks]]` with `command` declares a binary plugin via `rex.plugin{ name, command, env, enabled }`. Paths may be relative or use `$BIN_DIR/` or `$DATA_DIR/`.
+- `[[blocks]]` with `script` declares a Lua module via `rex.plugin{ name, module }`. Use a `.lua` filename without extra dots. Hyphens are valid. Avoid `;` and `?` in the path because Lua interprets them in `package.path`. The module runs in a separate Rex plugin process and calls `rex.block_type{ name = "com.example.my-panel", title = "Panel", draw = function(self, frame) frame:print(1, 1, "Panel") end }`. Keep the declared `flavor` in sync with that name. The loader skips Lua blocks with a warning if the Rex CLI detected during generation reports an API below 69 or is absent. Block plugin names and declared flavors must be unique across the generation. Rexipe reserves plugin name `com.rexipe` and flavor `com.rexipe.manager`.
 - `[release.assets."<os>-<arch>"]` downloads `https://` or `file://` binaries, verifies SHA-256 before moving into place, and marks them executable.
 - `[dependencies.<id>]` resolves transitive Git dependencies across sync, update, and build waves, rejects conflicting source URLs or incompatible version constraints, locks them, and orders them before dependents in `manifest.lua`.
 - `[optional]` lists optional plugin IDs in `plugins = [...]`. When an optional plugin is enabled and present in the resolved graph, `rexipe` orders it before its consumer and rejects cycles formed through present optional dependencies. Missing, disabled, or OS-skipped optional plugins do not fail sync or block consumer loading.
 - `[service]` (and legacy `[events]`) are opt-in and never start automatically; use `rexipe service enable/disable/status/run <id>`.
 
-## 4. Runtime loader (`manifest.lua`, `loader.lua`, and `ui.lua`)
+## 4. Runtime loader (`manifest.lua`, `loader.lua`, `ui.lua`, and `rexipe_manager.lua`)
 
 `rexipe` acquires an exclusive process lock (`<data_dir>/.lock`) for mutating operations and writes files atomically using unique `fsync`'d temporary files. After a successful `sync`, `update`, or `build` that writes the manifest, `<data_dir>/previous/` holds the previous generation for `rexipe rollback`. If `rex config check` or an earlier step fails, rexipe restores any config files edited by `add`/`remove`/`enable`/`disable`/`pin`/`unpin`, the previous manifest, any lockfile it changed, and Git revisions it switched during the operation. If recovery fails, rexipe reports both errors. Rollback does not undo external build script side effects.
 
@@ -192,3 +193,23 @@ Public fields and functions on `rexipe`:
 - `1`: runtime, Git, adapter, or I/O error.
 - `2`: CLI argument parsing error (handled by `clap`).
 - `3`: config validation error, lockfile drift, missing lock entry under `--locked`, unapproved build command, or failing `doctor` check.
+
+## 7. Machine interface v1
+
+Use `--json` for one command report. `--json-events` selects UTF-8 NDJSON on stdout and conflicts with `--json`. Argument parsing, help, and version output precede the protocol. `service run` owns the terminal and rejects event mode.
+
+Each invocation has one stream. Every line is a JSON object with integer `v` equal to `1` and string `event`. Ignore unknown fields and intermediate event kinds within v1. Reject unknown versions. Buffer incomplete lines across reads.
+
+| Event | Fields | Meaning |
+|---|---|---|
+| `started` | `operation` | First record. The operation is the top-level CLI subcommand. |
+| `stage_start` | `id`, `stage` | A plugin starts work. Stages can overlap across plugins. |
+| `stage_done` | `id`, `stage`, `detail` | A stage ended. `detail` is display text and can describe failure. |
+| `output_line` | `id`, `stream`, `line` | Build stdout or stderr. Long lines split at 64 KiB. Invalid UTF-8 uses replacement characters. |
+| `finished` | `ok`, `result` or `error` | Last record. Successful `result` has the corresponding `--json` report shape. A failed `doctor` also includes its report. |
+
+`sync`, `update`, `outdated`, and `build` can emit progress. A successful process exits 0. Errors carry `error.code`, `error.exit_code`, and display-only `error.message`. Codes are `config`, `drift`, `source`, `dependencies`, `adapter`, `git`, `io`, `runtime`, `plan_changed`, `doctor_failed`, and `post_commit`. A missing terminal record or exit status inconsistent with `ok` means the result is unknown. Refresh the snapshot before choosing another operation.
+
+`build [id] --plan` returns `target`, `force`, `entries`, `skipped`, and opaque `plan_hash`. Each entry contains `id`, `source`, `rev`, `cwd`, `data_dir`, `cmd`, and `requires_approval`. Display the complete command before approving. Use the same target and force flag with `--yes --expect-plan HASH`. Event mode requires the hash with `--yes`. The CLI recomputes the ordered plan under the process lock and rejects a mismatch before starting any command. A new revision or changed command needs approval. This check covers the plan fields. Build scripts still run with the user's privileges and can modify files outside the checkout.
+
+A failed generation operation can include `rollback` with `status` equal to `restored` or `incomplete`, `files_restored`, `checkouts_restored`, and `errors`. The lock covers cooperating processes using the same data directory. Recovery applies to handled errors. Process termination, downloaded assets, build effects, and OS services are outside this guarantee. `remove` disables services after commit. `clean --lock` writes the pruned lock before deleting checkouts. A `post_commit` error includes `post_commit.failures` with `id`, `operation`, and `message`. Retry the failed cleanup separately. Never assume a failed exit implies unchanged configuration.

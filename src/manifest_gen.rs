@@ -12,13 +12,14 @@ pub struct ManifestRuntimeMeta {
     pub lockfile_path: PathBuf,
     pub data_dir: PathBuf,
     pub config_readonly: bool,
+    pub lua_blocks: bool,
     pub ui_actions: bool,
     pub strict: bool,
 }
 
 const LUA51_KEYWORDS: &[&str] = &[
-    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
-    "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local",
+    "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
 fn is_valid_lua_ident(key: &str) -> bool {
@@ -150,9 +151,14 @@ pub(crate) fn render_generation(
             let _ = writeln!(out, "    rex_bin = {},", path_to_lua(bin));
         }
         let _ = writeln!(out, "    config_path = {},", path_to_lua(&m.config_path));
-        let _ = writeln!(out, "    lockfile_path = {},", path_to_lua(&m.lockfile_path));
+        let _ = writeln!(
+            out,
+            "    lockfile_path = {},",
+            path_to_lua(&m.lockfile_path)
+        );
         let _ = writeln!(out, "    data_dir = {},", path_to_lua(&m.data_dir));
         let _ = writeln!(out, "    config_readonly = {},", m.config_readonly);
+        let _ = writeln!(out, "    lua_blocks = {},", m.lua_blocks);
         let _ = writeln!(out, "    ui_actions = {},", m.ui_actions);
         let _ = writeln!(out, "    strict = {},", m.strict);
         out.push_str("  },\n");
@@ -160,10 +166,18 @@ pub(crate) fn render_generation(
 
     out.push_str("  inactive = {\n");
     for id in skipped {
-        let _ = writeln!(out, "    [{}] = \"disabled\",", escape_lua_string(id.as_str()));
+        let _ = writeln!(
+            out,
+            "    [{}] = \"disabled\",",
+            escape_lua_string(id.as_str())
+        );
     }
     for plugin in plugins.iter().filter(|p| !p.ready) {
-        let _ = writeln!(out, "    [{}] = \"pending_build\",", escape_lua_string(plugin.id.as_str()));
+        let _ = writeln!(
+            out,
+            "    [{}] = \"pending_build\",",
+            escape_lua_string(plugin.id.as_str())
+        );
     }
     out.push_str("  },\n  plugins = {\n");
 
@@ -173,7 +187,10 @@ pub(crate) fn render_generation(
         if let Some(version) = &plugin.version {
             let _ = writeln!(out, "      version = {},", escape_lua_string(version));
         }
-        for (key, ids) in [("dependencies", &plugin.deps), ("optional", &plugin.optional)] {
+        for (key, ids) in [
+            ("dependencies", &plugin.deps),
+            ("optional", &plugin.optional),
+        ] {
             let _ = write!(out, "      {key} = {{");
             for id in ids {
                 let _ = write!(out, " {},", escape_lua_string(id.as_str()));
@@ -201,7 +218,11 @@ pub(crate) fn render_generation(
             .iter()
             .map(|p| escape_lua_string(p))
             .collect();
-        let _ = writeln!(out, "      module_prefixes = {{ {} }},", prefixes.join(", "));
+        let _ = writeln!(
+            out,
+            "      module_prefixes = {{ {} }},",
+            prefixes.join(", ")
+        );
 
         let opts_lua = toml_value_to_lua(&plugin.opts, 6);
         let _ = writeln!(out, "      opts = {opts_lua},");
@@ -232,7 +253,8 @@ pub(crate) fn render_generation(
                         out.push_str("          kind = \"binary\",\n");
                         let cmd_items: Vec<String> =
                             command.iter().map(|s| escape_lua_string(s)).collect();
-                        let _ = writeln!(out, "          command = {{ {} }},", cmd_items.join(", "));
+                        let _ =
+                            writeln!(out, "          command = {{ {} }},", cmd_items.join(", "));
                         if env.is_empty() {
                             out.push_str("          env = {},\n");
                         } else {
@@ -255,7 +277,11 @@ pub(crate) fn render_generation(
             out.push_str("      },\n");
         }
 
-        let _ = writeln!(out, "      plugin_dir = {},", path_to_lua(&plugin.plugin_dir));
+        let _ = writeln!(
+            out,
+            "      plugin_dir = {},",
+            path_to_lua(&plugin.plugin_dir)
+        );
         let _ = writeln!(out, "      data_dir = {},", path_to_lua(&plugin.data_dir));
         let _ = writeln!(
             out,

@@ -2,11 +2,11 @@ use super::paths::{is_config_readonly, read_optional, RuntimePaths};
 use super::sync::{sync_inner, SyncReport};
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
 use crate::config_edit::{add_plugin_to_toml, remove_plugin_from_toml, set_plugin_bool_field};
-use crate::error::RexipeError;
-use crate::fs_util::{write_file_atomic, ProcessLock};
+use crate::error::{CleanupFailure, PostCommitFailure, RexipeError};
+use crate::fs_util::ProcessLock;
 use crate::manifest_gen::escape_lua_string;
 use crate::model::source::{home_dir, PluginId, PluginSource, VersionSpec};
-use crate::service::{current_unit_path, disable_service};
+use crate::service::disable_service;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -39,9 +39,10 @@ pub fn cmd_add(
 
     let existing = read_optional(&paths.config_path)?.unwrap_or_else(|| "schema = 1\n".to_string());
     let updated = add_plugin_to_toml(&existing, &id, &source, version.as_ref(), build_raw)?;
-    let mut backup = GenerationBackup::default();
-    backup.replace(paths.config_path.clone(), Some(&updated), None)?;
-    sync_inner(paths, false, no_reload, &[], &mut backup).map_err(|err| backup.rollback(err))
+    GenerationBackup::run(|backup| {
+        backup.replace(paths.config_path.clone(), Some(&updated), None)?;
+        sync_inner(paths, false, no_reload, &[], backup)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -92,66 +93,66 @@ fn format_loader_snippet(loader_path: &Path) -> String {
         })
         .unwrap_or_else(|| escape_lua_string(&loader_path.to_string_lossy()));
 
-    format!(
-        "{INIT_MARKER_START}\nlocal pm = dofile({dofile_expr})\npm.load()\n{INIT_MARKER_END}"
-    )
+    format!("{INIT_MARKER_START}\nlocal pm = dofile({dofile_expr})\npm.load()\n{INIT_MARKER_END}")
 }
 
 pub fn cmd_init(paths: &RuntimePaths, no_sync: bool) -> Result<InitReport, RexipeError> {
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    let config_created = if !paths.config_path.exists() {
-        write_file_atomic(&paths.config_path, STARTER_PLUGINS_TOML)?;
-        true
-    } else {
-        false
-    };
-
-    let loader_path = paths.loader_path();
-    let snippet = format_loader_snippet(&loader_path);
-    let init_lua_path = paths.config_dir().join("init.lua");
-
-    let init_lua_status = if is_config_readonly(&init_lua_path) {
-        InitLuaStatus::ReadonlySkipped
-    } else if init_lua_path.exists() {
-        let existing = fs::read_to_string(&init_lua_path).map_err(|source| RexipeError::Io {
-            path: init_lua_path.clone(),
-            source,
-        })?;
-        if existing.contains(INIT_MARKER_START) || existing.contains("rexipe/loader.lua") {
-            InitLuaStatus::AlreadyConfigured
+    GenerationBackup::run(|backup| {
+        let config_created = if !paths.config_path.exists() {
+            backup.replace(paths.config_path.clone(), Some(STARTER_PLUGINS_TOML), None)?;
+            true
         } else {
-            let sep = if existing.is_empty() || existing.ends_with("\n\n") {
-                ""
-            } else if existing.ends_with('\n') {
-                "\n"
+            false
+        };
+
+        let loader_path = paths.loader_path();
+        let snippet = format_loader_snippet(&loader_path);
+        let init_lua_path = paths.config_dir().join("init.lua");
+
+        let init_lua_status = if is_config_readonly(&init_lua_path) {
+            InitLuaStatus::ReadonlySkipped
+        } else if init_lua_path.exists() {
+            let existing =
+                fs::read_to_string(&init_lua_path).map_err(|source| RexipeError::Io {
+                    path: init_lua_path.clone(),
+                    source,
+                })?;
+            if existing.contains(INIT_MARKER_START) || existing.contains("rexipe/loader.lua") {
+                InitLuaStatus::AlreadyConfigured
             } else {
-                "\n\n"
-            };
-            let updated = format!("{existing}{sep}{snippet}\n");
-            write_file_atomic(&init_lua_path, &updated)?;
-            InitLuaStatus::Updated
-        }
-    } else {
-        write_file_atomic(&init_lua_path, &format!("{snippet}\n"))?;
-        InitLuaStatus::Created
-    };
+                let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+                    ""
+                } else if existing.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                let updated = format!("{existing}{sep}{snippet}\n");
+                backup.replace(init_lua_path.clone(), Some(&updated), None)?;
+                InitLuaStatus::Updated
+            }
+        } else {
+            backup.replace(init_lua_path.clone(), Some(&format!("{snippet}\n")), None)?;
+            InitLuaStatus::Created
+        };
 
-    let synced = if no_sync {
-        false
-    } else {
-        let mut backup = GenerationBackup::default();
-        sync_inner(paths, false, true, &[], &mut backup).map_err(|err| backup.rollback(err))?;
-        true
-    };
+        let synced = if no_sync {
+            false
+        } else {
+            sync_inner(paths, false, true, &[], backup)?;
+            true
+        };
 
-    Ok(InitReport {
-        config_path: paths.config_path.clone(),
-        config_created,
-        init_lua_path,
-        init_lua_status,
-        loader_path,
-        snippet,
-        synced,
+        Ok(InitReport {
+            config_path: paths.config_path.clone(),
+            config_created,
+            init_lua_path,
+            init_lua_status,
+            loader_path,
+            snippet,
+            synced,
+        })
     })
 }
 
@@ -196,25 +197,39 @@ pub fn cmd_remove_many<S: AsRef<str>>(
         per_file.entry(target_file).or_default().push(id.clone());
     }
 
-    let mut backup = GenerationBackup::default();
-    for (target_file, file_ids) in per_file {
-        let mut content = fs::read_to_string(&target_file).map_err(|source| RexipeError::Io {
-            path: target_file.clone(),
-            source,
-        })?;
-        for id in &file_ids {
-            content = remove_plugin_from_toml(&content, id)?;
+    let report = GenerationBackup::run(|backup| {
+        for (target_file, file_ids) in per_file {
+            let mut content =
+                fs::read_to_string(&target_file).map_err(|source| RexipeError::Io {
+                    path: target_file.clone(),
+                    source,
+                })?;
+            for id in &file_ids {
+                content = remove_plugin_from_toml(&content, id)?;
+            }
+            backup.replace(target_file, Some(&content), None)?;
         }
-        backup.replace(target_file, Some(&content), None)?;
+        sync_inner(paths, false, no_reload, &ids, backup)
+    })?;
+
+    let mut cleanup_failures = Vec::new();
+    for id in &ids {
+        if let Err(err) = disable_service(id) {
+            cleanup_failures.push(CleanupFailure {
+                id: id.to_string(),
+                operation: "disable_service".to_string(),
+                message: err.to_string(),
+            });
+        }
     }
 
-    let report =
-        sync_inner(paths, false, no_reload, &ids, &mut backup).map_err(|err| backup.rollback(err))?;
-    for id in &ids {
-        if current_unit_path(id).is_ok_and(|p| p.is_file()) {
-            disable_service(id)?;
-        }
+    if !cleanup_failures.is_empty() {
+        return Err(RexipeError::PostCommit(Box::new(PostCommitFailure {
+            operation: "service_cleanup".to_string(),
+            failures: cleanup_failures,
+        })));
     }
+
     Ok(report)
 }
 
@@ -254,7 +269,8 @@ pub fn cmd_set_plugin_flag(
         source,
     })?;
     let updated = set_plugin_bool_field(&existing, &id, field.key(), value)?;
-    let mut backup = GenerationBackup::default();
-    backup.replace(target_file, Some(&updated), None)?;
-    sync_inner(paths, false, no_reload, &[], &mut backup).map_err(|err| backup.rollback(err))
+    GenerationBackup::run(|backup| {
+        backup.replace(target_file, Some(&updated), None)?;
+        sync_inner(paths, false, no_reload, &[], backup)
+    })
 }
