@@ -120,6 +120,8 @@ enum Commands {
         lock: bool,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long, conflicts_with_all = ["dry_run", "lock"])]
+        expect_dir: Vec<PathBuf>,
     },
     Rollback {
         #[arg(long)]
@@ -466,8 +468,12 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
                 ));
             }
         }
-        Commands::Clean { lock, dry_run } => {
-            let report = cmd_clean(&paths, lock, dry_run)?;
+        Commands::Clean {
+            lock,
+            dry_run,
+            expect_dir,
+        } => {
+            let report = cmd_clean(&paths, lock, dry_run, &expect_dir)?;
             if output.human(&report) {
                 println!(
                     "removed {} dir(s), pruned {} lock entry(s) (dry_run={})",
@@ -545,12 +551,60 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
     Ok(ExitCode::from(0))
 }
 
+#[cfg(unix)]
+fn manager_write(operation: &str) -> ExitCode {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+
+    // Rex terminates the plugin's process group on reload. Keep confirmed writes alive.
+    let status = std::env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .args(std::env::args_os().skip(2))
+            .stdin(Stdio::null())
+            .process_group(0)
+            .status()
+    });
+    match status {
+        Ok(status) => ExitCode::from(
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8,
+        ),
+        Err(err) => {
+            Output::new(false, true, operation).failure(&RexipeError::Runtime(format!(
+                "manager write failed: {err}"
+            )));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    let matches = <Cli as clap::CommandFactory>::command().get_matches();
+    use clap::CommandFactory;
+    let mut args = std::env::args_os().skip(1).peekable();
+    #[cfg(unix)]
+    let isolated = args.next_if(|a| a == "--manager-write").is_some();
+    let mut command = Cli::command().no_binary_name(true);
+    let matches = command
+        .try_get_matches_from_mut(args)
+        .unwrap_or_else(|err| err.exit());
+    let operation = matches.subcommand_name().unwrap();
+    #[cfg(unix)]
+    if isolated {
+        if !matches.get_flag("json_events") {
+            command
+                .error(
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "--manager-write requires --json-events",
+                )
+                .exit();
+        }
+        return manager_write(operation);
+    }
     let mut output = Output::new(
         matches.get_flag("json"),
         matches.get_flag("json_events"),
-        matches.subcommand_name().unwrap(),
+        operation,
     );
     let cli =
         <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());

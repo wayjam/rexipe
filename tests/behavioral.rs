@@ -1742,7 +1742,7 @@ fn transitive_deps_survive_clean_and_pass_doctor_list_and_update() {
     let doc = cmd_doctor(&paths).unwrap();
     assert!(!doc.issues.iter().any(|i| i.contains("core-lib")));
 
-    let clean1 = cmd_clean(&paths, true, false).unwrap();
+    let clean1 = cmd_clean(&paths, true, false, &[]).unwrap();
     assert!(clean1.removed_dirs.is_empty());
     assert!(clean1.pruned_lock_entries.is_empty());
 
@@ -1761,14 +1761,14 @@ fn transitive_deps_survive_clean_and_pass_doctor_list_and_update() {
             fs::rename(&parked, &app).unwrap();
             fs::write(app.join("rex-plugin.toml"), "[broken").unwrap();
         }
-        assert!(cmd_clean(&paths, true, false).is_err());
+        assert!(cmd_clean(&paths, true, false, &[]).is_err());
         assert!(paths.store_dir().join("core-lib/rex-plugin.toml").is_file());
         assert_eq!(fs::read(&lock_path).unwrap(), lock);
         assert!(cmd_list(&paths).unwrap().iter().any(|item| item.id == "app"));
     }
 
     cmd_remove(&paths, "app", true).unwrap();
-    let clean2 = cmd_clean(&paths, true, false).unwrap();
+    let clean2 = cmd_clean(&paths, true, false, &[]).unwrap();
     assert_eq!(clean2.pruned_lock_entries, vec!["core-lib"]);
     assert!(clean2
         .removed_dirs

@@ -167,9 +167,28 @@ See [the runtime example](examples/runtime/) for a library plugin (`rex-utils`),
 
 When `pm.load()` runs inside Rex, `loader.lua` automatically loads `ui.lua` and registers lightweight `rex.action` triggers under the `Plugins` category in the Command Palette:
 
-- `rexipe_open` opens `com.rexipe.manager` on Rex API 69 when the creator is available. Use `r` for the list, `o` for updates, `d` for diagnostics, `j` and `k` to scroll, and `c` to cancel a query. The action falls back to a terminal running `rexipe list`. Run `rexipe sync` after upgrading Rex to regenerate the module declaration.
+- `rexipe_open` opens `com.rexipe.manager` on Rex API 69 when the creator is available. It falls back to a terminal running `rexipe list`. Run `rexipe sync` after upgrading Rex or rexipe to regenerate the module declaration.
 - `rexipe_sync` (`Plugins: Sync`) and `rexipe_doctor` (`Plugins: Doctor`) run directly in a floating terminal layer (`rex.session.new_layer`).
 - `rexipe_add` (`Plugins: Install...`) and `rexipe_update` (`Plugins: Update All`) are registered when `plugins.toml` is writable, and automatically hidden when `plugins.toml` is a symlink or read-only file (such as Nix Home Manager).
+
+### Manager keys
+
+Press `?` for actions available on the selected plugin. Uppercase shortcuts use Shift. Use `Esc` to return to the list, clear marks, then reset filters.
+
+| Keys | Action |
+|---|---|
+| `j` / `k` or arrows, `Enter` | Move and inspect the selected plugin, including revisions, dependencies and blocks |
+| `/`, `f` | Search IDs and sources, cycle status filters |
+| `r`, `o`, `d` | Refresh, check for updates, run diagnostics. After `o`, open details to see commits. |
+| `a`, `e`, `p` | Add a source, toggle enabled, toggle pin |
+| `Space`, `x` | Mark plugins, then review removal of all marked plugins, including hidden matches. With no marks, remove the selected plugin. |
+| `s`, `u`, `U` | Sync, update selected, update all unpinned plugins |
+| `b`, `B` | Review the selected build (force a rebuild if current) or all pending builds |
+| `v`, `E`, `D` | Inspect services, enable or disable the selected plugin's service |
+| `C`, `R` | Review unused checkout deletion, restore the previous generation |
+| `l`, `c` | View recent activity, cancel a query |
+
+Scroll to the end of a review and press `y` to execute. Press `n` or `Esc` to cancel. Review code from trusted sources only. Installing a plugin can load its Lua code. On Unix, a confirmed write runs in a separate process group and may continue after you close the Block. Reopen the manager and refresh before retrying an interrupted operation.
 
 Set `ui_actions = false` under `[settings]` in `plugins.toml` to disable Command Palette trigger registration.
 See `docs/SPEC.md` for full schemas and exit codes.

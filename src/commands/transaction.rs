@@ -162,6 +162,7 @@ pub(super) fn commit_generation_and_reload(
         lockfile_path: paths.lockfile_path.clone(),
         data_dir: paths.data_dir.clone(),
         config_readonly: is_config_readonly(&paths.config_path),
+        lockfile_readonly: is_config_readonly(&paths.lockfile_path),
         lua_blocks: crate::rex_api::detect_rex_api_revision().is_some_and(|rev| rev >= 69),
         ui_actions: cfg.settings.ui_actions,
         strict: cfg.settings.strict,

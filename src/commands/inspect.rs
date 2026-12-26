@@ -24,6 +24,7 @@ pub struct PluginListItem {
     pub pin: bool,
     pub dev: bool,
     pub transitive: bool,
+    pub editable: bool,
     pub version: Option<String>,
     pub locked_version: Option<String>,
     pub locked_rev: Option<String>,
@@ -38,7 +39,12 @@ pub struct PluginListItem {
 }
 
 pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError> {
-    let cfg = load_user_config(&paths.config_path)?;
+    let mut readonly = BTreeSet::new();
+    let cfg = super::paths::load_config_with_origins(&paths.config_path, |path, plugins| {
+        if is_config_readonly(path) {
+            readonly.extend(plugins.keys().cloned());
+        }
+    })?;
     let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
     let registry = AdapterRegistry::default();
     let config_dir = paths.config_dir();
@@ -89,6 +95,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             pin: spec.pin,
             dev: is_dev,
             transitive: *is_transitive,
+            editable: !is_transitive && !readonly.contains(id),
             version: spec.version.as_ref().map(ToString::to_string),
             locked_version,
             locked_rev,
@@ -275,6 +282,7 @@ pub fn cmd_clean(
     paths: &RuntimePaths,
     prune_lock: bool,
     dry_run: bool,
+    expected_dirs: &[PathBuf],
 ) -> Result<CleanReport, RexipeError> {
     let _lock = if dry_run {
         None
@@ -309,6 +317,12 @@ pub fn cmd_clean(
         }
     }
 
+    removed_dirs.sort_unstable();
+    if !expected_dirs.is_empty() && removed_dirs != expected_dirs {
+        return Err(RexipeError::Drift(
+            "unused checkouts changed; review clean --dry-run again".into(),
+        ));
+    }
     let mut pruned_lock_entries = Vec::new();
     if let Some(mut lock) = lock {
         lock.plugin.retain(|p| {

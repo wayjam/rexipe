@@ -196,6 +196,8 @@ Public fields and functions on `rexipe`:
 
 ## 7. Machine interface v1
 
+`list` includes `editable` for each plugin. It is false for transitive dependencies and for declarations in read-only or symlinked files. Lockfile access is checked separately. `clean --dry-run` returns sorted `removed_dirs`. To approve that exact set, pass one `--expect-dir PATH` per directory to `clean`. A mismatch exits with drift before deletion.
+
 Use `--json` for one command report. `--json-events` selects UTF-8 NDJSON on stdout and conflicts with `--json`. Argument parsing, help, and version output precede the protocol. `service run` owns the terminal and rejects event mode.
 
 Each invocation has one stream. Every line is a JSON object with integer `v` equal to `1` and string `event`. Ignore unknown fields and intermediate event kinds within v1. Reject unknown versions. Buffer incomplete lines across reads.

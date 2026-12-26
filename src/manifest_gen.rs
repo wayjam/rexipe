@@ -12,6 +12,7 @@ pub struct ManifestRuntimeMeta {
     pub lockfile_path: PathBuf,
     pub data_dir: PathBuf,
     pub config_readonly: bool,
+    pub lockfile_readonly: bool,
     pub lua_blocks: bool,
     pub ui_actions: bool,
     pub strict: bool,
@@ -158,6 +159,7 @@ pub(crate) fn render_generation(
         );
         let _ = writeln!(out, "    data_dir = {},", path_to_lua(&m.data_dir));
         let _ = writeln!(out, "    config_readonly = {},", m.config_readonly);
+        let _ = writeln!(out, "    lockfile_readonly = {},", m.lockfile_readonly);
         let _ = writeln!(out, "    lua_blocks = {},", m.lua_blocks);
         let _ = writeln!(out, "    ui_actions = {},", m.ui_actions);
         let _ = writeln!(out, "    strict = {},", m.strict);

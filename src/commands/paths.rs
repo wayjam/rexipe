@@ -173,11 +173,19 @@ pub(super) fn expand_include_pattern(
 }
 
 pub fn load_user_config(path: &Path) -> Result<UserConfig, RexipeError> {
+    load_config_with_origins(path, |_, _| {})
+}
+
+pub(super) fn load_config_with_origins(
+    path: &Path,
+    mut visit: impl FnMut(&Path, &std::collections::BTreeMap<PluginId, UserPluginSpec>),
+) -> Result<UserConfig, RexipeError> {
     let raw = fs::read_to_string(path).map_err(|source| RexipeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     let mut cfg = UserConfig::parse_toml(&raw).map_err(RexipeError::Config)?;
+    visit(path, &cfg.plugins);
     if cfg.include.is_empty() {
         return Ok(cfg);
     }
@@ -196,6 +204,7 @@ pub fn load_user_config(path: &Path) -> Result<UserConfig, RexipeError> {
             let frag = PluginFragment::parse_toml(&frag_raw).map_err(|e| {
                 RexipeError::Config(format!("invalid fragment {}: {e}", frag_path.display()))
             })?;
+            visit(&frag_path, &frag.plugins);
             for (id, spec) in frag.plugins {
                 if cfg.plugins.contains_key(&id) {
                     return Err(RexipeError::Config(format!(

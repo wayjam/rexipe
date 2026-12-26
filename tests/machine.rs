@@ -103,6 +103,47 @@ fn approval_rejects_changed_second_command_before_running_first() {
         .any(|e| e["stream"] == "stderr" && e["line"] == "warning"));
 }
 
+#[cfg(unix)]
+#[test]
+fn list_distinguishes_editable_and_linked_declarations() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("plugins.toml"),
+        "schema=1\ninclude=['extra.toml']\n[plugins.alpha]\nsource='path:alpha'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("managed.toml"),
+        "[plugins.beta]\nsource='path:beta'\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("managed.toml", root.join("extra.toml")).unwrap();
+    let records = events(root, &["list"], 0);
+    let items = records.last().unwrap()["result"].as_array().unwrap();
+    for (id, editable) in [("alpha", true), ("beta", false)] {
+        let item = items.iter().find(|item| item["id"] == id).unwrap();
+        assert_eq!(item["editable"], editable);
+    }
+}
+
+#[test]
+fn cleanup_refuses_new_unreviewed_directories() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("plugins.toml"), "schema=1\n").unwrap();
+    let store = root.join("data/store");
+    fs::create_dir_all(store.join("first")).unwrap();
+    let plan = events(root, &["clean", "--dry-run"], 0).pop().unwrap();
+    let first = plan["result"]["removed_dirs"][0].as_str().unwrap();
+    fs::create_dir(store.join("second")).unwrap();
+    let args = ["clean", "--expect-dir", first];
+    events(root, &args, 3);
+    assert!(store.join("first").is_dir() && store.join("second").is_dir());
+    fs::remove_dir(store.join("second")).unwrap();
+    events(root, &args, 0);
+    assert!(!store.join("first").exists());
+}
 #[test]
 fn failing_doctor_retains_diagnostics_in_one_terminal_event() {
     let tmp = TempDir::new().unwrap();
