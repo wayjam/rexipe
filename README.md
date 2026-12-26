@@ -175,6 +175,8 @@ When `pm.load()` runs inside Rex, `loader.lua` automatically loads `ui.lua` and 
 
 Press `?` for actions available on the selected plugin. Uppercase shortcuts use Shift. Use `Esc` to return to the list, clear marks, then reset filters.
 
+At 100 columns or wider, the right pane shows details for the selected plugin. Press `Tab` to scroll that pane with `j` and `k`. Press `Tab` again to move through plugins. `Enter` opens full details at any width. Resizing keeps the selected plugin.
+
 | Keys | Action |
 |---|---|
 | `j` / `k` or arrows, `Enter` | Move and inspect the selected plugin, including revisions, dependencies and blocks |
@@ -187,6 +189,10 @@ Press `?` for actions available on the selected plugin. Uppercase shortcuts use 
 | `v`, `E`, `D` | Inspect services, enable or disable the selected plugin's service |
 | `C`, `R` | Review unused checkout deletion, restore the previous generation |
 | `l`, `c` | View recent activity, cancel a query |
+
+After you approve a build, **Build log** opens and follows new output. Each line identifies the plugin and output stream. Use `j` or `k` to pause and scroll, `Space` to toggle following, `g` to go to the oldest retained entry and `G` to follow the latest output. `Esc` returns to the list without stopping the build. Press `l` to reopen the log.
+
+The Block keeps the last 500 activity entries in memory. It marks entries truncated at 2,048 bytes. Automatic refresh preserves the log. Starting another command or reopening the Block clears it.
 
 Scroll to the end of a review and press `y` to execute. Press `n` or `Esc` to cancel. Review code from trusted sources only. Installing a plugin can load its Lua code. On Unix, a confirmed write runs in a separate process group and may continue after you close the Block. Reopen the manager and refresh before retrying an interrupted operation.
 

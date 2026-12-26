@@ -47,6 +47,36 @@ def exercise(root, binary):
     def key(k):
         rex('send-key', '-b', manager, k)
 
+    def resize(columns, rows):
+        rex('block', 'call', '-b', manager, 'resize', json.dumps(dict(columns=columns, rows=rows)))
+
+    def verify_build_log():
+        key('b')
+        screen('Build review')
+        key('y')
+        try:
+            screen('first-31', busy=True)
+            (root / 'stdout-seen').touch()
+            live = screen('warning-one', busy=True)
+            assert 'Build log' in live and 'Follow' in live and 'stdout' in live and 'stderr' in live
+            key('k')
+            paused = screen('Paused', busy=True)
+            (root / 'next').touch()
+            updated = screen(' new', busy=True)
+            assert 'Paused' in updated and paused.splitlines()[2:-2] == updated.splitlines()[2:-2]
+            key('shift+g')
+            assert 'Follow' in screen('second-batch', busy=True)
+        finally:
+            (root / 'stdout-seen').touch()
+            (root / 'next').touch()
+            (root / 'finish').touch()
+        assert 'done-building' in screen('build complete')
+        key('esc')
+        assert 'needs build' not in screen('>     beta')
+        key('l')
+        screen('done-building')
+        key('esc')
+
     def open_manager():
         result = rex('do', '-s', session['session_id'], 'rexipe_open', '--json')
         return json.loads(result)['block_ids'][0]
@@ -71,10 +101,28 @@ def exercise(root, binary):
     raw = root / 'raw'
     raw.mkdir()
     (raw / 'init.lua').write_text('return {}\n')
+    (raw / 'staged.sh').write_text(f'''set -eu
+await_file() {{
+    n=0
+    while [ ! -f "$1" ]; do
+        n=$((n+1))
+        [ "$n" -lt 200 ] || exit 1
+        sleep 0.1
+    done
+}}
+i=0
+while [ "$i" -lt 32 ]; do echo "first-$i"; i=$((i+1)); done
+await_file "{root}/stdout-seen"
+echo warning-one >&2
+await_file "{root}/next"
+echo second-batch
+await_file "{root}/finish"
+echo done-building
+''')
     run('git', '-C', raw, 'init', '-q', '-b', 'main')
     run('git', '-C', raw, 'add', '.')
     run('git', '-C', raw, '-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial')
-    config = f'schema=1\n[plugins.alpha]\nsource="path:{plugin}"\n[plugins.beta]\nsource="git:{raw}"\n'
+    config = f'schema=1\n[plugins.alpha]\nsource="path:{plugin}"\n[plugins.beta]\nsource="git:{raw}"\nbuild="sh staged.sh"\n'
     cfg.write_text(config)
     sync('--no-reload')
     init.write_text(f'assert(dofile("{data}/loader.lua").load(nil, {{strict=true}}))\n')
@@ -86,7 +134,20 @@ def exercise(root, binary):
         assert 'com.example.sample' in [f['flavor'] for c in creators for f in c['flavors']]
         manager = open_manager()
         assert json.loads(rex('block', 'inspect', manager, '--json'))['block']['flavor'] == 'com.rexipe.manager'
-        rex('block', 'call', '-b', manager, 'resize', '{"columns":88,"rows":21}')
+        resize(120, 24)
+        assert 'com.example.sample' in screen('Details   alpha')
+        key('j')
+        assert 'sh staged.sh' in screen('Details   beta')
+        resize(72, 16)
+        assert '│' not in screen('>     beta')
+        key('enter')
+        screen('sh staged.sh')
+        key('esc')
+        resize(120, 24)
+        screen('Details   beta')
+        verify_build_log()
+        key('k')
+        resize(88, 21)
         screen('>     alpha')
         key('enter')
         screen('Location')

@@ -3,6 +3,11 @@ local accent = rex.tui.style{ fg = "cyan", bold = true }
 local highlight = rex.tui.style{ bg = "#22445d", fg = "#ffffff", bold = true }
 local warn = rex.tui.style{ fg = "yellow", bold = true }
 local muted = rex.tui.style{ dim = true }
+local success = rex.tui.style{ fg = "green" }
+local failure = rex.tui.style{ fg = "red", bold = true }
+local strong = rex.tui.style{ bold = true }
+local state_styles = {installed = success, current = success, disabled = muted, missing = failure,
+  ["needs build"] = warn, ["update available"] = accent, pinned = accent}
 local filters = { "all", "needs build", "disabled", "pinned", "missing", "updates" }
 
 local function status(p)
@@ -45,9 +50,22 @@ local function page(c, title, lines, args)
   c.page = {kind = args and "confirm" or "info", title = title, lines = lines, offset = 0, args = args}
 end
 
-local function log(c, line)
-  if #c.log == 200 then table.remove(c.log, 1) end
-  c.log[#c.log + 1] = line:sub(1, 2048)
+local history_limit = 500
+
+local function log(c, text, stream, id)
+  local history = c.log
+  history.last = history.last + 1
+  if #text > 2048 then
+    local cut = 2049
+    while text:byte(cut) >= 128 and text:byte(cut) < 192 do cut = cut - 1 end
+    text = text:sub(1, cut - 1) .. " [truncated]"
+  end
+  history[history.last] = {text = text, stream = stream, id = id}
+  history[history.last - history_limit] = nil
+end
+
+local function show_log(c)
+  c.page = {kind = "log", follow = true, top = 1}
 end
 
 local function describe(p)
@@ -55,8 +73,9 @@ local function describe(p)
     "State     " .. status(p) .. (p.transitive and "  dependency" or "") .. (p.editable and "" or "  read-only"),
     "Source    " .. p.source, "Location  " .. p.plugin_dir,
     "Adapter   " .. (p.adapter or "unknown"), "Version   " .. (p.locked_version or p.version or "unversioned"),
-    "Revision  " .. (p.locked_rev or "local"), "Requires  " .. table.concat(p.deps, ", "),
-    "Blocks    " .. table.concat(p.blocks, ", "), "Service   " .. (p.has_service and "available" or "none"),
+    "Revision  " .. (p.locked_rev or "local"), "Requires  " .. (#p.deps > 0 and table.concat(p.deps, ", ") or "none"),
+    "Blocks    " .. (#p.blocks > 0 and table.concat(p.blocks, ", ") or "none"),
+    "Service   " .. (p.has_service and "available" or "none"),
   }
   if p.build_cmd then lines[#lines+1] = "Build     " .. p.build_cmd end
   if p.update then
@@ -123,8 +142,12 @@ local function run(self, args, write, notice)
   local c = self.cache
   local job = {args = args, write = write}
   c.job, c.status = job, args[1] .. "..."
-  if not notice then c.log = {} end
-  log(c, "> rexipe " .. table.concat(args, " "))
+  if not notice then
+    local build = write and args[1] == "build"
+    c.log = {last = 0, title = build and "Build log" or "Activity"}
+    if build then show_log(c) end
+    log(c, build and "Starting approved build" or "> rexipe " .. table.concat(args, " "))
+  end
   rex.after(0.01, function()
     if c.closed or job.cancelled then return end
     local argv = {cfg.rexipe_bin}
@@ -147,11 +170,11 @@ local function run(self, args, write, notice)
           c.status = e.stage .. "  " .. e.id
           log(c, c.status)
           self:redraw()
-        elseif e.event == "output_line" then log(c, e.stream .. "  " .. e.line)
+        elseif e.event == "output_line" then log(c, e.line, e.stream, e.id)
         elseif e.event == "stage_done" then log(c, e.id .. "  " .. e.detail) end
       end
       pending = pending:sub(start)
-      if not c.closed and c.page.lines == c.log then self:redraw() end
+      if not c.closed and c.page.kind == "log" and start > 1 then self:redraw() end
     end
     local handle, err = rex.exec.start(argv, {
       stdout = output, stderr = function(chunk) detail = (detail .. chunk):sub(-512) end,
@@ -172,9 +195,11 @@ local function run(self, args, write, notice)
     else
       c.status = notice or (write and (args[1] .. " complete") or args[1])
     end
-    log(c, c.status)
+    if not notice or not valid or not final.ok then
+      log(c, c.status, valid and final.ok and "ok" or "error")
+    end
     if write then
-      if c.page.lines ~= c.log then list(c) end
+      if c.page.kind ~= "log" then list(c) end
       if valid and final.ok then c.marks = {} end
       run(self, {"list"}, false, c.status)
     elseif valid and final.result then
@@ -274,21 +299,30 @@ local function key(self, event)
     return
   end
   if k == "esc" then
-    if view.kind ~= "list" then list(c)
+    if view.kind ~= "list" or view.details then list(c)
     elseif next(c.marks) then c.marks = {}
     else s.query, s.filter = "", 1; filter(self) end
     return
   end
+  if view.kind == "log" then
+    if k == "G" or k == "end" or k == "l" then view.follow = true
+    elseif k == "g" or k == "home" then view.follow, view.top, view.anchor = false, 1, nil
+    elseif k == "space" then view.follow = not view.follow
+    elseif delta ~= 0 then view.follow, view.top = false, view.top + delta end
+    view.paused_at = not view.follow and (view.paused_at or c.log.last) or nil
+    return
+  end
+  if k == "tab" and view.kind == "list" and c.wide and c.rows[c.index] then
+    view.details = not view.details
+    view.offset = 0
+    return
+  end
   if delta ~= 0 then
-    if view.kind == "list" then select_row(self, c.index + delta)
+    if view.kind == "list" and not view.details then select_row(self, c.index + delta)
     else view.offset = math.max(0, view.offset + delta) end
     return
   end
-  if k == "l" then
-    page(c, "Activity", c.log)
-    c.page.offset = math.huge
-    return
-  end
+  if k == "l" then show_log(c); return end
   if c.job then return end
   local p = c.rows[c.index]
   if k == "enter" and p then page(c, p.id, describe(p))
@@ -297,7 +331,7 @@ local function key(self, event)
   elseif k == "space" and p and p.editable and not cfg.lockfile_readonly then
     c.marks[p.id] = not c.marks[p.id] or nil
   elseif k == "?" or k == "h" then
-    local lines = {"j/k or arrows  Move    Enter  Details    Esc  Back / reset", "/  Search    f  Filter    Space  Mark for removal", "l  Activity    c  Cancel query"}
+    local lines = {"j/k or arrows  Move    Enter  Details    Esc  Back / reset", "/  Search    f  Filter    Space  Mark for removal", "Tab  Focus wide details    l  Activity    c  Cancel query"}
     for _, a in ipairs(actions(self)) do lines[#lines+1] = a.key .. "  " .. a.label end
     page(c, "Actions", lines)
   else
@@ -320,17 +354,151 @@ local function wrap(lines, width)
   return rows
 end
 
+local function clip(text, width)
+  text = text:gsub("%c", " ")
+  if #text <= width then return text end
+  local used = 0
+  for i in text:gmatch("()[^\128-\191]") do
+    used = used + (text:byte(i) < 128 and 1 or 2)
+    if used >= width then return text:sub(1, i-1) .. "~" end
+  end
+  return text
+end
+
+local stream_styles = {stderr = warn, error = failure, ok = success}
+
+local function draw_log(c, frame, height)
+  local v, history, width = c.page, c.log, frame.width
+  local first = math.max(1, history.last - history_limit + 1)
+  local total, before = 0, 0
+  for i = first, history.last do
+    local entry = history[i]
+    if entry.width ~= width then
+      local prefix = entry.id and (entry.stream .. "  " .. entry.id .. "  ") or ""
+      entry.rows = wrap({prefix .. entry.text}, width-2)
+      entry.width = width
+    end
+    if i == v.anchor then before = total end
+    total = total + #entry.rows
+  end
+  local bottom = math.max(1, total-height+1)
+  if v.anchor and not v.follow then
+    if v.anchor < first then v.top = 1
+    else v.top = before + math.min(v.within, #history[v.anchor].rows) + v.top - v.previous end
+  end
+  v.top = v.follow and bottom or math.max(1, math.min(v.top, bottom))
+  local skip, shown = v.top-1, 0
+  for i = first, history.last do
+    local entry = history[i]
+    if skip < #entry.rows then
+      if shown == 0 then v.anchor, v.within, v.previous = i, skip+1, v.top end
+      for j = skip+1, #entry.rows do
+        local text = entry.rows[j]
+        local style = stream_styles[entry.stream]
+        if entry.id and j == 1 then
+          local n = #entry.stream
+          frame:print(2, 3+shown, (style or accent)(text:sub(1,n)), text:sub(n+1))
+        else
+          frame:print(2, 3+shown, style and style(text) or text)
+        end
+        shown = shown+1
+        if shown == height then break end
+      end
+      if shown == height then break end
+      skip = 0
+    else
+      skip = skip - #entry.rows
+    end
+  end
+  frame:print(2, 2, strong(history.title), "   ", v.follow and success("Follow") or warn("Paused"))
+  local position = string.format("%d-%d / %d", v.top, v.top+shown-1, total)
+  if v.paused_at and history.last > v.paused_at then
+    position = position .. "   +" .. (history.last-v.paused_at) .. " new"
+  end
+  if first > 1 then position = position .. "   " .. (first-1) .. " older entries dropped" end
+  frame:print(2, height+3, muted(clip(position, width-2)))
+end
+
+local function draw_list(self, frame, height)
+  local c, s, w = self.cache, self.state, frame.width
+  local v, selected = c.page, c.rows[c.index]
+  c.wide = w >= 100 and selected ~= nil
+  if not c.wide then v.details = nil end
+  local left = c.wide and math.min(62, math.floor(w*0.48)) or w
+  local count = 0
+  for _ in pairs(c.marks) do count = count + 1 end
+  local query = v.kind == "search" and v.text .. "_" or s.query
+  local summary = filters[s.filter] .. "   " .. #c.rows .. "/" .. #c.plugins
+  if count > 0 then summary = summary .. "   " .. count .. " marked" end
+  if query ~= "" then summary = summary .. "   /" .. query end
+  frame:print(2, 2, accent(clip(summary, left-2)))
+  local name_width = math.min(22, math.max(6, left-25))
+  local state_x = name_width + 9
+  local value_x = state_x + 18
+  local show_value = left-value_x >= 6
+  local start = height >= 5 and 4 or 3
+  if start == 4 then
+    frame:print(7, 3, muted("PLUGIN"))
+    frame:print(state_x, 3, muted(clip("STATUS", left-state_x+1)))
+    if show_value then frame:print(value_x, 3, muted("VERSION")) end
+  end
+  local visible = height+3-start
+  local first = math.max(1, math.min(c.index-math.floor(visible/2), #c.rows-visible+1))
+  for i=0,visible-1 do
+    local p = c.rows[first+i]
+    if not p then break end
+    local active = p == selected
+    local prefix = (active and "> " or "  ") .. (c.marks[p.id] and "[x] " or "    ")
+    local name = prefix .. clip(p.id, name_width)
+    local state = status(p)
+    local label = clip(state, math.min(17, left-state_x+1))
+    local version = p.locked_version or p.version or (p.source:match("^path:") and "local" or "-")
+    local value = show_value and clip(version, left-value_x+1) or ""
+    local y = start + i
+    if active then
+      local row = name .. string.rep(" ", state_x-1-#name) .. label
+      if show_value then row = row .. string.rep(" ", value_x-1-#row) .. value end
+      frame:print(1, y, highlight(row .. string.rep(" ", math.max(0, left-#row))))
+    else
+      frame:print(1, y, name)
+      frame:print(state_x, y, (state_styles[state] or strong)(label))
+      if show_value then frame:print(value_x, y, muted(value)) end
+    end
+  end
+  if not selected and not c.job then
+    frame:print(2, start, muted(clip(#c.plugins == 0 and "No plugins" or "No matches. Esc resets filters.", w-2)))
+  end
+  if not c.wide then return end
+  local x, width = left+4, w-left-4
+  local rows = wrap(describe(selected), width)
+  v.offset = v.details and math.min(v.offset, math.max(0, #rows-height)) or 0
+  local border = v.details and accent or muted
+  for y=2,height+2 do frame:print(left+2, y, border("│")) end
+  frame:print(x, 2, border("Details"), "   ", strong(clip(selected.id, width-10)))
+  for i=1,height do
+    local row = rows[v.offset+i]
+    if not row then break end
+    if row:sub(1,10):match("^%a+ +$") then
+      frame:print(x, i+2, muted(row:sub(1,10)), row:sub(11))
+    else frame:print(x, i+2, row) end
+  end
+end
+
 local function draw(self, frame)
-  local c, s, w, h = self.cache, self.state, frame.width, frame.height
+  local c, w, h = self.cache, frame.width, frame.height
   local v = c.page
   local function line(y, text, style)
     if y >= 1 and y <= h then frame:print(1, y, style and style(text) or text) end
   end
   if h < 6 or w < 20 then line(1, "Resize Rexipe", warn); return end
   local height = h - 4
-  line(1, " REXIPE   " .. c.status:gsub("%c", " "), accent)
+  local title = c.status == "list" and "Plugins" or c.status
+  frame:print(2, 1, accent("REXIPE"), "   ", strong(clip(title, w-11)))
   local hint
-  if v.lines then
+  if v.kind == "log" then
+    draw_log(c, frame, height)
+    hint = w >= 56 and " Esc Back   j/k Scroll   Space Pause/Follow   g Top   G End" or " Esc Back   G Follow   j/k Scroll"
+  elseif v.lines then
     local rows = wrap(v.lines, w - 2)
     v.offset = math.min(v.offset, math.max(0, #rows-height))
     v.reviewed = v.offset + height >= #rows
@@ -352,28 +520,16 @@ local function draw(self, frame)
     line(h-1, " github:owner/repo, git:URL or path:/absolute/path", muted)
     hint = " Enter Review   Esc Cancel"
   else
-    local query = v.kind == "search" and v.text .. "_" or s.query
-    local count = 0
-    for _ in pairs(c.marks) do count = count + 1 end
-    line(2, " " .. filters[s.filter] .. "   " .. #c.rows .. "/" .. #c.plugins .. (count>0 and "   " .. count .. " marked" or "") .. (query ~= "" and "   /" .. query or ""), muted)
-    local first = math.max(1, math.min(c.index-math.floor(height/2), #c.rows-height+1))
-    for i=1,height do
-      local idx = first+i-1
-      local p = c.rows[idx]
-      if not p then break end
-      local prefix = (idx == c.index and "> " or "  ") .. (c.marks[p.id] and "[x] " or "    ")
-      local cells = math.min(20, math.max(6, w - 25))
-      local name = #p.id > cells and p.id:sub(1, cells-1) .. "~" or p.id
-      local text = prefix .. name .. string.rep(" ", cells - #name + 2) .. string.format("%-17s", status(p)) .. (p.locked_version or p.source)
-      line(i+2, text, idx == c.index and highlight or nil)
-    end
-    if #c.rows == 0 and not c.job then line(3, #c.plugins == 0 and " No plugins" or " No matches. Esc resets filters.") end
+    draw_list(self, frame, height)
     local footer = cfg.lockfile_readonly and " Locked   r Refresh   o Updates   d Doctor   s Sync" or " r Refresh   o Updates   d Doctor   s Sync   l Activity"
     if c.job then footer = c.job.write and " Writing   l Activity" or " c Cancel query   l Activity" end
-    line(h-1, footer, muted)
-    hint = v.kind == "search" and " Enter Apply   Esc Cancel" or " ? Actions   / Search   f Filter   Enter Details   j/k Move"
+    line(h-1, clip(footer,w), muted)
+    if v.kind == "search" then hint = " Enter Apply   Esc Cancel"
+    elseif v.details then hint = " Tab List   j/k Scroll details   Enter Expand   Esc Back"
+    elseif w < 60 then hint = " ? Keys   / Find   Enter Info   f Filter"
+    else hint = " ? Actions   / Search   f Filter   Enter Details   j/k Move" .. (c.wide and "   Tab Focus details" or "") end
   end
-  line(h, hint, accent)
+  line(h, clip(hint,w), accent)
 end
 
 rex.block_type{
