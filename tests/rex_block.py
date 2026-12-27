@@ -51,10 +51,28 @@ def exercise(root, binary):
         rex('block', 'call', '-b', manager, 'resize', json.dumps(dict(columns=columns, rows=rows)))
 
     def verify_build_log():
+        resize(48, 10)
+        screen('>     beta')
         key('b')
-        screen('Build review')
+        assert 'y Confirm' not in screen('Build review')
+        key('y')
+        screen('Scroll to the bottom')
+        reviewed = ''
+        for _ in range(20):
+            before = rex('capture', '-b', manager, '--trim')
+            if 'y Confirm' in before:
+                reviewed = before
+                break
+            key('pagedown')
+            deadline = time.monotonic() + 4
+            while rex('capture', '-b', manager, '--trim') == before:
+                if time.monotonic() >= deadline:
+                    raise AssertionError('review page did not advance')
+                time.sleep(0.05)
+        assert 'reviewed-tail' in reviewed, reviewed
         key('y')
         try:
+            resize(120, 24)
             screen('first-31', busy=True)
             (root / 'stdout-seen').touch()
             live = screen('warning-one', busy=True)
@@ -63,7 +81,8 @@ def exercise(root, binary):
             paused = screen('Paused', busy=True)
             (root / 'next').touch()
             updated = screen(' new', busy=True)
-            assert 'Paused' in updated and paused.splitlines()[2:-2] == updated.splitlines()[2:-2]
+            assert 'Paused' in updated
+            assert paused.splitlines()[2:-2] == updated.splitlines()[2:-2]
             key('shift+g')
             assert 'Follow' in screen('second-batch', busy=True)
         finally:
@@ -136,7 +155,9 @@ echo done-building
     run('git', '-C', raw, 'init', '-q', '-b', 'main')
     run('git', '-C', raw, 'add', '.')
     run('git', '-C', raw, '-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial')
-    config = f'schema=1\n[plugins.alpha]\nsource="path:{plugin}"\n[plugins.beta]\nsource="git:{raw}"\nbuild="sh staged.sh"\n'
+    build = "sh staged.sh && printf '%s' '" + "构建" * 40 + " reviewed-tail' >/dev/null"
+    config = (f'schema=1\n[plugins.alpha]\nsource="path:{plugin}"\n[plugins.beta]\nsource="git:{raw}"\n'
+              f'build={json.dumps(build, ensure_ascii=False)}\n')
     cfg.write_text(config)
     sync('--no-reload')
     init.write_text(f'assert(dofile("{data}/loader.lua").load(nil, {{strict=true}}))\n')
@@ -150,6 +171,12 @@ echo done-building
         assert json.loads(rex('block', 'inspect', manager, '--json'))['block']['flavor'] == 'com.rexipe.manager'
         resize(120, 24)
         assert 'com.example.sample' in screen('Details   alpha')
+        key('tab')
+        screen('Focus list')
+        key('j')
+        screen('Details   alpha')
+        key('tab')
+        screen('Focus details')
         key('j')
         assert 'sh staged.sh' in screen('Details   beta')
         resize(72, 16)
@@ -170,6 +197,7 @@ echo done-building
         screen('Actions')
         key('esc')
         key('/')
+        screen('Enter Apply')
         for char in 'beta':
             key(char)
         key('enter')
@@ -181,6 +209,7 @@ echo done-building
         key('space')
         key('x')
         screen('Remove 2')
+        screen('y Confirm')
         key('n')
         assert cfg.read_text() == config
         key('esc')
@@ -199,7 +228,7 @@ echo done-building
         repo = data / 'store' / 'beta'
         run('git', '-C', repo, 'config', 'remote.origin.uploadpack', upload)
         key('o')
-        screen('fetch')
+        screen('fetch', busy=True)
         deadline = time.monotonic() + 4
         while not (root / 'upload.pid').exists():
             if time.monotonic() > deadline:
@@ -233,11 +262,13 @@ echo done-building
         screen('alpha')
         key('e')
         screen('Disable alpha')
+        screen('y Confirm')
         key('y')
         screen('disabled')
         assert 'enabled = false' in cfg.read_text()
         key('e')
         screen('Enable alpha')
+        screen('y Confirm')
         key('y')
         screen('enable complete')
         key('l')
@@ -273,6 +304,7 @@ echo done-building
             fcntl.flock(lock, fcntl.LOCK_EX)
             key('p')
             screen('Pin beta')
+            screen('y Confirm')
             key('y')
             screen('Writing', busy=True)
             deadline = time.monotonic() + 5

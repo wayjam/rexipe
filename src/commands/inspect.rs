@@ -12,12 +12,12 @@ use crate::git::compute_build_cmd_hash;
 use crate::model::config::TargetOs;
 use crate::model::source::PluginId;
 use crate::rex_api::detect_rex_api_revision;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PluginListItem {
     pub id: String,
     pub source: String,
@@ -115,7 +115,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
     Ok(items)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub config_exists: bool,
     pub lockfile_exists: bool,
@@ -274,7 +274,7 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
     })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CleanReport {
     pub removed_dirs: Vec<PathBuf>,
     pub pruned_lock_entries: Vec<String>,

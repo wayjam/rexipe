@@ -1,0 +1,2487 @@
+use crate::commands::{
+    BuildPlan, BuildReport, CleanReport, DaemonOwner, DaemonState, DoctorReport, OutdatedEntry,
+    PluginListItem, RollbackReport, ServiceStatusItem, SyncReport, UpdateReport,
+};
+use crate::manager::view::{
+    pad_cells, parse_ansi_spans, wrap_spans, wrap_text, EmptyState, KeyHint, KvItem, LogLine, Node,
+    SplitFocus, StyledSpan, TableRow, Tone,
+};
+use crate::progress::ProgressEvent;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+
+const MAX_LOG_ENTRIES: usize = 500;
+const MAX_LOG_BYTES: usize = 2048;
+const WIDE_THRESHOLD: u16 = 100;
+const MAX_INPUT_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Viewport {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: 120,
+            height: 36,
+        }
+    }
+}
+
+impl Viewport {
+    pub fn is_wide(self) -> bool {
+        self.width >= WIDE_THRESHOLD
+    }
+
+    pub fn body_height(self) -> usize {
+        self.height.saturating_sub(3) as usize
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedState {
+    #[serde(default)]
+    pub filter: FilterKind,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub selected: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterKind {
+    #[default]
+    All,
+    NeedsBuild,
+    Disabled,
+    Pinned,
+    Missing,
+    Outdated,
+}
+
+impl FilterKind {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::NeedsBuild,
+            Self::NeedsBuild => Self::Disabled,
+            Self::Disabled => Self::Pinned,
+            Self::Pinned => Self::Missing,
+            Self::Missing => Self::Outdated,
+            Self::Outdated => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Outdated => "Outdated",
+            Self::NeedsBuild => "Needs build",
+            Self::Disabled => "Disabled",
+            Self::Pinned => "Pinned",
+            Self::Missing => "Missing",
+        }
+    }
+}
+
+pub type JobId = u64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobRequest {
+    List,
+    Outdated,
+    Doctor,
+    Services,
+    BuildPlan {
+        target_id: Option<String>,
+        force: bool,
+    },
+    CleanDryRun,
+    Sync {
+        locked: bool,
+    },
+    Update {
+        target_id: Option<String>,
+    },
+    Build {
+        target_id: Option<String>,
+        force: bool,
+        plan_hash: String,
+    },
+    SetEnabled {
+        id: String,
+        enabled: bool,
+    },
+    SetPin {
+        id: String,
+        pin: bool,
+    },
+    SetService {
+        id: String,
+        enabled: bool,
+    },
+    Remove {
+        ids: Vec<String>,
+    },
+    Add {
+        source: String,
+    },
+    Clean {
+        expected_dirs: Vec<PathBuf>,
+    },
+    Rollback,
+}
+
+impl JobRequest {
+    pub fn is_write(&self) -> bool {
+        !matches!(
+            self,
+            Self::List
+                | Self::Outdated
+                | Self::Doctor
+                | Self::Services
+                | Self::BuildPlan { .. }
+                | Self::CleanDryRun
+        )
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::List => "refresh".into(),
+            Self::Outdated => "outdated".into(),
+            Self::Doctor => "doctor".into(),
+            Self::Services => "services".into(),
+            Self::BuildPlan { .. } => "build plan".into(),
+            Self::CleanDryRun => "clean plan".into(),
+            Self::Sync { .. } => "sync".into(),
+            Self::Update {
+                target_id: Some(id),
+            } => format!("update {id}"),
+            Self::Update { target_id: None } => "update".into(),
+            Self::Build {
+                target_id: Some(id),
+                ..
+            } => format!("build {id}"),
+            Self::Build {
+                target_id: None, ..
+            } => "build".into(),
+            Self::SetEnabled { id, enabled: true } => format!("enable {id}"),
+            Self::SetEnabled { id, enabled: false } => format!("disable {id}"),
+            Self::SetPin { id, pin: true } => format!("pin {id}"),
+            Self::SetPin { id, pin: false } => format!("unpin {id}"),
+            Self::SetService { id, enabled } => format!(
+                "{} service {id}",
+                if *enabled { "enable" } else { "disable" }
+            ),
+            Self::Remove { ids } => format!("remove {}", ids.join(" ")),
+            Self::Add { source } => format!("add {source}"),
+            Self::Clean { .. } => "clean".into(),
+            Self::Rollback => "rollback".into(),
+        }
+    }
+
+    pub fn display_command(&self) -> String {
+        match self {
+            Self::List => "rexipe list".into(),
+            Self::Outdated => "rexipe outdated".into(),
+            Self::Doctor => "rexipe doctor".into(),
+            Self::Services => "rexipe service status".into(),
+            Self::BuildPlan {
+                target_id: Some(id),
+                ..
+            } => format!("rexipe build {id} --plan"),
+            Self::BuildPlan {
+                target_id: None, ..
+            } => "rexipe build --plan".into(),
+            Self::CleanDryRun => "rexipe clean --dry-run".into(),
+            Self::Sync { locked: true } => "rexipe sync --locked".into(),
+            Self::Sync { locked: false } => "rexipe sync".into(),
+            Self::Update {
+                target_id: Some(id),
+            } => format!("rexipe update {id}"),
+            Self::Update { target_id: None } => "rexipe update".into(),
+            Self::Build {
+                target_id: Some(id),
+                ..
+            } => format!("rexipe build {id} --yes"),
+            Self::Build {
+                target_id: None, ..
+            } => "rexipe build --yes".into(),
+            Self::SetEnabled { id, enabled: true } => format!("rexipe enable {id}"),
+            Self::SetEnabled { id, enabled: false } => format!("rexipe disable {id}"),
+            Self::SetPin { id, pin: true } => format!("rexipe pin {id}"),
+            Self::SetPin { id, pin: false } => format!("rexipe unpin {id}"),
+            Self::SetService { id, enabled } => format!(
+                "rexipe service {} {id}",
+                if *enabled { "enable" } else { "disable" }
+            ),
+            Self::Remove { ids } => format!("rexipe remove {}", ids.join(" ")),
+            Self::Add { source } => format!("rexipe add {source}"),
+            Self::Clean { .. } => "rexipe clean".into(),
+            Self::Rollback => "rexipe rollback".into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum JobOutcome {
+    List(Vec<PluginListItem>),
+    Outdated(Vec<OutdatedEntry>),
+    Doctor(DoctorReport),
+    Services(Vec<ServiceStatusItem>),
+    BuildPlan(BuildPlan),
+    CleanDryRun(CleanReport),
+    Sync(SyncReport),
+    Update(UpdateReport),
+    Build(BuildReport),
+    FlagUpdated {
+        id: String,
+        action: String,
+        report: SyncReport,
+    },
+    Removed {
+        ids: Vec<String>,
+        report: SyncReport,
+    },
+    Added {
+        source: String,
+        report: SyncReport,
+    },
+    Cleaned(CleanReport),
+    RolledBack(RollbackReport),
+    ServiceChanged,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum JobFailure {
+    Cancelled,
+    Command {
+        message: String,
+        rollback: Option<String>,
+        post_commit: bool,
+    },
+    Unknown(String),
+}
+
+impl JobFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::Cancelled => "Cancelled".into(),
+            Self::Command {
+                message,
+                rollback,
+                post_commit,
+            } => {
+                if *post_commit {
+                    format!("Committed, cleanup failed: {message}")
+                } else if let Some(status) = rollback {
+                    format!("{message} (rollback: {status})")
+                } else {
+                    message.clone()
+                }
+            }
+            Self::Unknown(message) => format!("Result unknown: {message}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum JobEvent {
+    Progress {
+        job_id: JobId,
+        event: ProgressEvent,
+    },
+    Finished {
+        job_id: JobId,
+        result: Result<JobOutcome, JobFailure>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    StartQuery(JobId, JobRequest),
+    StartWrite(JobId, JobRequest),
+    CancelQuery(JobId),
+    PersistState(PersistedState),
+    Close,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunningJob {
+    pub id: JobId,
+    pub request: JobRequest,
+    pub stage_hint: Option<String>,
+    pub cancelling: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptKind {
+    Search,
+    AddPlugin,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptState {
+    pub kind: PromptKind,
+    pub title: String,
+    pub label: String,
+    pub value: String,
+    pub placeholder: String,
+    pub help: String,
+    previous_selection: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmState {
+    title: String,
+    content: Vec<String>,
+    rows: Vec<String>,
+    scroll: usize,
+    reached: usize,
+    request: JobRequest,
+}
+
+impl ConfirmState {
+    fn expose(&mut self, height: usize) {
+        if self.scroll <= self.reached {
+            self.reached = self
+                .reached
+                .max((self.scroll + height).min(self.rows.len()));
+        }
+    }
+
+    fn reviewed(&self, height: usize) -> bool {
+        height > 0 && self.reached == self.rows.len() && self.scroll + height >= self.rows.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ViewMode {
+    List,
+    Details { scroll: usize },
+    Help { scroll: usize },
+    Log,
+    Doctor { scroll: usize },
+    Services { scroll: usize },
+    Prompt(PromptState),
+    Confirm(ConfirmState),
+}
+
+#[derive(Debug, Clone)]
+struct LogEntry {
+    spans: Vec<StyledSpan>,
+    rows: Vec<LogLine>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogBuffer {
+    pub title: String,
+    entries: VecDeque<LogEntry>,
+    width: usize,
+    rows: usize,
+    pub follow: bool,
+    pub scroll: usize,
+    pub paused_new: usize,
+    pub dropped: usize,
+}
+
+impl Default for LogBuffer {
+    fn default() -> Self {
+        Self {
+            title: "Activity".into(),
+            entries: VecDeque::new(),
+            width: 118,
+            rows: 0,
+            follow: true,
+            scroll: 0,
+            paused_new: 0,
+            dropped: 0,
+        }
+    }
+}
+
+impl LogBuffer {
+    pub fn push(&mut self, stream: &str, text: &str, tone: Tone) {
+        self.push_line(stream, None, text, tone);
+    }
+
+    fn push_line(&mut self, stream: &str, id: Option<&str>, text: &str, tone: Tone) {
+        if self.entries.len() == MAX_LOG_ENTRIES {
+            let dropped = self.entries.pop_front().unwrap().rows.len();
+            self.rows -= dropped;
+            self.dropped += 1;
+            self.scroll = self.scroll.saturating_sub(dropped);
+        }
+        let prefix = id.map_or_else(|| format!("{stream}  "), |id| format!("{id}  {stream}  "));
+        let mut spans = vec![StyledSpan::styled(
+            prefix,
+            if stream == "stderr" {
+                Tone::Warn
+            } else {
+                Tone::Muted
+            },
+        )];
+        let end = text.floor_char_boundary(MAX_LOG_BYTES.min(text.len()));
+        spans.extend(parse_ansi_spans(&text[..end], tone));
+        if end < text.len() {
+            spans.push(StyledSpan::styled(" [truncated]", Tone::Muted));
+        }
+        let rows = wrap_spans(&spans, self.width);
+        self.rows += rows.len();
+        self.entries.push_back(LogEntry { spans, rows });
+        if !self.follow {
+            self.paused_new += 1;
+        }
+    }
+
+    fn reflow(&mut self, width: usize) {
+        if self.width == width {
+            return;
+        }
+        self.width = width;
+        let mut before = 0;
+        let mut anchor = None;
+        self.rows = 0;
+        for entry in &mut self.entries {
+            let count = entry.rows.len();
+            entry.rows = wrap_spans(&entry.spans, width);
+            if anchor.is_none() && self.scroll < before + count {
+                anchor = Some(self.rows + (self.scroll - before).min(entry.rows.len() - 1));
+            }
+            before += count;
+            self.rows += entry.rows.len();
+        }
+        self.scroll = anchor.unwrap_or(0);
+    }
+
+    pub fn clear_for(&mut self, title: impl Into<String>) {
+        self.title = title.into();
+        self.entries.clear();
+        self.rows = 0;
+        self.follow = true;
+        self.scroll = 0;
+        self.paused_new = 0;
+        self.dropped = 0;
+    }
+
+    pub fn max_scroll(&self, view_rows: usize) -> usize {
+        self.rows.saturating_sub(view_rows.max(1))
+    }
+
+    pub fn scroll_up(&mut self, amount: usize, view_rows: usize) {
+        if self.follow {
+            self.scroll = self.max_scroll(view_rows);
+            self.follow = false;
+        }
+        self.scroll = self.scroll.saturating_sub(amount);
+    }
+
+    pub fn scroll_down(&mut self, amount: usize, view_rows: usize) {
+        let max = self.max_scroll(view_rows);
+        if self.follow {
+            return;
+        }
+        self.scroll = (self.scroll + amount).min(max);
+        if self.scroll >= max {
+            self.follow = true;
+            self.paused_new = 0;
+        }
+    }
+
+    pub fn resume_follow(&mut self, view_rows: usize) {
+        self.follow = true;
+        self.paused_new = 0;
+        self.scroll = self.max_scroll(view_rows);
+    }
+}
+
+pub struct ManagerState {
+    pub viewport: Viewport,
+    pub config_readonly: bool,
+    pub lockfile_readonly: bool,
+    pub plugins: Vec<PluginListItem>,
+    pub outdated: BTreeMap<String, OutdatedEntry>,
+    pub doctor: Option<DoctorReport>,
+    pub services: Vec<ServiceStatusItem>,
+    pub filter: FilterKind,
+    pub query: String,
+    pub selected_id: Option<String>,
+    pub marks: BTreeSet<String>,
+    pub mode: ViewMode,
+    details_scroll: Option<usize>,
+    pub status: String,
+    pub status_tone: Tone,
+    pub query_job: Option<RunningJob>,
+    pub write_job: Option<RunningJob>,
+    pub log: LogBuffer,
+    pub dirty: bool,
+    next_job_id: JobId,
+}
+
+impl ManagerState {
+    pub fn new(config_readonly: bool, lockfile_readonly: bool) -> Self {
+        Self {
+            viewport: Viewport::default(),
+            config_readonly,
+            lockfile_readonly,
+            plugins: Vec::new(),
+            outdated: BTreeMap::new(),
+            doctor: None,
+            services: Vec::new(),
+            filter: FilterKind::All,
+            query: String::new(),
+            selected_id: None,
+            marks: BTreeSet::new(),
+            mode: ViewMode::List,
+            details_scroll: None,
+            status: "Loading...".into(),
+            status_tone: Tone::Muted,
+            query_job: None,
+            write_job: None,
+            log: LogBuffer::default(),
+            dirty: true,
+            next_job_id: 1,
+        }
+    }
+
+    pub fn init(&mut self, viewport: Viewport, persisted: Option<PersistedState>) -> Vec<Effect> {
+        self.viewport = viewport;
+        self.log
+            .reflow(viewport.width.saturating_sub(2).max(1) as usize);
+        if let Some(p) = persisted {
+            self.filter = p.filter;
+            self.query = p.query;
+            self.selected_id = p.selected;
+        }
+        self.dirty = true;
+        self.start_query(JobRequest::List)
+    }
+
+    pub fn persisted_state(&self) -> PersistedState {
+        PersistedState {
+            filter: self.filter,
+            query: self.query.clone(),
+            selected: self.selected_id.clone(),
+        }
+    }
+
+    pub fn resize(&mut self, width: u16, height: u16) {
+        let new_vp = Viewport { width, height };
+        if self.viewport != new_vp {
+            self.viewport = new_vp;
+            self.log.reflow(width.saturating_sub(2).max(1) as usize);
+            if !new_vp.is_wide() {
+                self.details_scroll = None;
+            }
+            self.reflow_confirmation();
+            self.dirty = true;
+        }
+    }
+
+    pub fn visible_plugins(&self) -> Vec<&PluginListItem> {
+        let q = self.search_query().trim().to_ascii_lowercase();
+        self.plugins
+            .iter()
+            .filter(|item| {
+                let filter_ok = match self.filter {
+                    FilterKind::All => true,
+                    FilterKind::Outdated => self
+                        .outdated
+                        .get(&item.id)
+                        .is_some_and(|entry| entry.outdated),
+                    FilterKind::NeedsBuild => item.needs_build,
+                    FilterKind::Disabled => !item.enabled,
+                    FilterKind::Pinned => item.pin,
+                    FilterKind::Missing => !item.installed,
+                };
+                if !filter_ok {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                item.id.to_ascii_lowercase().contains(&q)
+                    || item.source.to_ascii_lowercase().contains(&q)
+                    || item
+                        .blocks
+                        .iter()
+                        .any(|b| b.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    fn search_query(&self) -> &str {
+        match &self.mode {
+            ViewMode::Prompt(prompt) if prompt.kind == PromptKind::Search => &prompt.value,
+            _ => &self.query,
+        }
+    }
+
+    pub fn selected_plugin(&self) -> Option<&PluginListItem> {
+        let visible = self.visible_plugins();
+        if let Some(id) = &self.selected_id {
+            if let Some(found) = visible.iter().find(|p| &p.id == id) {
+                return Some(*found);
+            }
+        }
+        visible.first().copied()
+    }
+
+    fn ensure_selection(&mut self) {
+        if let Some(item) = self.selected_plugin() {
+            if self.selected_id.as_deref() != Some(&item.id) {
+                self.selected_id = Some(item.id.clone());
+                self.details_scroll = None;
+            }
+        }
+    }
+
+    fn alloc_job_id(&mut self) -> JobId {
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        id
+    }
+
+    fn start_query(&mut self, req: JobRequest) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if let Some(prev) = self.query_job.take() {
+            effects.push(Effect::CancelQuery(prev.id));
+        }
+        let job_id = self.alloc_job_id();
+        self.log.push("cmd", &req.display_command(), Tone::Accent);
+        self.query_job = Some(RunningJob {
+            id: job_id,
+            request: req.clone(),
+            stage_hint: None,
+            cancelling: false,
+        });
+        self.dirty = true;
+        effects.push(Effect::StartQuery(job_id, req));
+        effects
+    }
+
+    fn start_write(&mut self, req: JobRequest) -> Vec<Effect> {
+        if self.write_job.is_some() {
+            self.status = "A write operation is already running".into();
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        }
+        let job_id = self.alloc_job_id();
+        if matches!(req, JobRequest::Build { .. }) {
+            self.log.clear_for("Build log");
+            self.mode = ViewMode::Log;
+        }
+        self.log.push("cmd", &req.display_command(), Tone::Accent);
+        self.write_job = Some(RunningJob {
+            id: job_id,
+            request: req.clone(),
+            stage_hint: None,
+            cancelling: false,
+        });
+        self.dirty = true;
+        vec![Effect::StartWrite(job_id, req)]
+    }
+
+    fn open_confirm(
+        &mut self,
+        title: impl Into<String>,
+        warning: Option<String>,
+        lines: Vec<String>,
+        request: JobRequest,
+    ) {
+        let content = warning.into_iter().chain(lines).collect();
+        self.mode = ViewMode::Confirm(ConfirmState {
+            title: title.into(),
+            content,
+            rows: Vec::new(),
+            scroll: 0,
+            reached: 0,
+            request,
+        });
+        self.reflow_confirmation();
+        self.dirty = true;
+    }
+
+    fn confirm_body_rows(&self) -> usize {
+        if self.viewport.width < 20 || self.viewport.height < 6 {
+            return 0;
+        }
+        self.viewport.body_height().saturating_sub(1)
+    }
+
+    fn reflow_confirmation(&mut self) {
+        let height = self.confirm_body_rows();
+        let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+        if let ViewMode::Confirm(c) = &mut self.mode {
+            c.rows = c
+                .content
+                .iter()
+                .flat_map(|line| wrap_text(line, width))
+                .collect();
+            c.scroll = 0;
+            c.reached = 0;
+            c.expose(height);
+        }
+    }
+
+    pub fn handle_call(&mut self, method: &str, args: &serde_json::Value) -> Vec<Effect> {
+        match method {
+            "refresh" => self.start_query(JobRequest::List),
+            "outdated" => self.start_query(JobRequest::Outdated),
+            "doctor" => self.start_query(JobRequest::Doctor),
+            "services" => self.start_query(JobRequest::Services),
+            "select" => {
+                if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
+                    self.selected_id = Some(id.to_string());
+                    self.ensure_selection();
+                    self.dirty = true;
+                    return vec![Effect::PersistState(self.persisted_state())];
+                }
+                Vec::new()
+            }
+            "filter" => {
+                if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
+                    self.query = q.to_string();
+                    self.ensure_selection();
+                    self.dirty = true;
+                    return vec![Effect::PersistState(self.persisted_state())];
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn handle_scroll(&mut self, delta: i32) -> Vec<Effect> {
+        if delta == 0 {
+            return Vec::new();
+        }
+        let steps = delta.unsigned_abs() as usize;
+        let scroll_limit = match &self.mode {
+            ViewMode::List if self.details_scroll.is_some() => {
+                let width = self
+                    .viewport
+                    .width
+                    .saturating_sub(self.viewport.width / 2 + 1);
+                Some(self.render_details(0, width))
+            }
+            ViewMode::Details { .. } => Some(self.render_details(0, self.viewport.width)),
+            ViewMode::Help { .. } => Some(self.render_help(0)),
+            ViewMode::Doctor { .. } => Some(self.render_doctor(0)),
+            ViewMode::Services { .. } => Some(self.render_services(0)),
+            _ => None,
+        }
+        .and_then(|node| match node {
+            Node::KvList { total_rows, .. } => {
+                Some(total_rows.saturating_sub(self.viewport.body_height().saturating_sub(1)))
+            }
+            _ => None,
+        })
+        .unwrap_or(0);
+        match &mut self.mode {
+            ViewMode::List if self.details_scroll.is_some() => {
+                if let Some(scroll) = &mut self.details_scroll {
+                    *scroll = scroll
+                        .saturating_add_signed(delta as isize)
+                        .min(scroll_limit);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            ViewMode::List => {
+                self.move_selection(delta);
+                vec![Effect::PersistState(self.persisted_state())]
+            }
+            ViewMode::Log => {
+                let rows = self.log_body_rows();
+                if delta < 0 {
+                    self.log.scroll_up(steps, rows);
+                } else {
+                    self.log.scroll_down(steps, rows);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            ViewMode::Details { scroll }
+            | ViewMode::Help { scroll }
+            | ViewMode::Doctor { scroll }
+            | ViewMode::Services { scroll } => {
+                *scroll = scroll
+                    .saturating_add_signed(delta as isize)
+                    .min(scroll_limit);
+                self.dirty = true;
+                Vec::new()
+            }
+            ViewMode::Confirm(_) => {
+                self.scroll_confirmation(delta);
+                Vec::new()
+            }
+            ViewMode::Prompt(_) => Vec::new(),
+        }
+    }
+
+    pub fn handle_click_row(&mut self, id: &str) -> Vec<Effect> {
+        if !matches!(self.mode, ViewMode::List) {
+            return Vec::new();
+        }
+        if self.visible_plugins().iter().any(|item| item.id == id) {
+            self.selected_id = Some(id.into());
+            self.details_scroll = None;
+            self.dirty = true;
+            return vec![Effect::PersistState(self.persisted_state())];
+        }
+        Vec::new()
+    }
+
+    pub fn handle_key(&mut self, key: &str, text: Option<&str>) -> Vec<Effect> {
+        let normalized = normalize_key(key, text);
+        if normalized == "ctrl+c"
+            || (normalized == "q" && !matches!(self.mode, ViewMode::Prompt(_)))
+        {
+            return vec![Effect::Close];
+        }
+        match &self.mode {
+            ViewMode::Prompt(_) => self.handle_prompt_key(&normalized, text),
+            ViewMode::Confirm(_) => self.handle_confirm_key(&normalized),
+            ViewMode::Log => self.handle_log_key(&normalized),
+            ViewMode::Details { .. }
+            | ViewMode::Help { .. }
+            | ViewMode::Doctor { .. }
+            | ViewMode::Services { .. } => self.handle_overlay_key(&normalized),
+            ViewMode::List => self.handle_list_key(&normalized),
+        }
+    }
+
+    fn handle_prompt_key(&mut self, key: &str, text: Option<&str>) -> Vec<Effect> {
+        match key {
+            "esc" | "ctrl+c" => {
+                let ViewMode::Prompt(prompt) = std::mem::replace(&mut self.mode, ViewMode::List)
+                else {
+                    return Vec::new();
+                };
+                if prompt.kind == PromptKind::Search {
+                    self.selected_id = prompt.previous_selection;
+                    self.ensure_selection();
+                    self.dirty = true;
+                    return vec![Effect::PersistState(self.persisted_state())];
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            "enter" => {
+                let prompt = match std::mem::replace(&mut self.mode, ViewMode::List) {
+                    ViewMode::Prompt(p) => p,
+                    other => {
+                        self.mode = other;
+                        return Vec::new();
+                    }
+                };
+                self.dirty = true;
+                match prompt.kind {
+                    PromptKind::Search => {
+                        self.query = prompt.value.trim().to_string();
+                        self.ensure_selection();
+                        vec![Effect::PersistState(self.persisted_state())]
+                    }
+                    PromptKind::AddPlugin => {
+                        let source = prompt.value.trim().to_string();
+                        if source.is_empty() {
+                            self.status = "Add cancelled: empty source".into();
+                            self.status_tone = Tone::Muted;
+                            return Vec::new();
+                        }
+                        self.open_confirm(
+                            format!("Add {source}"),
+                            None,
+                            vec![
+                                format!("Source: {source}"),
+                                "Adds this plugin to plugins.toml and syncs.".into(),
+                            ],
+                            JobRequest::Add { source },
+                        );
+                        Vec::new()
+                    }
+                }
+            }
+            "backspace" => {
+                if let ViewMode::Prompt(p) = &mut self.mode {
+                    p.value.pop();
+                    self.ensure_selection();
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            _ => {
+                let input = text.or_else(|| {
+                    if key.chars().count() == 1 {
+                        Some(key)
+                    } else if key == "space" {
+                        Some(" ")
+                    } else {
+                        None
+                    }
+                });
+                if let Some(s) = input {
+                    if !s.is_empty() && !s.chars().any(char::is_control) {
+                        if let ViewMode::Prompt(p) = &mut self.mode {
+                            let available = MAX_INPUT_BYTES.saturating_sub(p.value.len());
+                            p.value
+                                .push_str(&s[..s.floor_char_boundary(available.min(s.len()))]);
+                            self.ensure_selection();
+                            self.dirty = true;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn scroll_confirmation(&mut self, delta: i32) {
+        let height = self.confirm_body_rows();
+        if let ViewMode::Confirm(c) = &mut self.mode {
+            c.scroll = c
+                .scroll
+                .saturating_add_signed(delta as isize)
+                .min(c.rows.len().saturating_sub(height))
+                .min(c.reached);
+            c.expose(height);
+            self.dirty = true;
+        }
+    }
+
+    fn handle_confirm_key(&mut self, key: &str) -> Vec<Effect> {
+        let height = self.confirm_body_rows();
+        match key {
+            "n" | "esc" => {
+                self.mode = ViewMode::List;
+                self.status = "Cancelled".into();
+                self.status_tone = Tone::Muted;
+                self.dirty = true;
+            }
+            "j" | "down" => self.scroll_confirmation(1),
+            "k" | "up" => self.scroll_confirmation(-1),
+            "pgdn" | "ctrl+d" => self.scroll_confirmation(height as i32),
+            "pgup" | "ctrl+u" => self.scroll_confirmation(-(height as i32)),
+            "g" | "home" => self.scroll_confirmation(i32::MIN),
+            "y" => {
+                if let ViewMode::Confirm(c) = &self.mode {
+                    if c.reviewed(height) && self.write_job.is_none() {
+                        let req = c.request.clone();
+                        self.mode = ViewMode::List;
+                        return self.start_write(req);
+                    }
+                }
+                self.status = if self.write_job.is_some() {
+                    "Wait for the current write to finish"
+                } else {
+                    "Scroll to the bottom before confirming"
+                }
+                .into();
+                self.status_tone = Tone::Warn;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn log_body_rows(&self) -> usize {
+        self.viewport.body_height().saturating_sub(1)
+    }
+
+    fn handle_log_key(&mut self, key: &str) -> Vec<Effect> {
+        let rows = self.log_body_rows();
+        match key {
+            "esc" | "l" => {
+                self.mode = ViewMode::List;
+                self.dirty = true;
+                Vec::new()
+            }
+            "k" | "up" => {
+                self.log.scroll_up(1, rows);
+                self.dirty = true;
+                Vec::new()
+            }
+            "j" | "down" => {
+                if self.log.follow {
+                    self.log.scroll_up(0, rows);
+                } else {
+                    self.log.scroll_down(1, rows);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            "pgup" | "ctrl+u" => {
+                self.log.scroll_up(rows.max(1), rows);
+                self.dirty = true;
+                Vec::new()
+            }
+            "pgdn" | "ctrl+d" => {
+                self.log.scroll_down(rows.max(1), rows);
+                self.dirty = true;
+                Vec::new()
+            }
+            "space" => {
+                if self.log.follow {
+                    self.log.scroll_up(0, rows);
+                } else {
+                    self.log.resume_follow(rows);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            "g" | "home" => {
+                self.log.follow = false;
+                self.log.scroll = 0;
+                self.dirty = true;
+                Vec::new()
+            }
+            "G" | "end" => {
+                self.log.resume_follow(rows);
+                self.dirty = true;
+                Vec::new()
+            }
+            "c" => self.cancel_active_query(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_overlay_key(&mut self, key: &str) -> Vec<Effect> {
+        match key {
+            "esc" => {
+                self.mode = ViewMode::List;
+                self.dirty = true;
+                Vec::new()
+            }
+            "j" | "down" => self.handle_scroll(1),
+            "k" | "up" => self.handle_scroll(-1),
+            "pgdn" | "ctrl+d" => self.handle_scroll(self.viewport.body_height() as i32),
+            "pgup" | "ctrl+u" => self.handle_scroll(-(self.viewport.body_height() as i32)),
+            "g" | "home" => {
+                match &mut self.mode {
+                    ViewMode::Details { scroll }
+                    | ViewMode::Help { scroll }
+                    | ViewMode::Doctor { scroll }
+                    | ViewMode::Services { scroll } => *scroll = 0,
+                    _ => {}
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            "r" => {
+                if matches!(self.mode, ViewMode::Doctor { .. }) {
+                    self.start_query(JobRequest::Doctor)
+                } else if matches!(self.mode, ViewMode::Services { .. }) {
+                    self.start_query(JobRequest::Services)
+                } else {
+                    self.start_query(JobRequest::List)
+                }
+            }
+            "c" => self.cancel_active_query(),
+            "o" | "d" | "v" | "b" | "B" | "C" => {
+                self.mode = ViewMode::List;
+                self.dirty = true;
+                self.handle_list_key(key)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn cancel_active_query(&mut self) -> Vec<Effect> {
+        if let Some(job) = self.query_job.as_mut().filter(|job| !job.cancelling) {
+            job.cancelling = true;
+            self.dirty = true;
+            return vec![Effect::CancelQuery(job.id)];
+        }
+        Vec::new()
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let visible = self.visible_plugins();
+        if visible.is_empty() {
+            return;
+        }
+        let current_idx = self
+            .selected_id
+            .as_ref()
+            .and_then(|id| visible.iter().position(|p| &p.id == id))
+            .unwrap_or(0);
+        let next_idx = if delta < 0 {
+            current_idx.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            (current_idx + delta as usize).min(visible.len() - 1)
+        };
+        self.selected_id = Some(visible[next_idx].id.clone());
+        self.dirty = true;
+    }
+
+    fn handle_list_key(&mut self, key: &str) -> Vec<Effect> {
+        match key {
+            "esc" if self.details_scroll.take().is_some() => {
+                self.dirty = true;
+                Vec::new()
+            }
+            "esc" => {
+                if !self.query.is_empty()
+                    || self.filter != FilterKind::All
+                    || !self.marks.is_empty()
+                {
+                    self.query.clear();
+                    self.filter = FilterKind::All;
+                    self.marks.clear();
+                    self.ensure_selection();
+                    self.dirty = true;
+                    return vec![Effect::PersistState(self.persisted_state())];
+                }
+                vec![Effect::Close]
+            }
+            "j" | "down" => self.handle_scroll(1),
+            "k" | "up" => self.handle_scroll(-1),
+            "tab" if self.viewport.is_wide() && self.selected_plugin().is_some() => {
+                self.details_scroll = if self.details_scroll.is_some() {
+                    None
+                } else {
+                    Some(0)
+                };
+                self.dirty = true;
+                Vec::new()
+            }
+            "g" | "home" if self.details_scroll.is_some() => self.handle_scroll(i32::MIN),
+            "G" | "end" if self.details_scroll.is_some() => self.handle_scroll(i32::MAX),
+            "g" | "home" => {
+                let first = self.visible_plugins().first().map(|p| p.id.clone());
+                if let Some(id) = first {
+                    self.selected_id = Some(id);
+                    self.dirty = true;
+                    return vec![Effect::PersistState(self.persisted_state())];
+                }
+                Vec::new()
+            }
+            "G" | "end" => {
+                let last = self.visible_plugins().last().map(|p| p.id.clone());
+                if let Some(id) = last {
+                    self.selected_id = Some(id);
+                    self.dirty = true;
+                    return vec![Effect::PersistState(self.persisted_state())];
+                }
+                Vec::new()
+            }
+            "pgdn" | "ctrl+d" => self.handle_scroll(self.viewport.body_height() as i32),
+            "pgup" | "ctrl+u" => self.handle_scroll(-(self.viewport.body_height() as i32)),
+            "space" if !self.lockfile_readonly => {
+                if let Some(id) = self
+                    .selected_plugin()
+                    .filter(|p| p.editable)
+                    .map(|p| p.id.clone())
+                {
+                    if !self.marks.remove(&id) {
+                        self.marks.insert(id);
+                    }
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            "/" => {
+                self.mode = ViewMode::Prompt(PromptState {
+                    kind: PromptKind::Search,
+                    title: "Search plugins".into(),
+                    label: "Query".into(),
+                    value: self.query.clone(),
+                    placeholder: "filter by id, source, or block...".into(),
+                    help: "Enter apply · Esc cancel".into(),
+                    previous_selection: self.selected_id.clone(),
+                });
+                self.dirty = true;
+                Vec::new()
+            }
+            "f" => {
+                self.filter = self.filter.next();
+                self.ensure_selection();
+                self.dirty = true;
+                vec![Effect::PersistState(self.persisted_state())]
+            }
+            "enter" => {
+                if self.selected_plugin().is_some() {
+                    self.mode = ViewMode::Details { scroll: 0 };
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            "?" | "h" => {
+                self.mode = ViewMode::Help { scroll: 0 };
+                self.dirty = true;
+                Vec::new()
+            }
+            "l" => {
+                self.mode = ViewMode::Log;
+                self.dirty = true;
+                Vec::new()
+            }
+            "c" => self.cancel_active_query(),
+            "r" => self.start_query(JobRequest::List),
+            "o" => self.start_query(JobRequest::Outdated),
+            "d" => self.start_query(JobRequest::Doctor),
+            "v" => self.start_query(JobRequest::Services),
+            "e" if !self.lockfile_readonly => self.prompt_toggle_enabled(),
+            "p" if !self.lockfile_readonly => self.prompt_toggle_pin(),
+            "b" if !self.lockfile_readonly => self.request_build_plan(),
+            "B" if !self.lockfile_readonly => self.start_query(JobRequest::BuildPlan {
+                target_id: None,
+                force: false,
+            }),
+            "x" if !self.lockfile_readonly => self.prompt_remove(),
+            "E" | "D" => {
+                let enabled = key == "E";
+                if let Some(p) = self
+                    .selected_plugin()
+                    .filter(|p| p.has_service && (!enabled || p.enabled))
+                {
+                    let req = JobRequest::SetService {
+                        id: p.id.clone(),
+                        enabled,
+                    };
+                    self.open_confirm(req.label(), None, vec![req.display_command()], req);
+                }
+                Vec::new()
+            }
+            "s" => {
+                let locked = self.config_readonly || self.lockfile_readonly;
+                let req = JobRequest::Sync { locked };
+                self.open_confirm(
+                    if locked {
+                        "Sync locked"
+                    } else {
+                        "Sync plugins"
+                    },
+                    None,
+                    vec![req.display_command()],
+                    req,
+                );
+                Vec::new()
+            }
+            "u" | "U" if !self.lockfile_readonly => {
+                let target = if key == "U" {
+                    None
+                } else {
+                    let Some(p) = self.selected_plugin().filter(|p| {
+                        p.enabled && !p.pin && !p.dev && !p.source.starts_with("path:")
+                    }) else {
+                        return Vec::new();
+                    };
+                    Some(p.id.clone())
+                };
+                let title = target.as_ref().map_or_else(
+                    || "Update all unpinned plugins".into(),
+                    |id| format!("Update {id}"),
+                );
+                self.open_confirm(
+                    title,
+                    None,
+                    vec!["Fetch upstream revisions, update lockfile, and reload Rex.".into()],
+                    JobRequest::Update { target_id: target },
+                );
+                Vec::new()
+            }
+            "a" => {
+                if self.config_readonly || self.lockfile_readonly {
+                    self.status = "Configuration or lockfile is read-only".into();
+                    self.status_tone = Tone::Warn;
+                    self.dirty = true;
+                    return Vec::new();
+                }
+                self.mode = ViewMode::Prompt(PromptState {
+                    kind: PromptKind::AddPlugin,
+                    title: "Add plugin".into(),
+                    label: "Source".into(),
+                    value: String::new(),
+                    placeholder: "github:owner/repo or path:/local/dir".into(),
+                    help: "Enter continue · Esc cancel".into(),
+                    previous_selection: None,
+                });
+                self.dirty = true;
+                Vec::new()
+            }
+            "C" => self.start_query(JobRequest::CleanDryRun),
+            "R" if !self.lockfile_readonly => {
+                self.open_confirm(
+                    "Rollback generation",
+                    Some("Restores the previous manifest, lockfile, and git checkouts.".into()),
+                    vec!["Run `rexipe rollback` to revert to the previous generation.".into()],
+                    JobRequest::Rollback,
+                );
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn prompt_toggle_enabled(&mut self) -> Vec<Effect> {
+        let Some((id, source, enabled, editable)) = self
+            .selected_plugin()
+            .map(|p| (p.id.clone(), p.source.clone(), p.enabled, p.editable))
+        else {
+            return Vec::new();
+        };
+        if !editable {
+            self.status = format!("'{id}' is read-only or transitive");
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        }
+        let next_enabled = !enabled;
+        let title = if next_enabled {
+            format!("Enable {id}")
+        } else {
+            format!("Disable {id}")
+        };
+        self.open_confirm(
+            title,
+            None,
+            vec![
+                format!("Plugin: {id}"),
+                format!("Source: {source}"),
+                format!(
+                    "Action: set enabled = {} and sync Rex",
+                    if next_enabled { "true" } else { "false" }
+                ),
+            ],
+            JobRequest::SetEnabled {
+                id,
+                enabled: next_enabled,
+            },
+        );
+        Vec::new()
+    }
+
+    fn prompt_toggle_pin(&mut self) -> Vec<Effect> {
+        let Some((id, pin, editable)) = self
+            .selected_plugin()
+            .map(|p| (p.id.clone(), p.pin, p.editable))
+        else {
+            return Vec::new();
+        };
+        if !editable {
+            self.status = format!("'{id}' is read-only or transitive");
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        }
+        let next_pin = !pin;
+        let title = if next_pin {
+            format!("Pin {id}")
+        } else {
+            format!("Unpin {id}")
+        };
+        self.open_confirm(
+            title,
+            None,
+            vec![
+                format!("Plugin: {id}"),
+                format!(
+                    "Action: set pin = {} and sync Rex",
+                    if next_pin { "true" } else { "false" }
+                ),
+            ],
+            JobRequest::SetPin { id, pin: next_pin },
+        );
+        Vec::new()
+    }
+
+    fn request_build_plan(&mut self) -> Vec<Effect> {
+        let Some(p) = self
+            .selected_plugin()
+            .filter(|p| p.enabled && p.build_cmd.is_some())
+        else {
+            return Vec::new();
+        };
+        let req = JobRequest::BuildPlan {
+            target_id: Some(p.id.clone()),
+            force: !p.needs_build,
+        };
+        self.start_query(req)
+    }
+
+    fn prompt_remove(&mut self) -> Vec<Effect> {
+        let ids: Vec<String> = if !self.marks.is_empty() {
+            self.marks.iter().cloned().collect()
+        } else if let Some(item) = self.selected_plugin().filter(|p| p.editable) {
+            vec![item.id.clone()]
+        } else {
+            return Vec::new();
+        };
+        let title = if ids.len() > 1 {
+            format!("Remove {} plugins", ids.len())
+        } else {
+            format!("Remove {}", ids[0])
+        };
+        let mut lines = vec![format!("Will remove from plugins.toml: {}", ids.join(", "))];
+        lines.push("Services for removed plugins will also be disabled.".into());
+        self.open_confirm(
+            title,
+            Some("This edits plugins.toml and syncs immediately.".into()),
+            lines,
+            JobRequest::Remove { ids },
+        );
+        Vec::new()
+    }
+
+    pub fn on_job_event(&mut self, event: JobEvent) -> Vec<Effect> {
+        match event {
+            JobEvent::Progress { job_id, event } => {
+                let is_query = self.query_job.as_ref().is_some_and(|j| j.id == job_id);
+                let is_write = self.write_job.as_ref().is_some_and(|j| j.id == job_id);
+                if !is_query && !is_write {
+                    return Vec::new();
+                }
+                match event {
+                    ProgressEvent::StageStart { id, stage } => {
+                        if let Some(j) = self.query_job.as_mut().filter(|j| j.id == job_id) {
+                            j.stage_hint = Some(format!("{stage} {id}"));
+                        }
+                        if let Some(j) = self.write_job.as_mut().filter(|j| j.id == job_id) {
+                            j.stage_hint = Some(format!("{stage} {id}"));
+                        }
+                        self.log
+                            .push("stage", &format!("[{id}] {stage}..."), Tone::Muted);
+                    }
+                    ProgressEvent::StageDone { id, stage, detail } => {
+                        self.log
+                            .push("stage", &format!("[{id}] {stage}: {detail}"), Tone::Ok);
+                    }
+                    ProgressEvent::OutputLine { id, stream, line } => {
+                        let base = if stream == "stderr" {
+                            Tone::Warn
+                        } else {
+                            Tone::Default
+                        };
+                        self.log.push_line(&stream, Some(&id), &line, base);
+                    }
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            JobEvent::Finished { job_id, result } => {
+                if self.query_job.as_ref().is_some_and(|j| j.id == job_id) {
+                    let job = self.query_job.take().unwrap();
+                    return self.finish_query(job.request, result);
+                }
+                if self.write_job.as_ref().is_some_and(|j| j.id == job_id) {
+                    let job = self.write_job.take().unwrap();
+                    return self.finish_write(job.request, result);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn finish_query(
+        &mut self,
+        request: JobRequest,
+        result: Result<JobOutcome, JobFailure>,
+    ) -> Vec<Effect> {
+        self.dirty = true;
+        match result {
+            Err(err) => {
+                self.status = if err == JobFailure::Cancelled {
+                    err.message()
+                } else {
+                    format!("{}: {}", request.label(), err.message())
+                };
+                self.status_tone = if err == JobFailure::Cancelled {
+                    Tone::Muted
+                } else {
+                    Tone::Danger
+                };
+                self.log.push("status", &self.status, self.status_tone);
+                Vec::new()
+            }
+            Ok(outcome) => match outcome {
+                JobOutcome::List(items) => {
+                    let count = items.iter().filter(|p| p.installed).count();
+                    self.marks
+                        .retain(|id| items.iter().any(|p| p.editable && &p.id == id));
+                    let needs_build = items.iter().filter(|p| p.needs_build).count();
+                    self.plugins = items;
+                    self.ensure_selection();
+                    if self.status == "Loading..."
+                        || self.status.ends_with(" installed")
+                        || self.status.ends_with(" needs build")
+                    {
+                        if needs_build > 0 {
+                            self.status = format!("{count} installed · {needs_build} needs build");
+                            self.status_tone = Tone::Warn;
+                        } else {
+                            self.status = format!("{count} installed");
+                            self.status_tone = Tone::Ok;
+                        }
+                    }
+                    vec![Effect::PersistState(self.persisted_state())]
+                }
+                JobOutcome::Outdated(entries) => {
+                    let outdated_count = entries.iter().filter(|e| e.outdated).count();
+                    self.outdated.clear();
+                    for entry in entries {
+                        self.outdated.insert(entry.id.clone(), entry);
+                    }
+                    if outdated_count == 0 {
+                        self.status = "All plugins current".into();
+                        self.status_tone = Tone::Ok;
+                    } else {
+                        self.status = format!("{outdated_count} plugin(s) outdated");
+                        self.status_tone = Tone::Warn;
+                    }
+                    Vec::new()
+                }
+                JobOutcome::Doctor(report) => {
+                    let issue_count = report.issues.len() + report.missing_bins.len();
+                    if issue_count == 0 {
+                        self.status = "Doctor: No issues found".into();
+                        self.status_tone = Tone::Ok;
+                    } else {
+                        self.status = format!("Doctor: {issue_count} issue(s)");
+                        self.status_tone = Tone::Warn;
+                    }
+                    self.doctor = Some(report);
+                    if matches!(self.mode, ViewMode::List | ViewMode::Doctor { .. }) {
+                        self.mode = ViewMode::Doctor { scroll: 0 };
+                    }
+                    Vec::new()
+                }
+                JobOutcome::Services(items) => {
+                    self.status = if items.is_empty() {
+                        "No services".into()
+                    } else {
+                        format!("{} service(s)", items.len())
+                    };
+                    self.status_tone = Tone::Default;
+                    self.services = items;
+                    if matches!(self.mode, ViewMode::List | ViewMode::Services { .. }) {
+                        self.mode = ViewMode::Services { scroll: 0 };
+                    }
+                    Vec::new()
+                }
+                JobOutcome::BuildPlan(plan) => {
+                    if !matches!(self.mode, ViewMode::List) {
+                        return Vec::new();
+                    }
+                    if plan.entries.is_empty() {
+                        self.status = "Nothing to build".into();
+                        self.status_tone = Tone::Muted;
+                        return Vec::new();
+                    }
+                    let mut lines = Vec::new();
+                    for item in &plan.entries {
+                        lines.push(format!("Plugin: {} ({})", item.id, item.rev));
+                        lines.push(format!("Source: {}", item.source));
+                        lines.push(format!("Cwd: {}", item.cwd.display()));
+                        lines.push(format!("Data: {}", item.data_dir.display()));
+                        lines.push(format!("$ {}", item.cmd));
+                    }
+                    self.open_confirm(
+                        "Build review",
+                        Some("Commands run with your permissions. External effects cannot be rolled back.".into()),
+                        lines,
+                        JobRequest::Build {
+                            target_id: plan.target,
+                            force: plan.force,
+                            plan_hash: plan.plan_hash,
+                        },
+                    );
+                    Vec::new()
+                }
+                JobOutcome::CleanDryRun(report) => {
+                    if !matches!(self.mode, ViewMode::List) {
+                        return Vec::new();
+                    }
+                    if report.removed_dirs.is_empty() {
+                        self.status = "Store is clean".into();
+                        self.status_tone = Tone::Ok;
+                        return Vec::new();
+                    }
+                    let lines: Vec<String> = report
+                        .removed_dirs
+                        .iter()
+                        .map(|p| format!("Remove: {}", p.display()))
+                        .collect();
+                    self.open_confirm(
+                        format!("Clean {} unused dir(s)", report.removed_dirs.len()),
+                        Some("Permanently deletes unused plugin checkouts.".into()),
+                        lines,
+                        JobRequest::Clean {
+                            expected_dirs: report.removed_dirs,
+                        },
+                    );
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    fn finish_write(
+        &mut self,
+        request: JobRequest,
+        result: Result<JobOutcome, JobFailure>,
+    ) -> Vec<Effect> {
+        self.dirty = true;
+        match result {
+            Err(err) => {
+                self.status = if matches!(
+                    err,
+                    JobFailure::Command {
+                        post_commit: true,
+                        ..
+                    }
+                ) {
+                    err.message()
+                } else {
+                    format!("{}: {}", request.label(), err.message())
+                };
+                self.status_tone = Tone::Danger;
+                self.log.push("stderr", &self.status, Tone::Danger);
+                self.start_query(JobRequest::List)
+            }
+            Ok(outcome) => {
+                match outcome {
+                    JobOutcome::Build(report) => {
+                        self.status = format!("build complete ({} built)", report.built.len());
+                        self.status_tone = Tone::Ok;
+                    }
+                    JobOutcome::Sync(report) => {
+                        self.status = format!("sync complete ({} synced)", report.synced.len());
+                        self.status_tone = Tone::Ok;
+                    }
+                    JobOutcome::Update(report) => {
+                        let changed = report.updated.iter().filter(|e| e.changed).count();
+                        self.status = format!("update complete ({changed} updated)");
+                        self.status_tone = Tone::Ok;
+                    }
+                    JobOutcome::FlagUpdated { id, action, .. } => {
+                        self.status = match action.as_str() {
+                            "disable" => format!("{id} disabled"),
+                            "enable" => format!("enable complete ({id})"),
+                            "pin" => format!("{id} pinned"),
+                            "unpin" => format!("{id} unpinned"),
+                            other => format!("{other} complete ({id})"),
+                        };
+                        self.status_tone = Tone::Ok;
+                    }
+                    JobOutcome::Removed { ids, .. } => {
+                        for id in &ids {
+                            self.marks.remove(id);
+                        }
+                        self.status = format!("removed {}", ids.join(", "));
+                        self.status_tone = Tone::Ok;
+                    }
+                    JobOutcome::Added { source, .. } => {
+                        self.status = format!("added {source}");
+                        self.status_tone = Tone::Ok;
+                    }
+                    JobOutcome::Cleaned(report) => {
+                        self.status = format!("cleaned {} dir(s)", report.removed_dirs.len());
+                        self.status_tone = Tone::Ok;
+                    }
+                    JobOutcome::RolledBack(_) => {
+                        self.status = "rollback complete".into();
+                        self.status_tone = Tone::Ok;
+                    }
+                    _ => {
+                        self.status = format!("{} complete", request.label());
+                        self.status_tone = Tone::Ok;
+                    }
+                }
+                self.log.push("status", &self.status, self.status_tone);
+                self.outdated.clear();
+                self.start_query(JobRequest::List)
+            }
+        }
+    }
+
+    pub fn render_view(&self) -> Node {
+        let (status, status_tone) = self.header_status();
+        let readonly_badge = match (self.config_readonly, self.lockfile_readonly) {
+            (true, _) => Some("read-only config".into()),
+            (false, true) => Some("read-only lock".into()),
+            _ => None,
+        };
+        let (body, footer, hints) = match &self.mode {
+            ViewMode::List => self.render_list_or_split(),
+            ViewMode::Details { scroll } => (
+                self.render_details(*scroll, self.viewport.width),
+                "Plugin details".into(),
+                vec![KeyHint::new("j/k", "Scroll"), KeyHint::new("Esc", "Back")],
+            ),
+            ViewMode::Help { scroll } => (
+                self.render_help(*scroll),
+                "Keyboard shortcuts".into(),
+                vec![KeyHint::new("Esc", "Back")],
+            ),
+            ViewMode::Log => (
+                self.render_log(),
+                if self.log.follow {
+                    "Follow".into()
+                } else if self.log.paused_new > 0 {
+                    format!("Paused · {} new", self.log.paused_new)
+                } else {
+                    "Paused".into()
+                },
+                vec![
+                    KeyHint::new("j/k", "Scroll"),
+                    KeyHint::new("G", "Follow"),
+                    KeyHint::new("Space", "Pause/Follow"),
+                    KeyHint::new("Esc", "Back"),
+                    KeyHint::new("q", "Close"),
+                ],
+            ),
+            ViewMode::Doctor { scroll } => (
+                self.render_doctor(*scroll),
+                "Environment diagnostics".into(),
+                vec![KeyHint::new("r", "Re-run"), KeyHint::new("Esc", "Back")],
+            ),
+            ViewMode::Services { scroll } => (
+                self.render_services(*scroll),
+                "Managed services".into(),
+                vec![KeyHint::new("r", "Refresh"), KeyHint::new("Esc", "Back")],
+            ),
+            ViewMode::Prompt(p) if p.kind == PromptKind::Search => {
+                let (body, _, _) = self.render_list_or_split();
+                (
+                    body,
+                    format!(" /{}▌", p.value),
+                    vec![
+                        KeyHint::new("Enter", "Apply"),
+                        KeyHint::new("Esc", "Cancel"),
+                    ],
+                )
+            }
+            ViewMode::Prompt(p) => (
+                Node::Prompt {
+                    title: p.title.clone(),
+                    label: p.label.clone(),
+                    value: p.value.clone(),
+                    placeholder: p.placeholder.clone(),
+                    help: p.help.clone(),
+                },
+                p.help.clone(),
+                vec![
+                    KeyHint::new("Enter", "Apply"),
+                    KeyHint::new("Esc", "Cancel"),
+                ],
+            ),
+            ViewMode::Confirm(c) => {
+                let height = self.confirm_body_rows();
+                let reviewed = c.reviewed(height) && self.write_job.is_none();
+                let mut hints = vec![
+                    KeyHint::new("n", "Cancel"),
+                    KeyHint::new("j/k", "Scroll"),
+                    KeyHint::new("q", "Close"),
+                ];
+                if reviewed {
+                    hints.insert(0, KeyHint::new("y", "Confirm"));
+                }
+                (
+                    Node::Confirm {
+                        title: c.title.clone(),
+                        lines: c.rows.iter().skip(c.scroll).take(height).cloned().collect(),
+                    },
+                    format!(
+                        "Review  {} / {}",
+                        (c.scroll + height).min(c.rows.len()),
+                        c.rows.len()
+                    ),
+                    hints,
+                )
+            }
+        };
+
+        Node::Page {
+            title: "rexipe".into(),
+            status,
+            status_tone,
+            readonly_badge,
+            body: Box::new(body),
+            footer,
+            hints,
+        }
+    }
+
+    fn header_status(&self) -> (String, Tone) {
+        if let Some(w) = &self.write_job {
+            let detail = w
+                .stage_hint
+                .as_deref()
+                .map(|s| format!("Writing ({s})..."))
+                .unwrap_or_else(|| format!("Writing: {}...", w.request.label()));
+            return (detail, Tone::Warn);
+        }
+        if let Some(q) = &self.query_job {
+            if q.cancelling {
+                return ("Cancelling...".into(), Tone::Muted);
+            }
+            let detail = q
+                .stage_hint
+                .as_deref()
+                .map(|s| format!("{}: {s}...", q.request.label()))
+                .unwrap_or_else(|| format!("{}...", q.request.label()));
+            return (detail, Tone::Accent);
+        }
+        (self.status.clone(), self.status_tone)
+    }
+
+    fn render_list_or_split(&self) -> (Node, String, Vec<KeyHint>) {
+        let width = self.viewport.width;
+        let wide = self.viewport.is_wide() && self.selected_plugin().is_some();
+        let left_width = if wide { width / 2 } else { width };
+        let table = self.render_table(left_width as usize);
+        let body = if wide {
+            Node::Split {
+                left_width,
+                focus: if self.details_scroll.is_some() {
+                    SplitFocus::Right
+                } else {
+                    SplitFocus::Left
+                },
+                left: Box::new(table),
+                right: Box::new(
+                    self.render_details(self.details_scroll.unwrap_or(0), width - left_width - 1),
+                ),
+            }
+        } else {
+            table
+        };
+
+        let mut footer_parts = vec!["r Refresh   o Updates   d Doctor   l Activity".to_string()];
+        if !self.config_readonly && !self.lockfile_readonly {
+            footer_parts.insert(0, "a Add plugin".into());
+        }
+        if self.write_job.is_some() {
+            footer_parts.insert(0, "Write continues if closed".into());
+        }
+        if !self.query.is_empty() {
+            footer_parts.push(format!("Search: {}", self.query));
+        }
+        if !self.marks.is_empty() {
+            footer_parts.push(format!("{} marked", self.marks.len()));
+        }
+        let footer = footer_parts.join(" · ");
+
+        let mut hints = vec![
+            KeyHint::new("q", "Close"),
+            KeyHint::new("?", "Actions"),
+            KeyHint::new("/", "Search"),
+            KeyHint::new("f", "Filter"),
+            KeyHint::new("Enter", "Details"),
+            KeyHint::new(
+                "j/k",
+                if self.details_scroll.is_some() {
+                    "Scroll details"
+                } else {
+                    "Move"
+                },
+            ),
+        ];
+        if wide {
+            hints.push(KeyHint::new(
+                "Tab",
+                if self.details_scroll.is_some() {
+                    "Focus list"
+                } else {
+                    "Focus details"
+                },
+            ));
+        }
+        if self.query_job.as_ref().is_some_and(|job| !job.cancelling) {
+            hints.insert(1, KeyHint::new("c", "Cancel"));
+        }
+        (body, footer, hints)
+    }
+
+    fn render_table(&self, width: usize) -> Node {
+        let visible = self.visible_plugins();
+        let selected_id = self.selected_id.as_deref();
+        let height = self.viewport.body_height().saturating_sub(2);
+        let selected = visible
+            .iter()
+            .position(|p| Some(p.id.as_str()) == selected_id)
+            .unwrap_or(0);
+        let start = selected
+            .saturating_sub(height / 2)
+            .min(visible.len().saturating_sub(height));
+        let show_daemon = width >= 43 && self.plugins.iter().any(|p| p.daemon.is_some());
+        let show_version = width >= if show_daemon { 56 } else { 43 };
+        let status_width = if width >= 36 { 17 } else { 9 };
+        let name_width = width.saturating_sub(
+            7 + status_width + usize::from(show_daemon) * 12 + usize::from(show_version) * 11,
+        );
+        let mut columns = vec![("PLUGIN", name_width), ("STATUS", status_width)];
+        if show_daemon {
+            columns.push(("DAEMON", 11));
+        }
+        if show_version {
+            columns.push(("VERSION", 10));
+        }
+        let headers = format!(
+            "      {}",
+            columns
+                .iter()
+                .map(|(name, width)| pad_cells(name, *width))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let rows = visible
+            .iter()
+            .skip(start)
+            .take(height)
+            .map(|p| {
+                let (status, tone) = self.plugin_status_badge(p);
+                let version = p
+                    .locked_version
+                    .as_deref()
+                    .or_else(|| p.locked_rev.as_deref().map(short_rev))
+                    .unwrap_or("-");
+                let mut cells = vec![(p.id.as_str(), Tone::Strong), (status.as_str(), tone)];
+                if show_daemon {
+                    cells.push(
+                        p.daemon
+                            .as_ref()
+                            .map_or(("-", Tone::Muted), |d| daemon_badge(d.state)),
+                    );
+                }
+                if show_version {
+                    cells.push((version, Tone::Muted));
+                }
+                TableRow {
+                    id: p.id.clone(),
+                    selected: Some(p.id.as_str()) == selected_id,
+                    marked: self.marks.contains(&p.id),
+                    cells: cells
+                        .into_iter()
+                        .zip(&columns)
+                        .map(|((value, tone), (_, width))| {
+                            StyledSpan::styled(pad_cells(value, *width), tone)
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let empty = if visible.is_empty() {
+            let (title, detail) = if self.plugins.is_empty() {
+                if self.query_job.is_some() {
+                    ("Loading plugins…", "")
+                } else if self.status_tone == Tone::Danger {
+                    (
+                        "Unable to load plugins",
+                        "Press r to retry or d for diagnostics.",
+                    )
+                } else if self.config_readonly || self.lockfile_readonly {
+                    (
+                        "No plugins yet",
+                        "Edit the managed configuration, then sync.",
+                    )
+                } else {
+                    ("No plugins yet", "Press a to add a plugin.")
+                }
+            } else {
+                ("No matches", "Press Esc to clear filter and search.")
+            };
+            Some(EmptyState {
+                title: title.into(),
+                detail: detail.into(),
+            })
+        } else {
+            None
+        };
+        Node::Table {
+            summary: format!(
+                "{}/{} plugins · {}",
+                visible.len(),
+                self.plugins.len(),
+                self.filter.label()
+            ),
+            headers,
+            rows,
+            empty,
+        }
+    }
+
+    fn plugin_status_badge(&self, item: &PluginListItem) -> (String, Tone) {
+        let mut tags = Vec::new();
+        let mut tone = Tone::Ok;
+        if !item.enabled {
+            tags.push("disabled");
+            tone = Tone::Muted;
+        }
+        if !item.installed {
+            tags.push("not installed");
+            tone = Tone::Danger;
+        }
+        if item.needs_build {
+            tags.push("needs build");
+            tone = Tone::Warn;
+        }
+        if self.outdated.get(&item.id).is_some_and(|e| e.outdated) {
+            tags.push("outdated");
+            if tone == Tone::Ok {
+                tone = Tone::Warn;
+            }
+        }
+        if item.pin {
+            tags.push("pinned");
+            if tone == Tone::Ok {
+                tone = Tone::Accent;
+            }
+        }
+        if item.dev {
+            tags.push("dev");
+        }
+        if item.transitive {
+            tags.push("dep");
+        }
+        if tags.is_empty() {
+            ("installed".into(), Tone::Ok)
+        } else {
+            (tags.join(", "), tone)
+        }
+    }
+
+    fn render_details(&self, scroll: usize, width: u16) -> Node {
+        let Some(item) = self.selected_plugin() else {
+            return self.kv_view(
+                "Details".into(),
+                0,
+                width,
+                Vec::new(),
+                vec!["No plugin selected".into()],
+            );
+        };
+
+        let (status_text, status_tone) = self.plugin_status_badge(item);
+        let mut items = vec![
+            KvItem {
+                key: "Status".into(),
+                value: status_text,
+                tone: status_tone,
+            },
+            KvItem {
+                key: "Install".into(),
+                value: if item.installed {
+                    "installed"
+                } else {
+                    "missing"
+                }
+                .into(),
+                tone: if item.installed {
+                    Tone::Ok
+                } else {
+                    Tone::Danger
+                },
+            },
+            KvItem {
+                key: "Daemon".into(),
+                value: item.daemon.as_ref().map_or_else(
+                    || "not declared".into(),
+                    |d| {
+                        format!(
+                            "{} ({})",
+                            daemon_badge(d.state).0,
+                            match d.owner {
+                                DaemonOwner::External => "external",
+                                DaemonOwner::Rexipe => "rexipe-managed",
+                            }
+                        )
+                    },
+                ),
+                tone: item
+                    .daemon
+                    .as_ref()
+                    .map_or(Tone::Muted, |d| daemon_badge(d.state).1),
+            },
+            KvItem {
+                key: "Source".into(),
+                value: item.source.clone(),
+                tone: Tone::Default,
+            },
+            KvItem {
+                key: "Location".into(),
+                value: item.plugin_dir.display().to_string(),
+                tone: Tone::Muted,
+            },
+        ];
+        if let Some(ver) = item.locked_version.as_deref().or(item.version.as_deref()) {
+            items.push(KvItem {
+                key: "Version".into(),
+                value: ver.to_string(),
+                tone: Tone::Default,
+            });
+        }
+        if let Some(rev) = &item.locked_rev {
+            items.push(KvItem {
+                key: "Revision".into(),
+                value: short_rev(rev).to_string(),
+                tone: Tone::Muted,
+            });
+        }
+        if let Some(adapter) = &item.adapter {
+            items.push(KvItem {
+                key: "Adapter".into(),
+                value: adapter.clone(),
+                tone: Tone::Default,
+            });
+        }
+        if let Some(cmd) = &item.build_cmd {
+            items.push(KvItem {
+                key: "Build".into(),
+                value: cmd.clone(),
+                tone: if item.needs_build {
+                    Tone::Warn
+                } else {
+                    Tone::Default
+                },
+            });
+        }
+        if !item.blocks.is_empty() {
+            items.push(KvItem {
+                key: "Blocks".into(),
+                value: item.blocks.join(", "),
+                tone: Tone::Accent,
+            });
+        }
+        if !item.deps.is_empty() {
+            items.push(KvItem {
+                key: "Deps".into(),
+                value: item.deps.join(", "),
+                tone: Tone::Muted,
+            });
+        }
+
+        let mut extra_lines = Vec::new();
+        if let Some(out) = self.outdated.get(&item.id) {
+            if out.outdated {
+                extra_lines.push(format!(
+                    "Update available: {} -> {}",
+                    out.current_rev.as_deref().map(short_rev).unwrap_or("-"),
+                    out.latest_rev.as_deref().map(short_rev).unwrap_or("-")
+                ));
+                for c in &out.commits {
+                    extra_lines.push(format!("  {c}"));
+                }
+            }
+        }
+
+        self.kv_view(
+            format!("Details   {}", item.id),
+            scroll,
+            width,
+            items,
+            extra_lines,
+        )
+    }
+
+    fn render_log(&self) -> Node {
+        let rows = self.log_body_rows();
+        let position = if self.log.follow {
+            self.log.max_scroll(rows)
+        } else {
+            self.log.scroll.min(self.log.max_scroll(rows))
+        };
+        let lines: Vec<LogLine> = self
+            .log
+            .entries
+            .iter()
+            .flat_map(|entry| &entry.rows)
+            .skip(position)
+            .take(rows)
+            .cloned()
+            .collect();
+        Node::LogView {
+            title: self.log.title.clone(),
+            follow: self.log.follow,
+            lines,
+            position,
+            paused_new: self.log.paused_new,
+            dropped: self.log.dropped,
+        }
+    }
+
+    fn render_doctor(&self, scroll: usize) -> Node {
+        let Some(report) = &self.doctor else {
+            return self.kv_view(
+                "Diagnostics".into(),
+                0,
+                self.viewport.width,
+                Vec::new(),
+                vec!["Running diagnostics...".into()],
+            );
+        };
+        let mut items = vec![
+            KvItem {
+                key: "Config".into(),
+                value: if report.config_exists {
+                    "ok"
+                } else {
+                    "missing"
+                }
+                .into(),
+                tone: if report.config_exists {
+                    Tone::Ok
+                } else {
+                    Tone::Danger
+                },
+            },
+            KvItem {
+                key: "Lockfile".into(),
+                value: if report.lockfile_exists {
+                    "ok"
+                } else {
+                    "missing"
+                }
+                .into(),
+                tone: if report.lockfile_exists {
+                    Tone::Ok
+                } else {
+                    Tone::Warn
+                },
+            },
+            KvItem {
+                key: "Git".into(),
+                value: if report.git_available {
+                    "available"
+                } else {
+                    "missing"
+                }
+                .into(),
+                tone: if report.git_available {
+                    Tone::Ok
+                } else {
+                    Tone::Danger
+                },
+            },
+            KvItem {
+                key: "Rex".into(),
+                value: match (report.rex_available, report.rex_api_revision) {
+                    (true, Some(rev)) => format!("available (API {rev})"),
+                    (true, None) => "available".into(),
+                    (false, _) => "missing".into(),
+                },
+                tone: if report.rex_available {
+                    Tone::Ok
+                } else {
+                    Tone::Danger
+                },
+            },
+        ];
+        let mut extra_lines = Vec::new();
+        if report.issues.is_empty() && report.missing_bins.is_empty() {
+            items.push(KvItem {
+                key: "Result".into(),
+                value: "No issues found".into(),
+                tone: Tone::Ok,
+            });
+        } else {
+            for bin in &report.missing_bins {
+                extra_lines.push(format!("Missing binary: {bin}"));
+            }
+            for issue in &report.issues {
+                extra_lines.push(format!("Issue: {issue}"));
+            }
+        }
+        self.kv_view(
+            "Diagnostics".into(),
+            scroll,
+            self.viewport.width,
+            items,
+            extra_lines,
+        )
+    }
+
+    fn render_services(&self, scroll: usize) -> Node {
+        let mut items = Vec::new();
+        if self.services.is_empty() {
+            items.push(KvItem {
+                key: "Services".into(),
+                value: "No services configured".into(),
+                tone: Tone::Muted,
+            });
+        } else {
+            for svc in &self.services {
+                let state = if svc.active {
+                    "active"
+                } else if svc.installed {
+                    "stopped"
+                } else {
+                    "not installed"
+                };
+                items.push(KvItem {
+                    key: svc.id.clone(),
+                    value: format!("{state} ({}) · {}", svc.kind, svc.unit_path.display()),
+                    tone: if svc.active { Tone::Ok } else { Tone::Muted },
+                });
+            }
+        }
+        self.kv_view(
+            "Services".into(),
+            scroll,
+            self.viewport.width,
+            items,
+            Vec::new(),
+        )
+    }
+
+    fn render_help(&self, scroll: usize) -> Node {
+        let mut keys = vec![
+            ("j/k / arrows", "Move or scroll"),
+            ("Enter", "Plugin details"),
+            ("/", "Search"),
+            ("f", "Filter by status"),
+            ("r", "Refresh plugins and daemon status"),
+            ("o", "Check updates"),
+            ("d", "Diagnostics"),
+            ("v", "Managed service status"),
+            ("l", "Activity and build log"),
+            ("c", "Cancel query"),
+            ("s", "Sync"),
+            ("C", "Preview checkout cleanup"),
+            ("q", "Close"),
+            ("Esc", "Back or clear filters"),
+        ];
+        if self.viewport.is_wide() {
+            keys.push(("Tab", "Toggle details focus"));
+        }
+        let selected = self.selected_plugin();
+        if !self.lockfile_readonly {
+            keys.extend([
+                ("B", "Review all pending builds"),
+                ("U", "Update all unpinned plugins"),
+                ("R", "Restore previous generation"),
+            ]);
+            if !self.config_readonly {
+                keys.push(("a", "Add plugin"));
+            }
+            if selected.is_some_and(|p| p.editable) {
+                keys.extend([
+                    ("e", "Toggle enabled"),
+                    ("p", "Toggle pin"),
+                    ("Space", "Mark for removal"),
+                ]);
+            }
+            if !self.marks.is_empty() || selected.is_some_and(|p| p.editable) {
+                keys.push(("x", "Remove selected or marked plugins"));
+            }
+            if selected.is_some_and(|p| p.enabled && p.build_cmd.is_some()) {
+                keys.push(("b", "Review selected build"));
+            }
+            if selected
+                .is_some_and(|p| p.enabled && !p.pin && !p.dev && !p.source.starts_with("path:"))
+            {
+                keys.push(("u", "Update selected plugin"));
+            }
+        }
+        if selected.is_some_and(|p| p.has_service) {
+            keys.push(("D", "Disable managed service"));
+        }
+        if selected.is_some_and(|p| p.has_service && p.enabled) {
+            keys.push(("E", "Enable managed service"));
+        }
+        let items = keys
+            .into_iter()
+            .map(|(key, value)| KvItem {
+                key: key.into(),
+                value: value.into(),
+                tone: Tone::Default,
+            })
+            .collect();
+        self.kv_view(
+            "Actions".into(),
+            scroll,
+            self.viewport.width,
+            items,
+            Vec::new(),
+        )
+    }
+
+    fn kv_view(
+        &self,
+        title: String,
+        scroll: usize,
+        width: u16,
+        items: Vec<KvItem>,
+        extra_lines: Vec<String>,
+    ) -> Node {
+        let width = width.saturating_sub(2).max(1) as usize;
+        let height = self.viewport.body_height().saturating_sub(1);
+        let mut rows = Vec::new();
+        let label_width = items
+            .iter()
+            .map(|item| crate::manager::view::display_width(&item.key))
+            .max()
+            .unwrap_or(0)
+            .min(width / 2);
+        for item in items {
+            let label = format!("{}  ", pad_cells(&item.key, label_width));
+            let padding = " ".repeat(label_width + 2);
+            for (idx, line) in wrap_text(&item.value, width.saturating_sub(label_width + 2).max(1))
+                .into_iter()
+                .enumerate()
+            {
+                rows.push(LogLine {
+                    spans: vec![
+                        StyledSpan::styled(if idx == 0 { &label } else { &padding }, Tone::Muted),
+                        StyledSpan::styled(line, item.tone),
+                    ],
+                });
+            }
+        }
+        for line in extra_lines {
+            rows.extend(wrap_text(&line, width).into_iter().map(|line| LogLine {
+                spans: vec![StyledSpan::plain(line)],
+            }));
+        }
+        let total_rows = rows.len();
+        let scroll = scroll.min(total_rows.saturating_sub(height));
+        Node::KvList {
+            title,
+            scroll,
+            total_rows,
+            lines: rows.into_iter().skip(scroll).take(height).collect(),
+        }
+    }
+}
+
+fn daemon_badge(state: DaemonState) -> (&'static str, Tone) {
+    match state {
+        DaemonState::Running => ("running", Tone::Ok),
+        DaemonState::Stopped => ("stopped", Tone::Warn),
+        DaemonState::NotConfigured => ("not set up", Tone::Muted),
+        DaemonState::Unknown => ("unknown", Tone::Warn),
+    }
+}
+
+fn short_rev(rev: &str) -> &str {
+    let val = rev.strip_prefix("sha256:").unwrap_or(rev);
+    val.get(..8).unwrap_or(val)
+}
+
+fn normalize_key(key: &str, text: Option<&str>) -> String {
+    match key {
+        "shift+/" => "?".into(),
+        "shift+g" => "G".into(),
+        "shift+c" => "C".into(),
+        "shift+r" => "R".into(),
+        "shift+b" => "B".into(),
+        "shift+u" => "U".into(),
+        "shift+e" => "E".into(),
+        "shift+d" => "D".into(),
+        "escape" => "esc".into(),
+        "pageup" => "pgup".into(),
+        "pagedown" => "pgdn".into(),
+        "return" => "enter".into(),
+        " " => "space".into(),
+        "" => text.unwrap_or("").to_string(),
+        other => other.to_string(),
+    }
+}

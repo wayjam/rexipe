@@ -1,21 +1,21 @@
 use crate::model::source::{home_dir, PluginId, PluginSource};
 use crate::service::{current_unit_path, is_service_active};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub owner: DaemonOwner,
     pub state: DaemonState,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonOwner {
     Rexipe,
     External,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonState {
     Running,

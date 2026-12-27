@@ -9,11 +9,11 @@ use crate::service::{
     current_unit_path, disable_service, effective_service_command, enable_service,
     is_service_active, run_service_foreground,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ServiceStatusItem {
     pub id: String,
     pub kind: String,
@@ -23,7 +23,7 @@ pub struct ServiceStatusItem {
     pub command: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ServiceToggleReport {
     pub id: String,
     pub unit_path: PathBuf,

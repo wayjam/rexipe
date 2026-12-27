@@ -15,7 +15,7 @@ use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
 use crate::model::source::{PluginId, VersionSpec};
 use crate::rex_api::find_rex_binary;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -201,7 +201,7 @@ pub(super) fn commit_generation_and_reload(
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RollbackReport {
     pub manifest_restored: bool,
     pub lockfile_restored: bool,

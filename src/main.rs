@@ -1,5 +1,4 @@
 mod output;
-mod terminal;
 
 use clap::{Parser, Subcommand};
 use output::Output;
@@ -45,8 +44,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Open the interactive plugin manager in this terminal.
-    Manager,
+    /// Open the interactive plugin manager in this terminal (or `--stdio` for Rex Block SDUI).
+    Manager {
+        /// Run the NDJSON SDUI worker over stdin/stdout for Rex 1.1 native Blocks.
+        #[arg(long)]
+        stdio: bool,
+    },
     Init {
         #[arg(long)]
         no_sync: bool,
@@ -176,9 +179,15 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
         }
     }
 
-    match cli.command.unwrap_or(Commands::Manager) {
-        Commands::Manager => {
-            terminal::run(&paths).map_err(|err| RexipeError::Runtime(err.to_string()))?
+    match cli.command.unwrap_or(Commands::Manager { stdio: false }) {
+        Commands::Manager { stdio } => {
+            if stdio {
+                rexipe::manager::run_stdio(&paths)
+                    .map_err(|err| RexipeError::Runtime(err.to_string()))?
+            } else {
+                rexipe::manager::run_terminal(&paths)
+                    .map_err(|err| RexipeError::Runtime(err.to_string()))?
+            }
         }
         Commands::Init { no_sync } => {
             let report = cmd_init(&paths, no_sync)?;
@@ -598,12 +607,15 @@ fn main() -> ExitCode {
         .unwrap_or_else(|err| err.exit());
     let operation = matches.subcommand_name().unwrap_or("manager");
     if operation == "manager" {
-        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let is_stdio = matches
+            .subcommand_matches("manager")
+            .is_some_and(|m| m.get_flag("stdio"));
         if matches.get_flag("json") || matches.get_flag("json_events") {
             command.error(clap::error::ErrorKind::ArgumentConflict,
                 "the Manager needs an interactive terminal. Use a command such as rexipe list --json for machine output").exit();
         }
-        if !tty {
+        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if !is_stdio && !tty {
             if matches.subcommand_name().is_none() {
                 let _ = command.print_help();
                 return ExitCode::SUCCESS;
@@ -611,7 +623,7 @@ fn main() -> ExitCode {
             command
                 .error(
                     clap::error::ErrorKind::InvalidValue,
-                    "rexipe manager requires a terminal",
+                    "rexipe manager requires a terminal (or pass --stdio)",
                 )
                 .exit();
         }

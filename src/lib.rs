@@ -5,6 +5,7 @@ pub mod deps;
 pub mod error;
 pub mod fs_util;
 pub mod git;
+pub mod manager;
 pub mod manifest_gen;
 pub mod model;
 pub mod progress;

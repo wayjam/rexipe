@@ -17,12 +17,12 @@ use crate::model::source::PluginId;
 use crate::progress::{NoopSink, ProgressSink};
 use crate::release::ensure_release_asset;
 use crate::rex_api::detect_rex_api_revision;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct UpdateEntry {
     pub id: String,
     pub old_rev: String,
@@ -33,7 +33,7 @@ pub struct UpdateEntry {
     pub needs_build: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct UpdateReport {
     pub updated: Vec<UpdateEntry>,
     pub skipped_pinned: Vec<String>,
@@ -407,7 +407,7 @@ fn update(
     })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OutdatedEntry {
     pub id: String,
     pub source: String,

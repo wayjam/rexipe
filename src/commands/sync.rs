@@ -17,7 +17,7 @@ use crate::model::source::PluginId;
 use crate::progress::{NoopSink, ProgressEvent, ProgressSink};
 use crate::release::ensure_release_asset;
 use crate::rex_api::detect_rex_api_revision;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -99,14 +99,14 @@ pub(super) fn run_git_tasks_with_sink(
     })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SyncPlanItem {
     pub id: String,
     pub action: String,
     pub detail: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SyncReport {
     pub synced: Vec<String>,
     pub skipped: Vec<String>,

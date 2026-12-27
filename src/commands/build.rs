@@ -14,7 +14,7 @@ use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::Lockfile;
 use crate::model::source::PluginId;
 use crate::progress::{NoopSink, ProgressEvent, ProgressSink};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs;
@@ -24,21 +24,21 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BuildEntry {
     pub id: String,
     pub cmd: String,
     pub rev: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BuildReport {
     pub built: Vec<BuildEntry>,
     pub skipped: Vec<String>,
     pub reloaded: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BuildPlanItem {
     pub id: String,
     pub rev: String,
@@ -49,7 +49,7 @@ pub struct BuildPlanItem {
     pub requires_approval: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BuildPlan {
     pub target: Option<String>,
     pub force: bool,

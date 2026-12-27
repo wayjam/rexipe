@@ -188,6 +188,8 @@ Plugin details show checkout installation and daemon status separately. The `DAE
 
 Press `?` for available actions. Uppercase shortcuts use Shift.
 
+The terminal Manager uses Ratatui. The native Rex Block renders the same Rust-generated views. If its worker stops unexpectedly, press `r` to retry or `q` to close.
+
 At 100 columns or wider, the right pane shows details for the selected plugin. Press `Tab` to scroll that pane with `j` and `k`. Press `Tab` again to move through plugins. `Enter` opens full details at any width. Resizing keeps the selected plugin.
 
 | Keys | Action |
@@ -205,9 +207,9 @@ At 100 columns or wider, the right pane shows details for the selected plugin. P
 
 After you approve a build, **Build log** opens and follows new output. Each line identifies the plugin and output stream. Use `j` or `k` to pause and scroll, `Space` to toggle following, `g` to go to the oldest retained entry and `G` to follow the latest output. `Esc` returns to the list without stopping the build. Press `l` to reopen the log.
 
-The Block keeps the last 500 activity entries in memory. It marks entries truncated at 2,048 bytes. Automatic refresh preserves the log. Starting another command or reopening the Block clears it.
+The Manager keeps the last 500 activity entries in memory and marks entries truncated at 2,048 bytes. Starting a new build clears the log. Refresh preserves the log. Reopening the Manager starts a fresh log.
 
-Scroll to the end of a review and press `y` to execute. Press `n` or `Esc` to cancel. Review code from trusted sources only. Installing a plugin can load its Lua code. On Unix, a confirmed write runs in a separate process group and may continue after you close the Block. Reopen the manager and refresh before retrying an interrupted operation.
+Read each page of the review, then press `y` when the confirmation hint appears. Resizing restarts the review at the first page. Press `n` or `Esc` to cancel. Review code from trusted sources only. Installing a plugin can load its Lua code. On Unix, a confirmed write runs in a separate process group and may continue after you close the Block. Reopen the manager and refresh before retrying an interrupted operation.
 
 Set `ui_actions = false` under `[settings]` in `plugins.toml` to disable Command Palette trigger registration.
 See `docs/SPEC.md` for full schemas and exit codes.
