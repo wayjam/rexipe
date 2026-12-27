@@ -40,13 +40,14 @@ local function build_argv(runtime, subargs)
   return argv
 end
 
-local function open_block_or_layer(layout, err_fallback)
+local function open_block_or_layer(layout, err_fallback, window_id)
   local res, err = rex.session.new_layer{
+    window_id = window_id,
     layout = layout,
     bounds = { 0.1, 0.15, 0.8, 0.7 },
     focus = true,
   }
-  if res == nil then
+  if res == nil and not window_id then
     res, err = rex.session.new_window{ layout = layout }
   end
   if res == nil then
@@ -55,7 +56,7 @@ local function open_block_or_layer(layout, err_fallback)
   return res
 end
 
-local function run_in_layer(runtime, subargs, manager)
+local function run_in_layer(runtime, subargs, manager, window_id)
   local env = { REXIPE_REX_BIN = runtime.rex_bin }
   if manager then env.REXIPE_FALLBACK_REX = runtime.rex_bin or "rex" end
   local layout = rex.layout.block{
@@ -67,24 +68,32 @@ local function run_in_layer(runtime, subargs, manager)
       env = next(env) and env or nil,
     },
   }
-  return open_block_or_layer(layout, "failed to open terminal for rexipe")
+  return open_block_or_layer(layout, "failed to open terminal for rexipe", window_id)
 end
 
-local function open_manager_block(runtime)
+local function open_manager_block(runtime, ctx)
+  local window_id
+  if ctx and ctx.block_id then
+    local target = rex.call("session.describe_block", {
+      session_id = ctx.session_id, block_id = ctx.block_id,
+    })
+    window_id = target and target.block and target.block.window_id
+    if not window_id then error("The original Rex Block is unavailable. Reopen the Command Palette.", 0) end
+  end
   if runtime.lua_blocks then
     local available, creators = pcall(rex.call, "block_creator.list", {})
     for _, creator in ipairs(available and creators and creators.creators or {}) do
       for _, item in ipairs(creator.flavors or {}) do
         if item.flavor == MANAGER_BLOCK_FLAVOR then
           local layout = rex.layout.block{ flavor = MANAGER_BLOCK_FLAVOR }
-          local ok, res = pcall(open_block_or_layer, layout, "cannot open manager")
+          local ok, res = pcall(open_block_or_layer, layout, "cannot open manager", window_id)
           if ok then return res end
           log_warn(res)
         end
       end
     end
   end
-  return run_in_layer(runtime, { "manager" }, true)
+  return run_in_layer(runtime, { "manager" }, true, window_id)
 end
 
 local function prompt_input(spec)
@@ -163,8 +172,8 @@ function M.register(runtime)
     description = "Open the plugin manager. Press q to close it.",
     category = "Plugins",
     keywords = "rexipe plugins manager block list",
-    run = function()
-      return open_manager_block(runtime)
+    run = function(ctx)
+      return open_manager_block(runtime, ctx)
     end,
   }
 

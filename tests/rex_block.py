@@ -96,13 +96,21 @@ def exercise(root, binary):
         screen('done-building')
         key('esc')
 
-    def open_manager():
+    def open_manager(from_inactive_window=False):
         sid = session['session_id']
-        result = json.loads(rex('do', '-s', sid, 'rexipe_open', '--json'))
+        args = []
+        if from_inactive_window:
+            rex('focus', other_window)
+            before = json.loads(rex('session', 'inspect', sid, '--json'))
+            assert before['active_window_id'] == other_window
+            args = ['-b', origin_block, '--origin', 'palette']
+        result = json.loads(rex('do', '-s', sid, *args, 'rexipe_open', '--json'))
         manager = result['block_ids'][0]
         state = json.loads(rex('session', 'inspect', sid, '--json'))
         active = next(w for w in state['windows'] if w['window_id'] == state['active_window_id'])
         assert active['focused_block_id'] == manager, (manager, active['focused_block_id'])
+        if from_inactive_window:
+            assert active['window_id'] == origin_window, (active['window_id'], origin_window)
         return manager
 
     def assert_closed():
@@ -165,9 +173,14 @@ echo done-building
     start()
     try:
         session = json.loads(rex('new', 'Lifecycle', '--json'))
+        sid = session['session_id']
+        initial = json.loads(rex('session', 'inspect', sid, '--json'))
+        origin_window = initial['active_window_id']
+        origin_block = next(w['focused_block_id'] for w in initial['windows'] if w['window_id'] == origin_window)
+        other_window = json.loads(rex('window', 'new', '-s', sid, 'Other', '--json'))['window_id']
         creators = json.loads(rex('block', 'types', '--json'))['creators']
         assert 'com.example.sample' in [f['flavor'] for c in creators for f in c['flavors']]
-        manager = open_manager()
+        manager = open_manager(from_inactive_window=True)
         assert json.loads(rex('block', 'inspect', manager, '--json'))['block']['flavor'] == 'com.rexipe.manager'
         resize(120, 24)
         assert 'com.example.sample' in screen('Details   alpha')
@@ -336,13 +349,13 @@ echo done-building
         init.write_text(f'local ui = dofile("{data}/ui.lua")\n'
                         f'ui.register(dofile("{data}/manifest.lua").runtime)\n')
         rex('config', 'reload')
-        manager = open_manager()
+        manager = open_manager(from_inactive_window=True)
         assert json.loads(rex('block', 'inspect', manager, '--json'))['block']['flavor'] == 'com.superlogical.terminal.shell'
         resize(88, 21)
         assert 'q Close' in screen('pinned')
         key('q')
         assert_closed()
-        print('PASS native manager, selection, search, details, multi-select, diagnostics, toggle, activity, cancellation, close during write, reload, restart, fallback')
+        print('PASS native manager, invoking window, selection, search, details, multi-select, diagnostics, toggle, activity, cancellation, close during write, reload, restart, anchored fallback')
     finally:
         rex('server', 'stop')
 
