@@ -13,15 +13,48 @@ use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
 use crate::model::config::{TargetOs, UserPluginSpec};
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::LockedPlugin;
-use crate::model::source::PluginId;
+use crate::model::source::{PluginId, VersionTarget};
 use crate::progress::{NoopSink, ProgressEvent, ProgressSink};
 use crate::release::ensure_release_asset;
 use crate::rex_api::detect_rex_api_revision;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+
+fn lock_target_matches(
+    entry: &LockedPlugin,
+    declared: &VersionTarget,
+    repo: &Path,
+) -> Result<bool, RexipeError> {
+    if let Some(target) = &entry.target {
+        return Ok(target == declared);
+    }
+    // Legacy locks have no recorded target. Infer a match from resolved_version so
+    // unchanged installs are never advanced blindly, while incompatible edits resolve.
+    let resolved = entry.resolved_version.as_str();
+    if resolved.is_empty() {
+        return Ok(true);
+    }
+    match declared {
+        VersionTarget::Default => {
+            let label = GitRunner::default_target_label(repo);
+            Ok(resolved == "HEAD" || resolved == label)
+        }
+        VersionTarget::Version(version) => version
+            .matches_resolved_version(resolved)
+            .map_err(RexipeError::Config),
+        VersionTarget::Branch(branch) => Ok(resolved == branch),
+    }
+}
+
+fn legacy_target_label(entry: &LockedPlugin) -> String {
+    match &entry.target {
+        Some(target) => target.to_string(),
+        None => format!("legacy({})", entry.resolved_version),
+    }
+}
 
 pub(super) fn short_rev(rev: &str) -> &str {
     let value = rev.strip_prefix("sha256:").unwrap_or(rev);
@@ -276,6 +309,25 @@ fn sync_dry_run(
                         )));
                     }
                 }
+                let declared = spec.target();
+                if locked {
+                    if let Some(entry) = locked_entry {
+                        let mismatch = match &entry.target {
+                            Some(target) => target != &declared,
+                            None => {
+                                repo_dir.exists()
+                                    && !lock_target_matches(entry, &declared, &repo_dir)?
+                            }
+                        };
+                        if mismatch {
+                            return Err(RexipeError::Drift(format!(
+                                "plugin '{id}' target changed ({} -> {}); run sync without --locked",
+                                legacy_target_label(entry),
+                                declared
+                            )));
+                        }
+                    }
+                }
 
                 if !repo_dir.exists() {
                     let item = SyncPlanItem {
@@ -301,19 +353,42 @@ fn sync_dry_run(
                 let head = GitRunner::rev_parse_head(&repo_dir)?;
                 let mut details = Vec::new();
                 let mut action = "up_to_date".to_string();
+                let mut target_changed = false;
                 let resolved_label = if let Some(entry) = locked_entry {
-                    if head != entry.rev {
+                    let matches = lock_target_matches(entry, &declared, &repo_dir)?;
+                    if locked && !matches {
+                        return Err(RexipeError::Drift(format!(
+                            "plugin '{id}' target changed ({} -> {}); run sync without --locked",
+                            legacy_target_label(entry),
+                            declared
+                        )));
+                    }
+                    if matches {
+                        if head != entry.rev {
+                            action = "checkout".to_string();
+                            details.push(format!(
+                                "checkout {} -> {}",
+                                short_rev(&head),
+                                short_rev(&entry.rev)
+                            ));
+                        }
+                        entry.resolved_version.clone()
+                    } else {
+                        target_changed = true;
+                        let (target_ref, label) = GitRunner::resolve_target(&repo_dir, &declared)?;
+                        let new_rev = GitRunner::rev_parse(&repo_dir, &target_ref)?;
                         action = "checkout".to_string();
                         details.push(format!(
-                            "checkout {} -> {}",
+                            "target {} -> {}: checkout {} -> {}",
+                            legacy_target_label(entry),
+                            declared,
                             short_rev(&head),
-                            short_rev(&entry.rev)
+                            short_rev(&new_rev)
                         ));
+                        label
                     }
-                    entry.resolved_version.clone()
                 } else {
-                    let (target_ref, label) =
-                        GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                    let (target_ref, label) = GitRunner::resolve_target(&repo_dir, &declared)?;
                     action = "lock".to_string();
                     details.push(format!(
                         "resolve {target_ref} ({label}) and write lock entry"
@@ -331,28 +406,32 @@ fn sync_dry_run(
                 )?;
                 check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
                 if let Some(entry) = locked_entry {
-                    let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
-                    if locked && entry.tree_hash != tree_hash {
-                        return Err(RexipeError::Drift(format!(
-                            "tree_hash mismatch for plugin '{id}': expected {}, got {tree_hash}",
-                            entry.tree_hash
-                        )));
-                    }
-                    let mut cloned_entry = entry.clone();
-                    let mut dummy_dirty = false;
-                    check_locked_release_assets(
-                        &id,
-                        locked,
-                        &mut cloned_entry,
-                        &resolved.release_asset_hashes,
-                        &mut dummy_dirty,
-                    )?;
-                    let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                    if entry.needs_build(&build_hash) {
-                        if action == "up_to_date" {
-                            action = "needs_build".to_string();
+                    if !target_changed {
+                        let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
+                        if locked && entry.tree_hash != tree_hash {
+                            return Err(RexipeError::Drift(format!(
+                                "tree_hash mismatch for plugin '{id}': expected {}, got {tree_hash}",
+                                entry.tree_hash
+                            )));
                         }
-                        details.push("build required before loading".to_string());
+                        let mut cloned_entry = entry.clone();
+                        let mut dummy_dirty = false;
+                        check_locked_release_assets(
+                            &id,
+                            locked,
+                            &mut cloned_entry,
+                            &resolved.release_asset_hashes,
+                            &mut dummy_dirty,
+                        )?;
+                        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                        if entry.needs_build(&build_hash) {
+                            if action == "up_to_date" {
+                                action = "needs_build".to_string();
+                            }
+                            details.push("build required before loading".to_string());
+                        }
+                    } else if resolved.build_cmd.is_some() {
+                        details.push("build may be required after target change".to_string());
                     }
                 }
                 if let Some(asset) = &resolved.release_asset {
@@ -505,6 +584,24 @@ fn sync_inner_with_sink(
                     )));
                 }
             }
+            let declared = spec.target();
+            if locked {
+                if let Some(entry) = locked_entry {
+                    let mismatch = match &entry.target {
+                        Some(target) => target != &declared,
+                        None => {
+                            repo_dir.exists() && !lock_target_matches(entry, &declared, &repo_dir)?
+                        }
+                    };
+                    if mismatch {
+                        return Err(RexipeError::Drift(format!(
+                            "plugin '{id}' target changed ({} -> {}); run sync without --locked",
+                            legacy_target_label(entry),
+                            declared
+                        )));
+                    }
+                }
+            }
 
             if !repo_dir.exists() {
                 let url = spec.source.clone_url().ok_or_else(|| {
@@ -513,9 +610,18 @@ fn sync_inner_with_sink(
                 git_tasks.push((id.clone(), url, repo_dir, false));
             } else if let Some(entry) = locked_entry {
                 let head = GitRunner::rev_parse_head(&repo_dir)?;
-                if head != entry.rev {
+                if locked {
+                    if head != entry.rev {
+                        git_tasks.push((id.clone(), String::new(), repo_dir, true));
+                    }
+                } else if !lock_target_matches(entry, &declared, &repo_dir)? || head != entry.rev {
+                    // Changed declaration target or drifted checkout: fetch so the
+                    // new target (or locked rev) resolves against current remote refs.
                     git_tasks.push((id.clone(), String::new(), repo_dir, true));
                 }
+            } else {
+                // New lock on an existing checkout: resolve against fresh remote refs.
+                git_tasks.push((id.clone(), String::new(), repo_dir, true));
             }
         }
 
@@ -531,6 +637,8 @@ fn sync_inner_with_sink(
 
             let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, &id, &spec)?;
             let is_local = is_dev || spec.source.is_local();
+            let declared = spec.target();
+            let mut target_changed = false;
             let mut resolved_version_label = String::new();
             let root = if is_local {
                 effective_root
@@ -539,28 +647,49 @@ fn sync_inner_with_sink(
                 let locked_entry = lockfile.find(&id).cloned();
 
                 if let Some(entry) = &locked_entry {
-                    if transitive_ids.contains(&id) {
-                        if let Some(req) = &spec.version {
-                            if !req
-                                .matches_resolved_version(&entry.resolved_version)
-                                .map_err(RexipeError::Config)?
-                            {
-                                return Err(RexipeError::Config(format!(
-                                    "dependency version conflict for '{id}': locked version '{}' does not satisfy '{req}'",
-                                    entry.resolved_version
-                                )));
+                    let matches = lock_target_matches(entry, &declared, &repo_dir)?;
+                    if locked && !matches {
+                        return Err(RexipeError::Drift(format!(
+                            "plugin '{id}' target changed ({} -> {}); run sync without --locked",
+                            legacy_target_label(entry),
+                            declared
+                        )));
+                    }
+                    if matches {
+                        if transitive_ids.contains(&id) {
+                            if let Some(req) = &spec.version {
+                                if !req
+                                    .matches_resolved_version(&entry.resolved_version)
+                                    .map_err(RexipeError::Config)?
+                                {
+                                    return Err(RexipeError::Config(format!(
+                                        "dependency version conflict for '{id}': locked version '{}' does not satisfy '{req}'",
+                                        entry.resolved_version
+                                    )));
+                                }
                             }
                         }
+                        with_stage(sink, id.as_str(), "checkout", || {
+                            backup.checkout(&repo_dir, &entry.rev)?;
+                            Ok(((), format!("rev {}", short_rev(&entry.rev))))
+                        })?;
+                        resolved_version_label = entry.resolved_version.clone();
+                    } else {
+                        target_changed = true;
+                        let (_, label) = with_stage(sink, id.as_str(), "checkout", || {
+                            let (target_ref, label) =
+                                GitRunner::resolve_target(&repo_dir, &declared)?;
+                            backup.checkout(&repo_dir, &target_ref)?;
+                            Ok((
+                                (target_ref.clone(), label.clone()),
+                                format!("{label} ({})", short_rev(&target_ref)),
+                            ))
+                        })?;
+                        resolved_version_label = label;
                     }
-                    with_stage(sink, id.as_str(), "checkout", || {
-                        backup.checkout(&repo_dir, &entry.rev)?;
-                        Ok(((), format!("rev {}", short_rev(&entry.rev))))
-                    })?;
-                    resolved_version_label = entry.resolved_version.clone();
                 } else {
                     let (_, label) = with_stage(sink, id.as_str(), "checkout", || {
-                        let (target_ref, label) =
-                            GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                        let (target_ref, label) = GitRunner::resolve_target(&repo_dir, &declared)?;
                         backup.checkout(&repo_dir, &target_ref)?;
                         Ok((
                             (target_ref.clone(), label.clone()),
@@ -592,19 +721,51 @@ fn sync_inner_with_sink(
                                 entry.tree_hash
                             )));
                         }
-                        let mut entry_dirty = false;
-                        check_locked_release_assets(
-                            &id,
-                            locked,
-                            &mut entry,
-                            &resolved.release_asset_hashes,
-                            &mut entry_dirty,
-                        )?;
-                        if entry_dirty {
-                            lockfile.upsert(entry.clone());
+                        if target_changed {
+                            let built_rev = if build_hash.is_empty()
+                                || (entry.rev == rev
+                                    && entry.build_cmd_hash == build_hash
+                                    && entry.built_rev == rev)
+                            {
+                                rev.clone()
+                            } else {
+                                String::new()
+                            };
+                            let new_entry = LockedPlugin {
+                                id: id.clone(),
+                                source: spec.source.clone(),
+                                subdir: spec.source.subdir().unwrap_or("").to_string(),
+                                adapter: resolved.adapter,
+                                resolved_version: resolved_version_label.clone(),
+                                rev: rev.clone(),
+                                tree_hash: tree_hash.clone(),
+                                build_cmd_hash: build_hash.clone(),
+                                built_rev,
+                                release_assets: resolved.release_asset_hashes.clone(),
+                                target: Some(declared.clone()),
+                            };
+                            resolved.ready = new_entry.is_ready(&build_hash);
+                            lockfile.upsert(new_entry);
                             lock_dirty = true;
+                        } else {
+                            let mut entry_dirty = false;
+                            check_locked_release_assets(
+                                &id,
+                                locked,
+                                &mut entry,
+                                &resolved.release_asset_hashes,
+                                &mut entry_dirty,
+                            )?;
+                            if entry.target.is_none() && !locked {
+                                entry.target = Some(declared.clone());
+                                entry_dirty = true;
+                            }
+                            if entry_dirty {
+                                lockfile.upsert(entry.clone());
+                                lock_dirty = true;
+                            }
+                            resolved.ready = entry.is_ready(&build_hash);
                         }
-                        resolved.ready = entry.is_ready(&build_hash);
                     } else {
                         let new_entry = LockedPlugin {
                             id: id.clone(),
@@ -621,6 +782,7 @@ fn sync_inner_with_sink(
                                 String::new()
                             },
                             release_assets: resolved.release_asset_hashes.clone(),
+                            target: Some(declared.clone()),
                         };
                         resolved.ready = new_entry.is_ready(&build_hash);
                         lockfile.upsert(new_entry);

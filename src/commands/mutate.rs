@@ -1,11 +1,15 @@
 use super::paths::{is_config_readonly, read_optional, RuntimePaths};
 use super::sync::{sync_inner, SyncReport};
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
-use crate::config_edit::{add_plugin_to_toml, remove_plugin_from_toml, set_plugin_bool_field};
+use crate::config_edit::{
+    add_plugin_to_toml_with_target, remove_plugin_from_toml, set_plugin_bool_field,
+};
 use crate::error::{CleanupFailure, PostCommitFailure, RexipeError};
 use crate::fs_util::ProcessLock;
 use crate::manifest_gen::escape_lua_string;
-use crate::model::source::{home_dir, PluginId, PluginSource, VersionSpec};
+use crate::model::source::{
+    home_dir, validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
+};
 use crate::service::disable_service;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +21,26 @@ pub fn cmd_add(
     source_raw: &str,
     id_override: Option<&str>,
     version_raw: Option<&str>,
+    build_raw: Option<&str>,
+    no_reload: bool,
+) -> Result<SyncReport, RexipeError> {
+    cmd_add_with_options(
+        paths,
+        source_raw,
+        id_override,
+        version_raw,
+        None,
+        build_raw,
+        no_reload,
+    )
+}
+
+pub fn cmd_add_with_options(
+    paths: &RuntimePaths,
+    source_raw: &str,
+    id_override: Option<&str>,
+    version_raw: Option<&str>,
+    branch_raw: Option<&str>,
     build_raw: Option<&str>,
     no_reload: bool,
 ) -> Result<SyncReport, RexipeError> {
@@ -36,9 +60,19 @@ pub fn cmd_add(
         Some(v) => Some(VersionSpec::parse(v)?),
         None => None,
     };
+    if version.is_some() && branch_raw.is_some() {
+        return Err(RexipeError::Config(
+            "--version and --branch are mutually exclusive".to_string(),
+        ));
+    }
+    let branch = match branch_raw {
+        Some(raw) => Some(validate_branch_name(raw)?),
+        None => None,
+    };
+    let target = VersionTarget::from_fields(version.as_ref(), branch.as_deref())?;
 
     let existing = read_optional(&paths.config_path)?.unwrap_or_else(|| "schema = 1\n".to_string());
-    let updated = add_plugin_to_toml(&existing, &id, &source, version.as_ref(), build_raw)?;
+    let updated = add_plugin_to_toml_with_target(&existing, &id, &source, &target, build_raw)?;
     GenerationBackup::run(|backup| {
         backup.replace(paths.config_path.clone(), Some(&updated), None)?;
         sync_inner(paths, false, no_reload, &[], backup)

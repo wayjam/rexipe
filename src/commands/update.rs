@@ -56,15 +56,16 @@ pub fn cmd_update_with_sink(
     sink: &mut dyn ProgressSink,
 ) -> Result<UpdateReport, RexipeError> {
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    GenerationBackup::run(|backup| update(paths, target_id, no_reload, backup, sink))
+    GenerationBackup::run(|backup| update(paths, target_id, no_reload, backup, sink, None))
 }
 
-fn update(
+pub(super) fn update(
     paths: &RuntimePaths,
     target_id: Option<&str>,
     no_reload: bool,
     backup: &mut GenerationBackup,
     sink: &mut dyn ProgressSink,
+    expected_head: Option<&str>,
 ) -> Result<UpdateReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
     let filter_id = match target_id {
@@ -139,7 +140,11 @@ fn update(
                 })?;
                 fetch_tasks.push((id.clone(), url, repo_dir, false));
             } else if is_target && !spec.pin {
-                fetch_tasks.push((id.clone(), String::new(), repo_dir, true));
+                // A version-plan apply already fetched and validated the commit under
+                // the process lock; reuse those refs so the same commit is applied.
+                if expected_head.is_none() {
+                    fetch_tasks.push((id.clone(), String::new(), repo_dir, true));
+                }
             } else if let Some(entry) = lockfile.find(id) {
                 let head = GitRunner::rev_parse_head(&repo_dir)?;
                 if head != entry.rev {
@@ -208,7 +213,7 @@ fn update(
                     } else {
                         let (_, label) = with_stage(sink, id.as_str(), "checkout", || {
                             let (target_ref, label) =
-                                GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                                GitRunner::resolve_target(&repo_dir, &spec.target())?;
                             backup.checkout(&repo_dir, &target_ref)?;
                             Ok((
                                 (target_ref.clone(), label.clone()),
@@ -250,6 +255,7 @@ fn update(
                                     String::new()
                                 },
                                 release_assets: resolved.release_asset_hashes.clone(),
+                                target: Some(spec.target()),
                             };
                             resolved.ready = new_entry.is_ready(&build_hash);
                             lockfile.upsert(new_entry);
@@ -281,8 +287,17 @@ fn update(
 
                     let resolved_version = with_stage(sink, id.as_str(), "checkout", || {
                         let (target_ref, resolved_version) =
-                            GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
-                        backup.checkout(&repo_dir, &target_ref)?;
+                            GitRunner::resolve_target(&repo_dir, &spec.target())?;
+                        let target_rev = GitRunner::rev_parse(&repo_dir, &target_ref)?;
+                        if let Some(expected) = expected_head {
+                            if target_rev != expected {
+                                return Err(RexipeError::Drift(
+                                    "version preview changed; review again".into(),
+                                ));
+                            }
+                        }
+                        let checkout_target = expected_head.unwrap_or(target_ref.as_str());
+                        backup.checkout(&repo_dir, checkout_target)?;
                         Ok((
                             resolved_version.clone(),
                             format!("{resolved_version} ({})", short_rev(&target_ref)),
@@ -324,6 +339,7 @@ fn update(
                             build_cmd_hash: build_hash.clone(),
                             built_rev,
                             release_assets: resolved.release_asset_hashes.clone(),
+                            target: Some(spec.target()),
                         };
 
                         let needs_build = new_entry.needs_build(&build_hash);
@@ -512,7 +528,7 @@ pub fn cmd_outdated_with_sink(
             }
 
             let (target_ref, latest_version) =
-                GitRunner::resolve_target(&repo_dir, spec.version.as_ref())?;
+                GitRunner::resolve_target(&repo_dir, &spec.target())?;
             let latest_rev = GitRunner::rev_parse(&repo_dir, &target_ref)?;
             let outdated = current_rev.as_deref() != Some(latest_rev.as_str());
             let commits = match current_rev.as_deref() {

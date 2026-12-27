@@ -1,5 +1,7 @@
 use crate::model::ir::AdapterKind;
-use crate::model::source::{expand_tilde, PluginId, PluginSource, VersionSpec};
+use crate::model::source::{
+    expand_tilde, validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -101,6 +103,8 @@ pub struct UserPluginSpec {
     #[serde(default)]
     pub version: Option<VersionSpec>,
     #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
     pub adapter: AdapterPreference,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -123,6 +127,26 @@ pub struct UserPluginSpec {
 }
 
 impl UserPluginSpec {
+    pub fn target(&self) -> VersionTarget {
+        if let Some(branch) = &self.branch {
+            VersionTarget::Branch(branch.clone())
+        } else if let Some(version) = &self.version {
+            VersionTarget::Version(version.clone())
+        } else {
+            VersionTarget::Default
+        }
+    }
+
+    pub fn validate_declaration(&self) -> Result<(), String> {
+        if self.version.is_some() && self.branch.is_some() {
+            return Err("version and branch are mutually exclusive".to_string());
+        }
+        if let Some(branch) = &self.branch {
+            validate_branch_name(branch).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn applies_to_os(&self, current: Option<TargetOs>) -> bool {
         match (&self.os, current) {
             (None, _) => true,
@@ -184,6 +208,10 @@ impl UserConfig {
                 cfg.schema, CONFIG_SCHEMA_VERSION
             ));
         }
+        for (id, spec) in &cfg.plugins {
+            spec.validate_declaration()
+                .map_err(|err| format!("plugin '{id}': {err}"))?;
+        }
         Ok(cfg)
     }
 }
@@ -204,6 +232,10 @@ impl PluginFragment {
                 "unsupported plugin fragment schema version {}, expected {}",
                 frag.schema, CONFIG_SCHEMA_VERSION
             ));
+        }
+        for (id, spec) in &frag.plugins {
+            spec.validate_declaration()
+                .map_err(|err| format!("plugin '{id}': {err}"))?;
         }
         Ok(frag)
     }

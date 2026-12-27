@@ -19,6 +19,7 @@ fn sample_plugin(id: &str, needs_build: bool, enabled: bool, pin: bool) -> Plugi
         transitive: false,
         editable: true,
         version: Some("^1.0.0".into()),
+        branch: None,
         locked_version: Some("v1.2.3".into()),
         locked_rev: Some("abcdef1234567890".into()),
         adapter: Some("native".into()),
@@ -94,6 +95,68 @@ fn responsive_wide_vs_narrow_layout_and_details() {
         Node::Page { body, .. } => assert!(matches!(*body, Node::Table { .. })),
         other => panic!("expected Table after Esc, got {other:?}"),
     }
+}
+
+#[test]
+fn actions_from_details_explain_unavailable_updates_and_confirm_disable() {
+    let mut state = ManagerState::new(false, false);
+    state.resize(40, 9);
+    let mut local = sample_plugin("local", false, true, false);
+    local.source = "path:/tmp/local".into();
+    state.plugins = vec![local, sample_plugin("remote", false, true, true)];
+
+    state.handle_key("enter", None);
+    state.handle_key("?", None);
+    state.handle_key("down", None);
+    let Node::Page { footer, hints, .. } = state.render_view() else {
+        panic!("missing action menu");
+    };
+    assert_eq!(footer, "Local directory");
+    assert!(hints.iter().all(|hint| hint.key != "Enter"));
+    assert!(state.handle_key("enter", None).is_empty());
+    state.handle_key("esc", None);
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Local directory");
+    state.handle_key("?", None);
+    state.handle_key("enter", None);
+    assert!(matches!(
+        state.handle_key("y", None).as_slice(),
+        [Effect::StartWrite(_, JobRequest::SetEnabled { id, enabled: false })] if id == "local"
+    ));
+}
+
+#[test]
+fn actions_share_readonly_and_update_eligibility_with_shortcuts() {
+    let mut state = ManagerState::new(false, false);
+    let mut dependency = sample_plugin("dependency", false, true, true);
+    dependency.transitive = true;
+    dependency.editable = false;
+    state.plugins.push(dependency);
+    assert!(state.handle_key("e", None).is_empty());
+    assert_eq!(state.status, "Dependency only");
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Pinned revision");
+    assert!(state.handle_key("U", None).is_empty());
+    assert_eq!(state.status, "No eligible plugins");
+
+    state
+        .plugins
+        .push(sample_plugin("remote", false, true, false));
+    state.lockfile_readonly = true;
+    assert!(state.handle_key("U", None).is_empty());
+    assert_eq!(state.status, "Read-only lockfile");
+    state.lockfile_readonly = false;
+    state.handle_key("?", None);
+    state.handle_key("down", None);
+    state.handle_key("down", None);
+    state.handle_key("enter", None);
+    assert!(matches!(
+        state.handle_key("y", None).as_slice(),
+        [Effect::StartWrite(
+            _,
+            JobRequest::Update { target_id: None }
+        )]
+    ));
 }
 
 #[test]

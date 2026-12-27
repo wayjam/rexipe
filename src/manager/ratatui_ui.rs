@@ -309,6 +309,7 @@ fn render_node(
             status,
             status_tone,
             readonly_badge,
+            action_bar,
             body,
             footer,
             hints,
@@ -317,6 +318,7 @@ fn render_node(
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
+                    Constraint::Length(u16::from(action_bar.is_some())),
                     Constraint::Min(3),
                     Constraint::Length(2),
                 ])
@@ -331,8 +333,17 @@ fn render_node(
                 readonly_badge.as_deref(),
                 profile,
             );
-            render_node(frame, chunks[1], body, profile, hit);
-            render_footer(frame, chunks[2], footer, hints, profile);
+            if let Some(actions) = action_bar {
+                frame.render_widget(
+                    Paragraph::new(Line::styled(
+                        format!(" {actions}"),
+                        profile.style(Tone::Accent),
+                    )),
+                    chunks[1],
+                );
+            }
+            render_node(frame, chunks[2], body, profile, hit);
+            render_footer(frame, chunks[3], footer, hints, profile);
         }
         Node::Split {
             left_width,

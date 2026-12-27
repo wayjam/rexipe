@@ -27,6 +27,8 @@ pub struct PluginListItem {
     pub transitive: bool,
     pub editable: bool,
     pub version: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
     pub locked_version: Option<String>,
     pub locked_rev: Option<String>,
     pub adapter: Option<String>,
@@ -99,6 +101,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             transitive: *is_transitive,
             editable: !is_transitive && !readonly.contains(id),
             version: spec.version.as_ref().map(ToString::to_string),
+            branch: spec.branch.clone(),
             locked_version,
             locked_rev,
             adapter,

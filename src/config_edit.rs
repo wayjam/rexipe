@@ -1,5 +1,7 @@
 use crate::error::RexipeError;
-use crate::model::source::{PluginId, PluginSource, VersionSpec};
+use crate::model::source::{
+    validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
+};
 use toml_edit::{value, DocumentMut, Item, Table};
 
 pub fn add_plugin_to_toml(
@@ -7,6 +9,20 @@ pub fn add_plugin_to_toml(
     id: &PluginId,
     source: &PluginSource,
     version: Option<&VersionSpec>,
+    build: Option<&str>,
+) -> Result<String, RexipeError> {
+    let target = match version {
+        Some(version) => VersionTarget::Version(version.clone()),
+        None => VersionTarget::Default,
+    };
+    add_plugin_to_toml_with_target(raw, id, source, &target, build)
+}
+
+pub fn add_plugin_to_toml_with_target(
+    raw: &str,
+    id: &PluginId,
+    source: &PluginSource,
+    target: &VersionTarget,
     build: Option<&str>,
 ) -> Result<String, RexipeError> {
     let mut doc: DocumentMut = raw
@@ -35,14 +51,99 @@ pub fn add_plugin_to_toml(
 
     let mut entry = Table::new();
     entry["source"] = value(source.canonical_string());
-    if let Some(ver) = version {
-        entry["version"] = value(ver.to_string());
+    match target {
+        VersionTarget::Default => {}
+        VersionTarget::Version(version) => {
+            entry["version"] = value(version.to_string());
+        }
+        VersionTarget::Branch(branch) => {
+            let branch = validate_branch_name(branch)?;
+            entry["branch"] = value(branch);
+        }
     }
     if let Some(cmd) = build.map(str::trim).filter(|c| !c.is_empty()) {
         entry["build"] = value(cmd);
     }
     plugins.insert(id.as_str(), Item::Table(entry));
 
+    Ok(doc.to_string())
+}
+
+/// Rewrite a plugin's target keys while preserving surrounding comments and decor.
+pub fn set_plugin_target_in_toml(
+    raw: &str,
+    id: &PluginId,
+    target: &VersionTarget,
+) -> Result<String, RexipeError> {
+    let mut doc: DocumentMut = raw
+        .parse()
+        .map_err(|e| RexipeError::Config(format!("failed to parse plugins.toml: {e}")))?;
+    let plugins = doc
+        .get_mut("plugins")
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| RexipeError::Config(format!("plugin '{id}' not found in plugins.toml")))?;
+    let entry = plugins
+        .get_mut(id.as_str())
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| RexipeError::Config(format!("plugin '{id}' not found in plugins.toml")))?;
+
+    let (new_key, new_value) = match target {
+        VersionTarget::Default => (None, None),
+        VersionTarget::Version(version) => (Some("version"), Some(version.to_string())),
+        VersionTarget::Branch(branch) => (Some("branch"), Some(validate_branch_name(branch)?)),
+    };
+    match (new_key, new_value) {
+        (None, _) => {
+            entry.remove("version");
+            entry.remove("branch");
+        }
+        (Some(key), Some(text)) => {
+            let other_key = if key == "version" {
+                "branch"
+            } else {
+                "version"
+            };
+            if entry.contains_key(key) {
+                // Replace in place so key order and both key/value comments survive.
+                let decor = entry
+                    .get(key)
+                    .and_then(Item::as_value)
+                    .map(|value| value.decor().clone());
+                let mut item = value(text);
+                if let Some(decor) = decor {
+                    if let Some(value) = item.as_value_mut() {
+                        *value.decor_mut() = decor;
+                    }
+                }
+                entry.insert(key, item);
+                entry.remove(other_key);
+            } else {
+                // Switching keys: carry the old key's comments and inline decor.
+                let value_decor = entry
+                    .get(other_key)
+                    .and_then(Item::as_value)
+                    .map(|value| value.decor().clone());
+                let key_decor = entry
+                    .key_mut(other_key)
+                    .map(|key_mut| key_mut.leaf_decor().clone());
+                entry.remove(other_key);
+                entry.remove(key);
+                let mut item = value(text);
+                if let Some(decor) = value_decor {
+                    if let Some(value) = item.as_value_mut() {
+                        *value.decor_mut() = decor;
+                    }
+                }
+                entry.insert(key, item);
+                if let Some(decor) = key_decor {
+                    if let Some(mut key_mut) = entry.key_mut(key) {
+                        *key_mut.leaf_decor_mut() = decor;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
     Ok(doc.to_string())
 }
 

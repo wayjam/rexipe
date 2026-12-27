@@ -1,10 +1,10 @@
 use crate::commands::{
     BuildPlan, BuildReport, CleanReport, DaemonOwner, DaemonState, DoctorReport, OutdatedEntry,
-    PluginListItem, RollbackReport, ServiceStatusItem, SyncReport, UpdateReport,
+    PluginListItem, RollbackReport, ServiceStatusItem, SyncReport, UpdateReport, VersionPlan,
 };
 use crate::manager::view::{
-    pad_cells, parse_ansi_spans, wrap_spans, wrap_text, EmptyState, KeyHint, KvItem, LogLine, Node,
-    SplitFocus, StyledSpan, TableRow, Tone,
+    display_width, pad_cells, parse_ansi_spans, truncate_cells, wrap_spans, wrap_text, EmptyState,
+    KeyHint, KvItem, LogLine, Node, SplitFocus, StyledSpan, TableRow, Tone,
 };
 use crate::progress::ProgressEvent;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,28 @@ const MAX_LOG_ENTRIES: usize = 500;
 const MAX_LOG_BYTES: usize = 2048;
 const WIDE_THRESHOLD: u16 = 100;
 const MAX_INPUT_BYTES: usize = 4096;
+
+const ACTIONS: &[(&str, &str)] = &[
+    ("s", "Sync config"),
+    ("o", "Check updates"),
+    ("U", "Update all"),
+    ("e", "Enable / Disable"),
+    ("u", "Update plugin"),
+    ("t", "Change version target"),
+    ("b", "Review build"),
+    ("p", "Pin / Unpin"),
+    ("x", "Remove"),
+    ("a", "Add plugin"),
+    ("B", "Review all builds"),
+    ("d", "Run Doctor"),
+    ("v", "View services"),
+    ("E", "Enable service"),
+    ("D", "Disable service"),
+    ("C", "Review cleanup"),
+    ("R", "Rollback"),
+    ("r", "Refresh"),
+    ("l", "Activity"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Viewport {
@@ -90,6 +112,12 @@ impl FilterKind {
 pub type JobId = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionTarget {
+    Version(String),
+    Branch(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobRequest {
     List,
     Outdated,
@@ -105,6 +133,13 @@ pub enum JobRequest {
     },
     Update {
         target_id: Option<String>,
+    },
+    PreviewVersion {
+        id: String,
+        target: VersionTarget,
+    },
+    ApplyVersion {
+        plan: Box<VersionPlan>,
     },
     Build {
         target_id: Option<String>,
@@ -145,6 +180,7 @@ impl JobRequest {
                 | Self::Services
                 | Self::BuildPlan { .. }
                 | Self::CleanDryRun
+                | Self::PreviewVersion { .. }
         )
     }
 
@@ -161,6 +197,15 @@ impl JobRequest {
                 target_id: Some(id),
             } => format!("update {id}"),
             Self::Update { target_id: None } => "update".into(),
+            Self::PreviewVersion { id, target } => match target {
+                VersionTarget::Version(version) => {
+                    format!("version preview {id} at {version}")
+                }
+                VersionTarget::Branch(branch) => {
+                    format!("version preview {id} at branch {branch}")
+                }
+            },
+            Self::ApplyVersion { plan } => format!("change {} to {}", plan.id, plan.new_target),
             Self::Build {
                 target_id: Some(id),
                 ..
@@ -203,6 +248,17 @@ impl JobRequest {
                 target_id: Some(id),
             } => format!("rexipe update {id}"),
             Self::Update { target_id: None } => "rexipe update".into(),
+            Self::PreviewVersion { id, target } => match target {
+                VersionTarget::Version(version) => {
+                    format!("rexipe version-preview {id} --version {version}")
+                }
+                VersionTarget::Branch(branch) => {
+                    format!("rexipe version-preview {id} --branch {branch}")
+                }
+            },
+            Self::ApplyVersion { plan } => {
+                format!("rexipe version-apply --plan <{}>", plan.id)
+            }
             Self::Build {
                 target_id: Some(id),
                 ..
@@ -234,6 +290,7 @@ pub enum JobOutcome {
     Services(Vec<ServiceStatusItem>),
     BuildPlan(BuildPlan),
     CleanDryRun(CleanReport),
+    VersionPreview(Box<VersionPlan>),
     Sync(SyncReport),
     Update(UpdateReport),
     Build(BuildReport),
@@ -321,6 +378,7 @@ pub struct RunningJob {
 pub enum PromptKind {
     Search,
     AddPlugin,
+    VersionTarget(String),
 }
 
 #[derive(Debug, Clone)]
@@ -361,11 +419,23 @@ impl ConfirmState {
 #[derive(Debug, Clone)]
 pub enum ViewMode {
     List,
-    Details { scroll: usize },
-    Help { scroll: usize },
+    Details {
+        scroll: usize,
+    },
+    Actions {
+        selected: usize,
+        details: Option<usize>,
+    },
+    Help {
+        scroll: usize,
+    },
     Log,
-    Doctor { scroll: usize },
-    Services { scroll: usize },
+    Doctor {
+        scroll: usize,
+    },
+    Services {
+        scroll: usize,
+    },
     Prompt(PromptState),
     Confirm(ConfirmState),
 }
@@ -777,7 +847,7 @@ impl ManagerState {
         }
         .and_then(|node| match node {
             Node::KvList { total_rows, .. } => {
-                Some(total_rows.saturating_sub(self.viewport.body_height().saturating_sub(1)))
+                Some(total_rows.saturating_sub(self.page_body_height().saturating_sub(1)))
             }
             _ => None,
         })
@@ -816,6 +886,13 @@ impl ManagerState {
                 self.dirty = true;
                 Vec::new()
             }
+            ViewMode::Actions { selected, .. } => {
+                *selected = selected
+                    .saturating_add_signed(delta as isize)
+                    .min(ACTIONS.len() - 1);
+                self.dirty = true;
+                Vec::new()
+            }
             ViewMode::Confirm(_) => {
                 self.scroll_confirmation(delta);
                 Vec::new()
@@ -848,6 +925,9 @@ impl ManagerState {
             ViewMode::Prompt(_) => self.handle_prompt_key(&normalized, text),
             ViewMode::Confirm(_) => self.handle_confirm_key(&normalized),
             ViewMode::Log => self.handle_log_key(&normalized),
+            ViewMode::Actions { selected, details } => {
+                self.handle_action_menu(&normalized, *selected, *details)
+            }
             ViewMode::Details { .. }
             | ViewMode::Help { .. }
             | ViewMode::Doctor { .. }
@@ -881,7 +961,8 @@ impl ManagerState {
                     }
                 };
                 self.dirty = true;
-                match prompt.kind {
+                let kind = prompt.kind.clone();
+                match kind {
                     PromptKind::Search => {
                         self.query = prompt.value.trim().to_string();
                         self.ensure_selection();
@@ -905,6 +986,15 @@ impl ManagerState {
                         );
                         Vec::new()
                     }
+                    PromptKind::VersionTarget(id) => match parse_version_target(&prompt.value) {
+                        Ok(target) => self.start_query(JobRequest::PreviewVersion { id, target }),
+                        Err(message) => {
+                            self.status = message.into();
+                            self.status_tone = Tone::Warn;
+                            self.mode = ViewMode::Prompt(prompt);
+                            Vec::new()
+                        }
+                    },
                 }
             }
             "backspace" => {
@@ -1083,10 +1173,11 @@ impl ManagerState {
                 }
             }
             "c" => self.cancel_active_query(),
-            "o" | "d" | "v" | "b" | "B" | "C" => {
-                self.mode = ViewMode::List;
-                self.dirty = true;
-                self.handle_list_key(key)
+            "?" if matches!(self.mode, ViewMode::Details { .. }) => self.open_actions(),
+            _ if matches!(self.mode, ViewMode::Details { .. })
+                || matches!(key, "o" | "d" | "v" | "b" | "B" | "C") =>
+            {
+                self.run_action(key)
             }
             _ => Vec::new(),
         }
@@ -1212,29 +1303,138 @@ impl ManagerState {
                 }
                 Vec::new()
             }
-            "?" | "h" => {
+            "?" => self.open_actions(),
+            "h" => {
                 self.mode = ViewMode::Help { scroll: 0 };
                 self.dirty = true;
                 Vec::new()
             }
-            "l" => {
-                self.mode = ViewMode::Log;
+            "c" => self.cancel_active_query(),
+            _ => self.run_action(key),
+        }
+    }
+
+    fn open_actions(&mut self) -> Vec<Effect> {
+        let details = match self.mode {
+            ViewMode::Details { scroll } => Some(scroll),
+            _ => None,
+        };
+        let selected = details.map_or(0, |_| {
+            ACTIONS.iter().position(|(key, _)| *key == "e").unwrap()
+        });
+        self.mode = ViewMode::Actions { selected, details };
+        self.dirty = true;
+        Vec::new()
+    }
+
+    fn handle_action_menu(
+        &mut self,
+        key: &str,
+        selected: usize,
+        details: Option<usize>,
+    ) -> Vec<Effect> {
+        let step = self.viewport.body_height().saturating_sub(1) as i32;
+        match key {
+            "esc" | "?" => {
+                self.mode = details.map_or(ViewMode::List, |scroll| ViewMode::Details { scroll });
                 self.dirty = true;
                 Vec::new()
             }
+            "j" | "down" => self.handle_scroll(1),
+            "k" | "up" => self.handle_scroll(-1),
+            "pgdn" | "ctrl+d" => self.handle_scroll(step),
+            "pgup" | "ctrl+u" => self.handle_scroll(-step),
+            "g" | "home" => self.handle_scroll(i32::MIN),
+            "G" | "end" => self.handle_scroll(i32::MAX),
+            "enter" => self.run_action(ACTIONS[selected].0),
             "c" => self.cancel_active_query(),
+            _ => self.run_action(key),
+        }
+    }
+
+    fn action_unavailable(
+        &self,
+        key: &str,
+        plugin: Option<&PluginListItem>,
+    ) -> Option<&'static str> {
+        if matches!(
+            key,
+            "s" | "U" | "e" | "u" | "t" | "b" | "p" | "x" | "a" | "B" | "E" | "D" | "C" | "R"
+        ) && self.write_job.is_some()
+        {
+            return Some("Write in progress");
+        }
+        if matches!(
+            key,
+            "U" | "e" | "u" | "t" | "b" | "p" | "x" | "a" | "B" | "R"
+        ) && self.lockfile_readonly
+        {
+            return Some("Read-only lockfile");
+        }
+        match key {
+            "a" if self.config_readonly => Some("Read-only config"),
+            "t" => match plugin {
+                None => Some("Select a plugin"),
+                Some(p) if p.transitive => Some("Dependency only"),
+                Some(p) if !p.editable => Some("Read-only declaration"),
+                Some(p) => version_target_unavailable(p),
+            },
+            "U" if !self.plugins.iter().any(|p| update_unavailable(p).is_none()) => {
+                Some("No eligible plugins")
+            }
+            "x" if !self.marks.is_empty() => None,
+            "e" | "p" | "x" => match plugin {
+                None => Some("Select a plugin"),
+                Some(p) if p.transitive => Some("Dependency only"),
+                Some(p) if !p.editable => Some("Read-only config"),
+                Some(_) => None,
+            },
+            "u" => plugin.map_or(Some("Select a plugin"), update_unavailable),
+            "b" => match plugin {
+                None => Some("Select a plugin"),
+                Some(p) if !p.enabled => Some("Plugin is disabled"),
+                Some(p) if p.build_cmd.is_none() => Some("No build command"),
+                Some(_) => None,
+            },
+            "E" | "D" => match plugin {
+                None => Some("Select a plugin"),
+                Some(p) if !p.has_service => Some("No managed service"),
+                Some(p) if key == "E" && !p.enabled => Some("Plugin is disabled"),
+                Some(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn run_action(&mut self, key: &str) -> Vec<Effect> {
+        if !ACTIONS.iter().any(|(shortcut, _)| *shortcut == key) {
+            return Vec::new();
+        }
+        if let Some(reason) = self.action_unavailable(key, self.selected_plugin()) {
+            self.status = reason.into();
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        }
+        self.mode = ViewMode::List;
+        self.dirty = true;
+        match key {
+            "l" => {
+                self.mode = ViewMode::Log;
+                Vec::new()
+            }
             "r" => self.start_query(JobRequest::List),
             "o" => self.start_query(JobRequest::Outdated),
             "d" => self.start_query(JobRequest::Doctor),
             "v" => self.start_query(JobRequest::Services),
-            "e" if !self.lockfile_readonly => self.prompt_toggle_enabled(),
-            "p" if !self.lockfile_readonly => self.prompt_toggle_pin(),
-            "b" if !self.lockfile_readonly => self.request_build_plan(),
-            "B" if !self.lockfile_readonly => self.start_query(JobRequest::BuildPlan {
+            "e" => self.prompt_toggle_enabled(),
+            "p" => self.prompt_toggle_pin(),
+            "b" => self.request_build_plan(),
+            "B" => self.start_query(JobRequest::BuildPlan {
                 target_id: None,
                 force: false,
             }),
-            "x" if !self.lockfile_readonly => self.prompt_remove(),
+            "x" => self.prompt_remove(),
             "E" | "D" => {
                 let enabled = key == "E";
                 if let Some(p) = self
@@ -1264,16 +1464,27 @@ impl ManagerState {
                 );
                 Vec::new()
             }
-            "u" | "U" if !self.lockfile_readonly => {
-                let target = if key == "U" {
-                    None
+            "t" => {
+                if let Some(p) = self.selected_plugin() {
+                    let id = p.id.clone();
+                    self.mode = ViewMode::Prompt(PromptState {
+                        kind: PromptKind::VersionTarget(id.clone()),
+                        title: format!("Change version target for {id}"),
+                        label: "Target".into(),
+                        value: String::new(),
+                        placeholder: "1.2.3, ^1.2, or branch:feature/name".into(),
+                        help: "Enter preview · Esc cancel".into(),
+                        previous_selection: None,
+                    });
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            "u" | "U" => {
+                let target = if key == "u" {
+                    self.selected_plugin().map(|p| p.id.clone())
                 } else {
-                    let Some(p) = self.selected_plugin().filter(|p| {
-                        p.enabled && !p.pin && !p.dev && !p.source.starts_with("path:")
-                    }) else {
-                        return Vec::new();
-                    };
-                    Some(p.id.clone())
+                    None
                 };
                 let title = target.as_ref().map_or_else(
                     || "Update all unpinned plugins".into(),
@@ -1288,12 +1499,6 @@ impl ManagerState {
                 Vec::new()
             }
             "a" => {
-                if self.config_readonly || self.lockfile_readonly {
-                    self.status = "Configuration or lockfile is read-only".into();
-                    self.status_tone = Tone::Warn;
-                    self.dirty = true;
-                    return Vec::new();
-                }
                 self.mode = ViewMode::Prompt(PromptState {
                     kind: PromptKind::AddPlugin,
                     title: "Add plugin".into(),
@@ -1307,7 +1512,7 @@ impl ManagerState {
                 Vec::new()
             }
             "C" => self.start_query(JobRequest::CleanDryRun),
-            "R" if !self.lockfile_readonly => {
+            "R" => {
                 self.open_confirm(
                     "Rollback generation",
                     Some("Restores the previous manifest, lockfile, and git checkouts.".into()),
@@ -1321,18 +1526,10 @@ impl ManagerState {
     }
 
     fn prompt_toggle_enabled(&mut self) -> Vec<Effect> {
-        let Some((id, source, enabled, editable)) = self
+        let p = self
             .selected_plugin()
-            .map(|p| (p.id.clone(), p.source.clone(), p.enabled, p.editable))
-        else {
-            return Vec::new();
-        };
-        if !editable {
-            self.status = format!("'{id}' is read-only or transitive");
-            self.status_tone = Tone::Warn;
-            self.dirty = true;
-            return Vec::new();
-        }
+            .expect("action requires a selected plugin");
+        let (id, source, enabled) = (p.id.clone(), p.source.clone(), p.enabled);
         let next_enabled = !enabled;
         let title = if next_enabled {
             format!("Enable {id}")
@@ -1359,18 +1556,10 @@ impl ManagerState {
     }
 
     fn prompt_toggle_pin(&mut self) -> Vec<Effect> {
-        let Some((id, pin, editable)) = self
+        let p = self
             .selected_plugin()
-            .map(|p| (p.id.clone(), p.pin, p.editable))
-        else {
-            return Vec::new();
-        };
-        if !editable {
-            self.status = format!("'{id}' is read-only or transitive");
-            self.status_tone = Tone::Warn;
-            self.dirty = true;
-            return Vec::new();
-        }
+            .expect("action requires a selected plugin");
+        let (id, pin) = (p.id.clone(), p.pin);
         let next_pin = !pin;
         let title = if next_pin {
             format!("Pin {id}")
@@ -1393,12 +1582,9 @@ impl ManagerState {
     }
 
     fn request_build_plan(&mut self) -> Vec<Effect> {
-        let Some(p) = self
+        let p = self
             .selected_plugin()
-            .filter(|p| p.enabled && p.build_cmd.is_some())
-        else {
-            return Vec::new();
-        };
+            .expect("action requires a selected plugin");
         let req = JobRequest::BuildPlan {
             target_id: Some(p.id.clone()),
             force: !p.needs_build,
@@ -1594,6 +1780,26 @@ impl ManagerState {
                     );
                     Vec::new()
                 }
+                JobOutcome::VersionPreview(plan) => {
+                    if !matches!(self.mode, ViewMode::List) {
+                        return Vec::new();
+                    }
+                    self.open_confirm(
+                        format!("Change version target: {}", plan.id),
+                        None,
+                        vec![
+                            format!("Declaration: {}", plan.declaration.display()),
+                            format!("Source: {}", plan.source),
+                            format!("Old target: {}", plan.old_target),
+                            format!("New target: {}", plan.new_target),
+                            format!("Old commit: {}", plan.old_head),
+                            format!("New commit: {}", plan.new_head),
+                            format!("Resolved version: {}", plan.resolved_version),
+                        ],
+                        JobRequest::ApplyVersion { plan },
+                    );
+                    Vec::new()
+                }
                 JobOutcome::CleanDryRun(report) => {
                     if !matches!(self.mode, ViewMode::List) {
                         return Vec::new();
@@ -1657,8 +1863,15 @@ impl ManagerState {
                         self.status_tone = Tone::Ok;
                     }
                     JobOutcome::Update(report) => {
-                        let changed = report.updated.iter().filter(|e| e.changed).count();
-                        self.status = format!("update complete ({changed} updated)");
+                        self.status = match &request {
+                            JobRequest::ApplyVersion { plan } => {
+                                format!("{} now tracks {}", plan.id, plan.new_target)
+                            }
+                            _ => {
+                                let changed = report.updated.iter().filter(|e| e.changed).count();
+                                format!("update complete ({changed} updated)")
+                            }
+                        };
                         self.status_tone = Tone::Ok;
                     }
                     JobOutcome::FlagUpdated { id, action, .. } => {
@@ -1714,8 +1927,13 @@ impl ManagerState {
             ViewMode::Details { scroll } => (
                 self.render_details(*scroll, self.viewport.width),
                 "Plugin details".into(),
-                vec![KeyHint::new("j/k", "Scroll"), KeyHint::new("Esc", "Back")],
+                vec![
+                    KeyHint::new("?", "Actions"),
+                    KeyHint::new("j/k", "Scroll"),
+                    KeyHint::new("Esc", "Back"),
+                ],
             ),
+            ViewMode::Actions { selected, .. } => self.render_actions(*selected),
             ViewMode::Help { scroll } => (
                 self.render_help(*scroll),
                 "Keyboard shortcuts".into(),
@@ -1804,6 +2022,15 @@ impl ManagerState {
             status,
             status_tone,
             readonly_badge,
+            action_bar: self.has_action_bar().then(|| {
+                if self.viewport.width >= 48 {
+                    "s Sync config   o Check updates   U Update all".into()
+                } else if self.viewport.width >= 33 {
+                    "s Sync   o Check   U Update all".into()
+                } else {
+                    "s Sync   o Check".into()
+                }
+            }),
             body: Box::new(body),
             footer,
             hints,
@@ -1833,6 +2060,14 @@ impl ManagerState {
         (self.status.clone(), self.status_tone)
     }
 
+    fn has_action_bar(&self) -> bool {
+        matches!(self.mode, ViewMode::List) && self.viewport.height >= 7
+    }
+
+    fn page_body_height(&self) -> usize {
+        self.viewport.body_height() - usize::from(self.has_action_bar())
+    }
+
     fn render_list_or_split(&self) -> (Node, String, Vec<KeyHint>) {
         let width = self.viewport.width;
         let wide = self.viewport.is_wide() && self.selected_plugin().is_some();
@@ -1855,7 +2090,10 @@ impl ManagerState {
             table
         };
 
-        let mut footer_parts = vec!["r Refresh   o Updates   d Doctor   l Activity".to_string()];
+        let mut footer_parts = vec!["r Refresh   d Doctor   l Activity".to_string()];
+        if !self.has_action_bar() {
+            footer_parts.insert(0, "s Sync   o Check   U Update all".into());
+        }
         if !self.config_readonly && !self.lockfile_readonly {
             footer_parts.insert(0, "a Add plugin".into());
         }
@@ -1904,7 +2142,7 @@ impl ManagerState {
     fn render_table(&self, width: usize) -> Node {
         let visible = self.visible_plugins();
         let selected_id = self.selected_id.as_deref();
-        let height = self.viewport.body_height().saturating_sub(2);
+        let height = self.page_body_height().saturating_sub(2);
         let selected = visible
             .iter()
             .position(|p| Some(p.id.as_str()) == selected_id)
@@ -2112,6 +2350,13 @@ impl ManagerState {
                 tone: Tone::Muted,
             },
         ];
+        if let Some(branch) = &item.branch {
+            items.push(KvItem {
+                key: "Target".into(),
+                value: format!("branch:{branch}"),
+                tone: Tone::Default,
+            });
+        }
         if let Some(ver) = item.locked_version.as_deref().or(item.version.as_deref()) {
             items.push(KvItem {
                 key: "Version".into(),
@@ -2332,61 +2577,90 @@ impl ManagerState {
         )
     }
 
+    fn render_actions(&self, selected: usize) -> (Node, String, Vec<KeyHint>) {
+        let plugin = self.selected_plugin();
+        let width = self.viewport.width.saturating_sub(2) as usize;
+        let height = self.viewport.body_height().saturating_sub(1);
+        let scroll = selected
+            .saturating_sub(height / 2)
+            .min(ACTIONS.len().saturating_sub(height));
+        let lines = ACTIONS
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(height)
+            .map(|(index, &(key, label))| {
+                let label = match (key, plugin) {
+                    ("e", Some(p)) => {
+                        if p.enabled {
+                            "Disable"
+                        } else {
+                            "Enable"
+                        }
+                    }
+                    ("p", Some(p)) => {
+                        if p.pin {
+                            "Unpin"
+                        } else {
+                            "Pin"
+                        }
+                    }
+                    ("s", _) if self.config_readonly || self.lockfile_readonly => "Sync locked",
+                    _ => label,
+                };
+                let unavailable = self.action_unavailable(key, plugin);
+                let focused = index == selected;
+                let prefix = if focused { ">" } else { " " };
+                let text = truncate_cells(&format!("{prefix} {key}  {label}"), width);
+                let remaining = width.saturating_sub(display_width(&text));
+                let mut spans = vec![StyledSpan::styled(
+                    text,
+                    if focused {
+                        Tone::Accent
+                    } else if unavailable.is_some() {
+                        Tone::Muted
+                    } else {
+                        Tone::Default
+                    },
+                )];
+                if let Some(reason) =
+                    unavailable.filter(|reason| !focused && reason.len() + 2 <= remaining)
+                {
+                    spans.push(StyledSpan::styled(format!("  {reason}"), Tone::Muted));
+                }
+                LogLine { spans }
+            })
+            .collect();
+        let unavailable = self.action_unavailable(ACTIONS[selected].0, plugin);
+        let mut hints = vec![KeyHint::new("j/k", "Move"), KeyHint::new("Esc", "Back")];
+        if unavailable.is_none() {
+            hints.insert(0, KeyHint::new("Enter", "Run"));
+        }
+        (
+            Node::KvList {
+                title: plugin.map_or_else(|| "Actions".into(), |p| format!("Actions   {}", p.id)),
+                scroll,
+                total_rows: ACTIONS.len(),
+                lines,
+            },
+            unavailable.unwrap_or("").into(),
+            hints,
+        )
+    }
+
     fn render_help(&self, scroll: usize) -> Node {
-        let mut keys = vec![
+        let keys = [
+            ("?", "Open actions"),
             ("j/k / arrows", "Move or scroll"),
-            ("Enter", "Plugin details"),
+            ("Enter", "Plugin details or run action"),
+            ("Tab", "Toggle details focus on wide screens"),
             ("/", "Search"),
             ("f", "Filter by status"),
-            ("r", "Refresh plugins and daemon status"),
-            ("o", "Check updates"),
-            ("d", "Diagnostics"),
-            ("v", "Managed service status"),
-            ("l", "Activity and build log"),
+            ("Space", "Mark for removal"),
             ("c", "Cancel query"),
-            ("s", "Sync"),
-            ("C", "Preview checkout cleanup"),
             ("q", "Close"),
             ("Esc", "Back or clear filters"),
         ];
-        if self.viewport.is_wide() {
-            keys.push(("Tab", "Toggle details focus"));
-        }
-        let selected = self.selected_plugin();
-        if !self.lockfile_readonly {
-            keys.extend([
-                ("B", "Review all pending builds"),
-                ("U", "Update all unpinned plugins"),
-                ("R", "Restore previous generation"),
-            ]);
-            if !self.config_readonly {
-                keys.push(("a", "Add plugin"));
-            }
-            if selected.is_some_and(|p| p.editable) {
-                keys.extend([
-                    ("e", "Toggle enabled"),
-                    ("p", "Toggle pin"),
-                    ("Space", "Mark for removal"),
-                ]);
-            }
-            if !self.marks.is_empty() || selected.is_some_and(|p| p.editable) {
-                keys.push(("x", "Remove selected or marked plugins"));
-            }
-            if selected.is_some_and(|p| p.enabled && p.build_cmd.is_some()) {
-                keys.push(("b", "Review selected build"));
-            }
-            if selected
-                .is_some_and(|p| p.enabled && !p.pin && !p.dev && !p.source.starts_with("path:"))
-            {
-                keys.push(("u", "Update selected plugin"));
-            }
-        }
-        if selected.is_some_and(|p| p.has_service) {
-            keys.push(("D", "Disable managed service"));
-        }
-        if selected.is_some_and(|p| p.has_service && p.enabled) {
-            keys.push(("E", "Enable managed service"));
-        }
         let items = keys
             .into_iter()
             .map(|(key, value)| KvItem {
@@ -2396,7 +2670,7 @@ impl ManagerState {
             })
             .collect();
         self.kv_view(
-            "Actions".into(),
+            "Keyboard shortcuts".into(),
             scroll,
             self.viewport.width,
             items,
@@ -2413,7 +2687,7 @@ impl ManagerState {
         extra_lines: Vec<String>,
     ) -> Node {
         let width = width.saturating_sub(2).max(1) as usize;
-        let height = self.viewport.body_height().saturating_sub(1);
+        let height = self.page_body_height().saturating_sub(1);
         let mut rows = Vec::new();
         let label_width = items
             .iter()
@@ -2466,6 +2740,52 @@ fn short_rev(rev: &str) -> &str {
     val.get(..8).unwrap_or(val)
 }
 
+fn update_unavailable(plugin: &PluginListItem) -> Option<&'static str> {
+    if plugin.dev {
+        Some("Dev override")
+    } else if plugin.source.starts_with("path:") {
+        Some("Local directory")
+    } else if !plugin.enabled {
+        Some("Plugin is disabled")
+    } else if plugin.pin {
+        Some("Pinned revision")
+    } else {
+        None
+    }
+}
+
+fn version_target_unavailable(plugin: &PluginListItem) -> Option<&'static str> {
+    if plugin.dev {
+        Some("Dev override")
+    } else if plugin.source.starts_with("path:") {
+        Some("Local directory")
+    } else if plugin.pin {
+        Some("Pinned revision")
+    } else if !plugin.enabled {
+        Some("Plugin is disabled")
+    } else if !plugin.installed {
+        Some("Missing checkout")
+    } else {
+        None
+    }
+}
+
+fn parse_version_target(input: &str) -> Result<VersionTarget, &'static str> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a version or branch:name");
+    }
+    if let Some(branch) = trimmed.strip_prefix("branch:") {
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return Err("Branch name required after branch:");
+        }
+        Ok(VersionTarget::Branch(branch.to_string()))
+    } else {
+        Ok(VersionTarget::Version(trimmed.to_string()))
+    }
+}
+
 fn normalize_key(key: &str, text: Option<&str>) -> String {
     match key {
         "shift+/" => "?".into(),
@@ -2483,5 +2803,192 @@ fn normalize_key(key: &str, text: Option<&str>) -> String {
         " " => "space".into(),
         "" => text.unwrap_or("").to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version_plugin(id: &str) -> PluginListItem {
+        PluginListItem {
+            id: id.into(),
+            source: format!("github:example/{id}"),
+            enabled: true,
+            pin: false,
+            dev: false,
+            transitive: false,
+            editable: true,
+            version: Some("^1.0.0".into()),
+            branch: None,
+            locked_version: Some("1.0.0".into()),
+            locked_rev: Some("abcdef1234567890".into()),
+            adapter: Some("native".into()),
+            installed: true,
+            needs_build: false,
+            build_cmd: None,
+            blocks: Vec::new(),
+            has_service: false,
+            daemon: None,
+            plugin_dir: PathBuf::from(format!("/tmp/plugins/{id}")),
+            deps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn version_target_unavailable_reasons_cover_every_blocked_state() {
+        let mut state = ManagerState::new(false, false);
+        assert_eq!(state.action_unavailable("t", None), Some("Select a plugin"));
+
+        let mut plugin = version_plugin("alpha");
+        assert_eq!(state.action_unavailable("t", Some(&plugin)), None);
+
+        plugin.transitive = true;
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Dependency only")
+        );
+        plugin.transitive = false;
+
+        plugin.editable = false;
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Read-only declaration")
+        );
+        plugin.editable = true;
+
+        plugin.source = "path:/tmp/local".into();
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Local directory")
+        );
+        plugin.source = "github:example/alpha".into();
+
+        plugin.dev = true;
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Dev override")
+        );
+        plugin.dev = false;
+
+        plugin.pin = true;
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Pinned revision")
+        );
+        plugin.pin = false;
+
+        plugin.enabled = false;
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Plugin is disabled")
+        );
+        plugin.enabled = true;
+
+        plugin.installed = false;
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Missing checkout")
+        );
+        plugin.installed = true;
+
+        state.lockfile_readonly = true;
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Read-only lockfile")
+        );
+        state.lockfile_readonly = false;
+
+        state.config_readonly = true;
+        assert_eq!(state.action_unavailable("t", Some(&plugin)), None);
+        state.config_readonly = false;
+
+        state.write_job = Some(RunningJob {
+            id: 1,
+            request: JobRequest::Sync { locked: false },
+            stage_hint: None,
+            cancelling: false,
+        });
+        assert_eq!(
+            state.action_unavailable("t", Some(&plugin)),
+            Some("Write in progress")
+        );
+    }
+
+    #[test]
+    fn version_target_prompt_routes_from_list_and_details_and_validates_input() {
+        let mut state = ManagerState::new(false, false);
+        state.resize(120, 24);
+        let mut plugin = version_plugin("alpha");
+        plugin.pin = true;
+        state.plugins = vec![plugin];
+        state.selected_id = Some("alpha".into());
+
+        assert!(state.handle_key("t", None).is_empty());
+        assert_eq!(state.status, "Pinned revision");
+        assert!(matches!(state.mode, ViewMode::List));
+
+        state.handle_key("enter", None);
+        assert!(matches!(state.mode, ViewMode::Details { .. }));
+        assert!(state.handle_key("t", None).is_empty());
+        assert_eq!(state.status, "Pinned revision");
+        assert!(matches!(state.mode, ViewMode::Details { .. }));
+        state.handle_key("esc", None);
+
+        state.plugins[0].pin = false;
+        assert!(state.handle_key("t", None).is_empty());
+        let Node::Page { body, .. } = state.render_view() else {
+            panic!("missing page")
+        };
+        let Node::Prompt {
+            placeholder, value, ..
+        } = *body
+        else {
+            panic!("missing version target prompt")
+        };
+        assert_eq!(value, "");
+        assert!(placeholder.contains("branch:feature/name"));
+        assert!(placeholder.contains("1.2.3"));
+
+        assert!(state.handle_key("enter", None).is_empty());
+        assert!(matches!(state.mode, ViewMode::Prompt(_)));
+        assert_eq!(state.status, "Enter a version or branch:name");
+
+        state.handle_key("", Some("branch:feature/name"));
+        let effects = state.handle_key("enter", None);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::StartQuery(_, JobRequest::PreviewVersion { id, target: VersionTarget::Branch(branch) })]
+                if id == "alpha" && branch == "feature/name"
+        ));
+        assert!(!JobRequest::PreviewVersion {
+            id: "alpha".into(),
+            target: VersionTarget::Branch("feature/name".into()),
+        }
+        .is_write());
+    }
+
+    #[test]
+    fn version_target_parses_regular_versions_and_branch_syntax() {
+        assert_eq!(
+            parse_version_target("  ^2.0 "),
+            Ok(VersionTarget::Version("^2.0".into()))
+        );
+        assert_eq!(
+            parse_version_target("branch:feature/name"),
+            Ok(VersionTarget::Branch("feature/name".into()))
+        );
+        assert_eq!(
+            parse_version_target("branch: feature/name"),
+            Ok(VersionTarget::Branch("feature/name".into()))
+        );
+        assert_eq!(
+            parse_version_target(""),
+            Err("Enter a version or branch:name")
+        );
+        assert_eq!(
+            parse_version_target("branch:"),
+            Err("Branch name required after branch:")
+        );
     }
 }

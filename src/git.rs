@@ -1,4 +1,4 @@
-use crate::model::source::VersionSpec;
+use crate::model::source::{validate_branch_name, VersionSpec, VersionTarget};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,12 @@ pub enum GitError {
 
     #[error("no tag matching semver requirement '{req}' in {}", path.display())]
     NoMatchingTag { path: PathBuf, req: String },
+
+    #[error("branch 'origin/{branch}' not found in {}", path.display())]
+    MissingBranch { path: PathBuf, branch: String },
+
+    #[error("invalid branch name '{branch}': {reason}")]
+    InvalidBranch { branch: String, reason: String },
 }
 
 pub fn compute_build_cmd_hash(cmd: Option<&str>) -> String {
@@ -161,7 +167,12 @@ impl GitRunner {
     }
 
     pub fn fetch(repo: &Path) -> Result<(), GitError> {
-        Self::run(Some(repo), &["fetch", "--tags", "--quiet", "origin"])?;
+        // Prune deleted remote branches so a stale tracking ref never satisfies a
+        // branch target after the branch has been removed upstream.
+        Self::run(
+            Some(repo),
+            &["fetch", "--prune", "--tags", "--quiet", "origin"],
+        )?;
         Ok(())
     }
 
@@ -245,12 +256,20 @@ impl GitRunner {
         "HEAD".to_string()
     }
 
+    pub fn default_target_label(repo: &Path) -> String {
+        let default_ref = Self::default_remote_ref(repo);
+        default_ref
+            .strip_prefix("origin/")
+            .unwrap_or(&default_ref)
+            .to_string()
+    }
+
     pub fn resolve_target(
         repo: &Path,
-        version: Option<&VersionSpec>,
+        target: &VersionTarget,
     ) -> Result<(String, String), GitError> {
-        match version {
-            Some(VersionSpec::Semver(req)) => {
+        match target {
+            VersionTarget::Version(VersionSpec::Semver(req)) => {
                 let Some((tag, ver)) = Self::resolve_semver_tag(repo, req)? else {
                     return Err(GitError::NoMatchingTag {
                         path: repo.to_path_buf(),
@@ -259,15 +278,38 @@ impl GitRunner {
                 };
                 Ok((tag, ver.to_string()))
             }
-            Some(VersionSpec::Ref(r)) => {
+            VersionTarget::Version(VersionSpec::Ref(r)) => {
+                // Preserve the old `version = "stable"` convention: prefer the
+                // remote branch, otherwise fall back to a tag/ref of the same name.
                 let remote_ref = format!("refs/remotes/origin/{r}");
                 if Self::ref_exists(repo, &remote_ref) {
-                    Ok((format!("origin/{r}"), r.clone()))
+                    Ok((remote_ref, r.clone()))
                 } else {
                     Ok((r.clone(), r.clone()))
                 }
             }
-            None => {
+            VersionTarget::Branch(branch) => {
+                validate_branch_name(branch).map_err(|err| GitError::InvalidBranch {
+                    branch: branch.clone(),
+                    reason: err.to_string(),
+                })?;
+                // Authoritative Git ref-format check; no repo state is needed.
+                Self::run(None, &["check-ref-format", &format!("refs/heads/{branch}")]).map_err(
+                    |err| GitError::InvalidBranch {
+                        branch: branch.clone(),
+                        reason: err.to_string(),
+                    },
+                )?;
+                let remote_ref = format!("refs/remotes/origin/{branch}");
+                if !Self::ref_exists(repo, &remote_ref) {
+                    return Err(GitError::MissingBranch {
+                        path: repo.to_path_buf(),
+                        branch: branch.clone(),
+                    });
+                }
+                Ok((remote_ref, branch.clone()))
+            }
+            VersionTarget::Default => {
                 let default_ref = Self::default_remote_ref(repo);
                 let label = default_ref
                     .strip_prefix("origin/")

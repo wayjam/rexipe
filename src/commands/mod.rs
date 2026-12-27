@@ -7,6 +7,7 @@ mod service;
 mod sync;
 mod transaction;
 mod update;
+mod version;
 
 pub use build::{
     cmd_build, cmd_build_plan, cmd_build_with_sink, BuildEntry, BuildOptions, BuildPlan,
@@ -15,8 +16,8 @@ pub use build::{
 pub use daemon::{DaemonOwner, DaemonState, DaemonStatus};
 pub use inspect::{cmd_clean, cmd_doctor, cmd_list, CleanReport, DoctorReport, PluginListItem};
 pub use mutate::{
-    cmd_add, cmd_init, cmd_remove, cmd_remove_many, cmd_set_plugin_flag, InitLuaStatus, InitReport,
-    PluginBoolField,
+    cmd_add, cmd_add_with_options, cmd_init, cmd_remove, cmd_remove_many, cmd_set_plugin_flag,
+    InitLuaStatus, InitReport, PluginBoolField,
 };
 pub use paths::{load_lockfile, load_user_config, RuntimePaths};
 pub use service::{
@@ -29,3 +30,4 @@ pub use update::{
     cmd_outdated, cmd_outdated_with_sink, cmd_update, cmd_update_with_sink, OutdatedEntry,
     UpdateEntry, UpdateReport,
 };
+pub use version::{apply_version, preview_version, VersionPlan};

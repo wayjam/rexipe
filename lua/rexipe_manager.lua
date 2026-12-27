@@ -287,7 +287,12 @@ local manager = {
     local v = msg.view
     local badge = v.readonly_badge and ("  [" .. v.readonly_badge .. "]") or ""
     frame:print(2, 1, styles.accent("REXIPE"), "   ", tone_style(v.status_tone)(clip((v.status or "") .. badge, w - 11)))
-    draw_node(v.body, frame, 1, 2, w, h - 3)
+    local body_y = 2
+    if v.action_bar then
+      frame:print(2, body_y, styles.accent(clip(v.action_bar, w - 2)))
+      body_y = body_y + 1
+    end
+    draw_node(v.body, frame, 1, body_y, w, h - body_y - 1)
     frame:print(2, h - 1, styles.muted(clip(v.footer or "", w - 2)))
     local hints = {}
     for _, hint in ipairs(v.hints or {}) do

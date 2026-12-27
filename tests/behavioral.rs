@@ -28,6 +28,7 @@ fn dummy_spec(source: &str, adapter: AdapterPreference) -> UserPluginSpec {
     UserPluginSpec {
         source: source.parse().unwrap(),
         version: None,
+        branch: None,
         adapter,
         enabled: true,
         pin: false,
@@ -140,6 +141,7 @@ fn lockfile_round_trip_and_build_gating() {
         build_cmd_hash: build_hash.clone(),
         built_rev: String::new(),
         release_assets: std::collections::BTreeMap::new(),
+        target: None,
     };
 
     assert!(locked.needs_build(&build_hash));
@@ -429,6 +431,211 @@ fn e2e_local_git_sync_locked_and_semver_update() {
     let upd_pinned = cmd_update(&paths, None, true).unwrap();
     assert!(upd_pinned.updated.is_empty());
     assert_eq!(upd_pinned.skipped_pinned, vec!["hello"]);
+}
+
+#[test]
+fn sync_applies_changed_target_and_update_tracks_explicit_branch() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    let entry = upstream.path().join("init.lua");
+    let commit = |label: &str| {
+        fs::write(&entry, format!("return {label:?}\n")).unwrap();
+        run_git(upstream.path(), &["add", "init.lua"]);
+        run_git(upstream.path(), &["commit", "-m", label]);
+        rexipe::git::GitRunner::rev_parse_head(upstream.path()).unwrap()
+    };
+    let first = commit("1.2.0");
+    run_git(upstream.path(), &["tag", "v1.2.0"]);
+    let second = commit("2.0.0");
+    run_git(upstream.path(), &["tag", "v2.0.0"]);
+    run_git(upstream.path(), &["tag", "feature/rex"]);
+    run_git(upstream.path(), &["switch", "-c", "feature/rex"]);
+    let branch_first = commit("branch one");
+    run_git(upstream.path(), &["switch", "main"]);
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    let config = |target: &str| {
+        fs::write(
+            &paths.config_path,
+            format!(
+                "schema = 1\n[plugins.sample]\nsource = \"git:{}\"\n{target}\n",
+                upstream.path().display()
+            ),
+        )
+        .unwrap();
+    };
+    let checkout = paths.store_dir().join("sample");
+    let assert_revision = |rev: &str| {
+        let id = PluginId::new("sample").unwrap();
+        let lock = load_lockfile(&paths.lockfile_path).unwrap().unwrap();
+        assert_eq!(lock.find(&id).unwrap().rev, rev);
+        assert_eq!(
+            rexipe::git::GitRunner::rev_parse_head(&checkout).unwrap(),
+            rev
+        );
+    };
+
+    config("version = \"^1.2\"");
+    cmd_sync(&paths, false, true).unwrap();
+    assert_revision(&first);
+    let mut legacy_lock = load_lockfile(&paths.lockfile_path).unwrap().unwrap();
+    legacy_lock.plugin[0].target = None;
+    let legacy_text = legacy_lock.to_toml_string().unwrap();
+    fs::write(&paths.lockfile_path, &legacy_text).unwrap();
+    cmd_sync(&paths, true, true).unwrap();
+    assert_eq!(fs::read_to_string(&paths.lockfile_path).unwrap(), legacy_text);
+    config("version = \"v2.0.0\"");
+    assert!(matches!(
+        cmd_sync(&paths, true, true),
+        Err(RexipeError::Drift(_))
+    ));
+    assert_revision(&first);
+    cmd_sync(&paths, false, true).unwrap();
+    assert_revision(&second);
+
+    config("branch = \"feature/rex\"");
+    cmd_sync(&paths, false, true).unwrap();
+    assert_revision(&branch_first);
+    assert_eq!(
+        cmd_list(&paths).unwrap()[0].branch.as_deref(),
+        Some("feature/rex")
+    );
+    run_git(upstream.path(), &["switch", "feature/rex"]);
+    let branch_second = commit("branch two");
+    run_git(upstream.path(), &["switch", "main"]);
+    cmd_sync(&paths, false, true).unwrap();
+    assert_revision(&branch_first);
+    cmd_update(&paths, Some("sample"), true).unwrap();
+    assert_revision(&branch_second);
+
+    run_git(upstream.path(), &["branch", "-D", "feature/rex"]);
+    assert!(cmd_update(&paths, Some("sample"), true).is_err());
+    assert_revision(&branch_second);
+    config("version = \"v2.0.0\"\nbranch = \"feature/rex\"");
+    assert!(matches!(
+        cmd_sync(&paths, false, true),
+        Err(RexipeError::Config(_))
+    ));
+    assert_revision(&branch_second);
+    config("");
+    cmd_sync(&paths, false, true).unwrap();
+    assert_revision(&second);
+}
+
+#[cfg(unix)]
+#[test]
+fn version_apply_revalidates_and_restores_included_declaration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    let entry = upstream.path().join("init.lua");
+    fs::write(&entry, "return {}\n").unwrap();
+    run_git(upstream.path(), &["add", "init.lua"]);
+    run_git(upstream.path(), &["commit", "-m", "initial"]);
+    run_git(upstream.path(), &["tag", "v1.2.0"]);
+    run_git(upstream.path(), &["switch", "-c", "upgrade"]);
+    fs::write(&entry, "return { updated = true }\n").unwrap();
+    run_git(upstream.path(), &["commit", "-am", "upgrade"]);
+    run_git(upstream.path(), &["switch", "main"]);
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    let fragment = work.path().join("sample.toml");
+    fs::write(&paths.config_path, "schema = 1\ninclude = [\"sample.toml\"]\n").unwrap();
+    fs::write(
+        &fragment,
+        format!(
+            "[plugins.sample]\nsource = \"git:{}\"\nversion = \"^1.2\" # keep this comment\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    let head = || {
+        rexipe::git::GitRunner::rev_parse_head(&paths.store_dir().join("sample")).unwrap()
+    };
+    let snapshot = || {
+        (
+            fs::read(&fragment).unwrap(),
+            fs::read(&paths.lockfile_path).unwrap(),
+            fs::read(paths.manifest_path()).unwrap(),
+            head(),
+        )
+    };
+    let before = snapshot();
+    let rex = work.path().join("rex");
+    let write_rex = |exit: u8| {
+        fs::write(
+            &rex,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  version) echo 'api: revision 69';;\n  'config check') exit {exit};;\nesac\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&rex, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_rex(0);
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+            .arg("--config")
+            .arg(&paths.config_path)
+            .arg("--data-dir")
+            .arg(&paths.data_dir)
+            .arg("--json-events")
+            .args(args)
+            .env("REXIPE_REX_BIN", &rex)
+            .env_remove("REX_SERVER")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let event: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(event["event"], "finished");
+        assert_eq!(event["ok"], output.status.success(), "{text}");
+        event
+    };
+    let preview = || {
+        let event = cli(&["version-preview", "sample", "--branch", "upgrade"]);
+        assert_eq!(event["ok"], true, "{event}");
+        let declaration = Path::new(event["result"]["declaration"].as_str().unwrap());
+        assert_eq!(
+            declaration.canonicalize().unwrap(),
+            fragment.canonicalize().unwrap()
+        );
+        event["result"].to_string()
+    };
+    let plan = preview();
+    assert_eq!(snapshot(), before);
+    run_git(upstream.path(), &["switch", "upgrade"]);
+    fs::write(&entry, "return { updated = 'again' }\n").unwrap();
+    run_git(upstream.path(), &["commit", "-am", "move upgrade"]);
+    let wanted = rexipe::git::GitRunner::rev_parse_head(upstream.path()).unwrap();
+    run_git(upstream.path(), &["switch", "main"]);
+    let stale = cli(&["version-apply", "--plan", &plan]);
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_eq!(snapshot(), before);
+
+    let plan = preview();
+    write_rex(1);
+    let failed = cli(&["version-apply", "--plan", &plan]);
+    assert_eq!(failed["rollback"]["status"], "restored", "{failed}");
+    assert_eq!(snapshot(), before);
+    write_rex(0);
+    let applied = cli(&["version-apply", "--plan", &plan]);
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(head(), wanted);
+    let declaration = fs::read_to_string(&fragment).unwrap();
+    assert!(declaration.contains("branch = \"upgrade\" # keep this comment"));
+    assert!(!declaration.contains("version ="));
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use crate::model::ir::AdapterKind;
-use crate::model::source::{PluginId, PluginSource};
+use crate::model::source::{PluginId, PluginSource, VersionTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -26,6 +26,9 @@ pub struct LockedPlugin {
     pub built_rev: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub release_assets: BTreeMap<String, String>,
+    /// Declared target used to resolve this lock entry. `None` only for legacy locks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<VersionTarget>,
 }
 
 impl LockedPlugin {

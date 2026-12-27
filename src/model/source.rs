@@ -17,6 +17,9 @@ pub enum SourceError {
 
     #[error("empty version specifier")]
     EmptyVersion,
+
+    #[error("invalid branch name '{0}': must be a valid Git branch name")]
+    InvalidBranch(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -280,6 +283,102 @@ pub enum VersionSpec {
     Ref(String),
 }
 
+/// Strict Git branch name validation matching `git check-ref-format refs/heads/<name>`
+/// plus the branch-name restrictions that reject leading '-' and reserved names.
+pub fn validate_branch_name(raw: &str) -> Result<String, SourceError> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw == "@"
+        || raw == "HEAD"
+        || raw.starts_with('-')
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.ends_with('.')
+        || raw.contains("..")
+        || raw.contains("//")
+        || raw.contains("@{")
+    {
+        return Err(SourceError::InvalidBranch(raw.to_string()));
+    }
+    for byte in raw.bytes() {
+        if byte < 0x20
+            || byte == 0x7f
+            || matches!(byte, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        {
+            return Err(SourceError::InvalidBranch(raw.to_string()));
+        }
+    }
+    for component in raw.split('/') {
+        if component.is_empty() || component.starts_with('.') || component.ends_with(".lock") {
+            return Err(SourceError::InvalidBranch(raw.to_string()));
+        }
+    }
+    Ok(raw.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionTarget {
+    Default,
+    Version(VersionSpec),
+    Branch(String),
+}
+
+impl VersionTarget {
+    pub fn from_fields(
+        version: Option<&VersionSpec>,
+        branch: Option<&str>,
+    ) -> Result<Self, SourceError> {
+        match (version, branch) {
+            (Some(_), Some(_)) => Err(SourceError::InvalidBranch(
+                "version and branch are mutually exclusive".to_string(),
+            )),
+            (Some(version), None) => Ok(VersionTarget::Version(version.clone())),
+            (None, Some(branch)) => Ok(VersionTarget::Branch(validate_branch_name(branch)?)),
+            (None, None) => Ok(VersionTarget::Default),
+        }
+    }
+}
+
+impl fmt::Display for VersionTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VersionTarget::Default => f.write_str("default"),
+            VersionTarget::Version(version) => write!(f, "version:{version}"),
+            VersionTarget::Branch(branch) => write!(f, "branch:{branch}"),
+        }
+    }
+}
+
+impl FromStr for VersionTarget {
+    type Err = SourceError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "default" {
+            return Ok(VersionTarget::Default);
+        }
+        if let Some(rest) = s.strip_prefix("version:") {
+            return Ok(VersionTarget::Version(VersionSpec::parse(rest)?));
+        }
+        if let Some(rest) = s.strip_prefix("branch:") {
+            return Ok(VersionTarget::Branch(validate_branch_name(rest)?));
+        }
+        Err(SourceError::InvalidBranch(s.to_string()))
+    }
+}
+
+impl Serialize for VersionTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for VersionTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        VersionTarget::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
 fn semver_reqs_compatible(combined: &semver::VersionReq) -> bool {
     let mut candidates = vec![
         semver::Version::new(0, 0, 0),
@@ -366,7 +465,9 @@ impl VersionSpec {
             return Ok(true);
         }
         match self {
-            VersionSpec::Ref(r) => Ok(r == trimmed || r.strip_prefix('v') == trimmed.strip_prefix('v')),
+            VersionSpec::Ref(r) => {
+                Ok(r == trimmed || r.strip_prefix('v') == trimmed.strip_prefix('v'))
+            }
             VersionSpec::Semver(req) => {
                 let candidate = trimmed.strip_prefix('v').unwrap_or(trimmed);
                 let Ok(ver) = semver::Version::parse(candidate) else {

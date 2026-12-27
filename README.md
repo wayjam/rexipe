@@ -91,7 +91,7 @@ Link both files into `~/.config/rex/` with Home Manager, then run `sync --locked
 rexipe sync --locked
 ```
 
-Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Missing lock entries or `tree_hash` drift exit with code 3.
+Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Missing lock entries, version target changes, and `tree_hash` drift exit with code 3.
 
 ## Commands
 
@@ -99,13 +99,13 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 | :--- | :--- |
 | `rexipe` or `rexipe manager` | Open the interactive Manager in your terminal |
 | `rexipe init [--no-sync]` | Create starter `plugins.toml`, add the marked loader block to `init.lua` (unless read-only), and run initial sync |
-| `rexipe sync [--locked] [--dry-run] [--no-reload]` | Clone missing plugins, verify lockfile and release asset hashes, write `manifest.lua`, `loader.lua`, and `ui.lua`, reload Rex (auto-rolls back on failed `rex config check`) |
-| `rexipe lock` | Resolve missing lock entries into `plugins.lock` without reloading Rex |
+| `rexipe sync [--locked] [--dry-run] [--no-reload]` | Apply plugin configuration, resolve changed version targets, verify locked revisions and release assets, and reload Rex. A failed `rex config check` rolls back the sync. |
+| `rexipe lock` | Resolve missing or changed version targets into `plugins.lock` without reloading Rex |
 | `rexipe outdated` | Fetch remote repositories in parallel and report available updates without modifying disk |
 | `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, download updated release assets, skip `pin = true` plugins, preserve transitive dependencies |
 | `rexipe rollback [--no-reload]` | Restore the previous `manifest.lua`, `plugins.lock`, and locked Git checkouts |
 | `rexipe build [id] [--force] [--plan] [--yes --expect-plan HASH]` | Preview commands with `--plan` or execute the approved plan. Interactive use also accepts `--yes` alone. |
-| `rexipe add <source> [--id <id>] [--version <ver>] [--build <cmd>]` | Transactionally add a plugin to `plugins.toml` (preserving comments) and sync; rolls back `plugins.toml` if sync/check fails |
+| `rexipe add <source> [--id <id>] [--version <ver> \| --branch <name>] [--build <cmd>]` | Add a declaration to `plugins.toml`, preserving comments, and sync. A failed sync restores the original declaration file. |
 | `rexipe remove <id>...` | Transactionally remove one or more plugins from `plugins.toml` or their included fragment files and `plugins.lock`, sync, and disable installed service units if present |
 | `rexipe enable\|disable\|pin\|unpin <id>` | Transactionally toggle `enabled` or `pin` in `plugins.toml` (or its fragment) and sync |
 | `rexipe list` | Show declared and transitive plugins with version and status tags (`dev`, `transitive`, `pinned`, `needs-build`, `block`, `service`, `disabled`); `--json` also includes `blocks`, `build_cmd`, and `has_service` |
@@ -186,7 +186,13 @@ Press `q` to close the Manager. `Esc` backs out of the current page, then clears
 
 Plugin details show checkout installation and daemon status separately. The `DAEMON` column appears when a listed plugin has a known daemon and there is room. Rexume is detected by its upstream repository and checked in its default state directory. Press `r` to refresh. Use Rexume's own tools to manage its daemon.
 
-Press `?` for available actions. Uppercase shortcuts use Shift.
+The list shows shortcuts for **Sync config**, **Check updates**, and **Update all**. Sync applies changed version targets and keeps the locked revision for each unchanged target. Update fetches and advances eligible Git plugins within their current targets.
+
+Select an installed Git plugin and choose **Change version target** in **Actions**, or press `t`. Enter a version expression such as `^2.0`, a tag such as `v2.0.0`, or `branch:feature/rex` for a remote branch. Review the target commit and confirm. If the target moves before confirmation, review the new preview before applying it.
+
+To edit a declaration by hand, set either `version` or `branch` in its TOML file, then run `rexipe sync`. For example, `branch = "feature/rex"` follows the remote branch even when a tag has the same name. Omit both fields to follow the default branch. At install time, use `rexipe add <source> --branch feature/rex` to select a branch.
+
+Press `?` in the list or details to open **Actions**, move with `j`/`k` or the arrow keys, and press `Enter` to run the highlighted action. The menu explains why an action is unavailable. Use `h` on the list for navigation shortcuts. Uppercase shortcuts use Shift.
 
 The terminal Manager uses Ratatui. The native Rex Block renders the same Rust-generated views. If its worker stops unexpectedly, press `r` to retry or `q` to close.
 
@@ -200,6 +206,7 @@ At 100 columns or wider, the right pane shows details for the selected plugin. P
 | `a`, `e`, `p` | Add a source, toggle enabled, toggle pin |
 | `Space`, `x` | Mark plugins, then review removal of all marked plugins, including hidden matches. With no marks, remove the selected plugin. |
 | `s`, `u`, `U` | Sync, update selected, update all unpinned plugins |
+| `t` | Preview and change the selected plugin's version target |
 | `b`, `B` | Review the selected build (force a rebuild if current) or all pending builds |
 | `v`, `E`, `D` | Inspect services, enable or disable the selected plugin's service |
 | `C`, `R` | Review unused checkout deletion, restore the previous generation |

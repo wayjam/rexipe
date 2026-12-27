@@ -37,6 +37,7 @@ Validation rules:
 - `<id>` must start with ASCII lowercase alphanumeric and contain only `[a-z0-9._-]`.
 - `source` accepts `github:<owner>/<repo>[@<subdir>]`, `git:<url>[@<subdir>]`, or `path:<dir>`.
 - `@<subdir>` rejects `..`, absolute paths, and empty segments.
+- A Git source can declare `version` for a Git ref or SemVer expression, or `branch` for an exact remote branch name. The fields are mutually exclusive. `branch` resolves only `refs/remotes/origin/<name>`. Omit both fields to follow the default branch.
 - `path:` sources never enter `plugins.lock` and never execute `build`.
 
 ## 2. Lockfile (`plugins.lock`)
@@ -49,6 +50,7 @@ id = "smart-splits"
 source = "github:rawnly/smart-splits-backend-rex"
 subdir = ""
 adapter = "amber"
+target = "version:^0.2"
 resolved_version = "0.2.4"
 rev = "a1b2c3d4e5f6789012345678901234567890abcd"
 tree_hash = "sha256:..."
@@ -60,6 +62,7 @@ built_rev = ""
 ```
 
 Invariants:
+- `target` records the configured target as `default`, `version:<expression>`, or `branch:<name>`. Normal sync reuses the locked commit while the target is unchanged. When the declaration changes, normal sync resolves the new target and updates the lock. Locked sync rejects known target drift. Older entries can omit `target`.
 - `tree_hash` hashes sorted Git-tracked relative paths and file contents (via `git ls-files -z`), so untracked or gitignored build artifacts such as `node_modules/` created by `build = "npm ci"` do not trigger drift under `--locked`.
 - `build_cmd_hash` hashes the trimmed build command string with SHA-256.
 - `release_assets` records normalized `sha256:<hex>` digests declared in `rex-plugin.toml`; `--locked` sync and `doctor` flag drift if manifest asset hashes diverge from the lockfile.
@@ -152,6 +155,7 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 - Each plugin load (including `require` or `loadfile`, adapter setup, `blocks`, and `config_file`) runs inside `pcall`. If a required dependency in `dependencies` is not `"loaded"`, the dependent plugin transitions to `"blocked"` without running. If a plugin fails during loading, the loader sets its state to `"failed"`, records its error message, and cleans up its loaded modules and added paths.
 - When `runtime.strict` is `false` (default), load failures log via `rex.log("error", ...)` and `pm.load()` returns `false` without aborting `init.lua`. When `runtime.strict` is `true` or `pm.load(path, { strict = true })` is called, failures raise an error so `rex config check` and `rex config reload` report them.
 - When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers Command Palette actions (`rexipe_open`, `rexipe_sync`, `rexipe_doctor`, plus `rexipe_add` and `rexipe_update` when `config_readonly` is false). `rexipe_open` opens `com.rexipe.manager` when the creator is available, otherwise it runs `rexipe manager` in a floating terminal. The native Block and terminal Manager share a Rust state machine. The Block exchanges view snapshots with `rexipe manager --stdio` over a separate versioned NDJSON protocol. Both managers run confirmed writes in separate Unix process groups.
+- **Change version target** previews the declaration, target, and Git commit. The apply operation revalidates that preview under the process lock and uses the reviewed commit. Failure before commit restores the declaration, lock, and checkout. The operation requires a writable declaration and lockfile, and an enabled, installed, unpinned Git plugin.
 
 ## 5. Runtime API v1 (`require("rexipe")` and `ctx.rexipe`)
 

@@ -3,11 +3,11 @@ mod output;
 use clap::{Parser, Subcommand};
 use output::Output;
 use rexipe::commands::{
-    cmd_add, cmd_build_plan, cmd_build_with_sink, cmd_clean, cmd_doctor, cmd_init, cmd_list,
-    cmd_outdated_with_sink, cmd_remove_many, cmd_rollback, cmd_service_disable, cmd_service_enable,
-    cmd_service_run, cmd_service_status, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_sink,
-    cmd_update_with_sink, load_user_config, BuildOptions, InitLuaStatus, PluginBoolField,
-    RuntimePaths,
+    apply_version, cmd_add_with_options, cmd_build_plan, cmd_build_with_sink, cmd_clean,
+    cmd_doctor, cmd_init, cmd_list, cmd_outdated_with_sink, cmd_remove_many, cmd_rollback,
+    cmd_service_disable, cmd_service_enable, cmd_service_run, cmd_service_status,
+    cmd_set_plugin_flag, cmd_sync, cmd_sync_with_sink, cmd_update_with_sink, load_user_config,
+    preview_version, BuildOptions, InitLuaStatus, PluginBoolField, RuntimePaths, VersionPlan,
 };
 use rexipe::error::RexipeError;
 use std::io::IsTerminal;
@@ -87,10 +87,27 @@ enum Commands {
         source: String,
         #[arg(long)]
         id: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "branch")]
         version: Option<String>,
         #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
         build: Option<String>,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    #[command(hide = true)]
+    VersionPreview {
+        id: String,
+        #[arg(long, conflicts_with = "branch")]
+        version: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    #[command(hide = true)]
+    VersionApply {
+        #[arg(long)]
+        plan: String,
         #[arg(long)]
         no_reload: bool,
     },
@@ -326,19 +343,57 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
             source,
             id,
             version,
+            branch,
             build,
             no_reload,
         } => {
-            let report = cmd_add(
+            let report = cmd_add_with_options(
                 &paths,
                 &source,
                 id.as_deref(),
                 version.as_deref(),
+                branch.as_deref(),
                 build.as_deref(),
                 no_reload,
             )?;
             if output.human(&report) {
                 println!("added plugin; synced {} plugin(s)", report.synced.len());
+            }
+        }
+        Commands::VersionPreview {
+            id,
+            version,
+            branch,
+        } => {
+            let plan = preview_version(&paths, &id, version.as_deref(), branch.as_deref())?;
+            if output.human(&plan) {
+                println!(
+                    "{}: {} -> {} ({})",
+                    plan.id, plan.old_head, plan.new_head, plan.resolved_version
+                );
+            }
+        }
+        Commands::VersionApply { plan, no_reload } => {
+            let parsed: VersionPlan = serde_json::from_str(&plan)
+                .map_err(|err| RexipeError::Config(format!("invalid version plan: {err}")))?;
+            let report = apply_version(&paths, &parsed, no_reload, output)?;
+            if output.human(&report) {
+                for entry in &report.updated {
+                    if entry.changed {
+                        println!(
+                            "{}: {} -> {} ({})",
+                            entry.id,
+                            short_rev(&entry.old_rev),
+                            short_rev(&entry.new_rev),
+                            entry.resolved_version
+                        );
+                    } else {
+                        println!("{}: up to date ({})", entry.id, short_rev(&entry.new_rev));
+                    }
+                    if entry.needs_build {
+                        println!("  needs build: run `rexipe build {} --yes`", entry.id);
+                    }
+                }
             }
         }
         Commands::Remove { ids, no_reload } => {

@@ -1,8 +1,9 @@
 use crate::commands::{
     BuildPlan, BuildReport, CleanReport, DoctorReport, OutdatedEntry, PluginListItem,
     RollbackReport, RuntimePaths, ServiceStatusItem, ServiceToggleReport, SyncReport, UpdateReport,
+    VersionPlan,
 };
-use crate::manager::state::{JobEvent, JobFailure, JobId, JobOutcome, JobRequest};
+use crate::manager::state::{JobEvent, JobFailure, JobId, JobOutcome, JobRequest, VersionTarget};
 use crate::progress::ProgressEvent;
 use serde::Deserialize;
 use serde_json::Value;
@@ -191,6 +192,32 @@ fn build_subcommand_args(paths: &RuntimePaths, req: &JobRequest) -> Vec<OsString
             if let Some(id) = target_id {
                 push_plugin_id(&mut args, id);
             }
+        }
+        JobRequest::PreviewVersion { id, target } => {
+            args.push("version-preview".into());
+            let (flag, value) = match target {
+                VersionTarget::Version(version) => ("--version", version),
+                VersionTarget::Branch(branch) => ("--branch", branch),
+            };
+            if id.starts_with('-') {
+                args.push(flag.into());
+                args.push(value.into());
+                args.push("--".into());
+                args.push(id.into());
+            } else {
+                args.push(id.into());
+                args.push(flag.into());
+                args.push(value.into());
+            }
+        }
+        JobRequest::ApplyVersion { plan } => {
+            args.push("version-apply".into());
+            args.push("--plan".into());
+            args.push(
+                serde_json::to_string(plan)
+                    .expect("version plan serializes")
+                    .into(),
+            );
         }
         JobRequest::Build {
             target_id,
@@ -608,6 +635,12 @@ fn decode_outcome(req: &JobRequest, val: Value) -> Result<JobOutcome, String> {
         JobRequest::Update { .. } => serde_json::from_value::<UpdateReport>(val)
             .map(JobOutcome::Update)
             .map_err(|e| format!("invalid update result: {e}")),
+        JobRequest::PreviewVersion { .. } => serde_json::from_value::<Box<VersionPlan>>(val)
+            .map(JobOutcome::VersionPreview)
+            .map_err(|e| format!("invalid version preview result: {e}")),
+        JobRequest::ApplyVersion { .. } => serde_json::from_value::<UpdateReport>(val)
+            .map(JobOutcome::Update)
+            .map_err(|e| format!("invalid version apply result: {e}")),
         JobRequest::Build { .. } => serde_json::from_value::<BuildReport>(val)
             .map(JobOutcome::Build)
             .map_err(|e| format!("invalid build result: {e}")),
@@ -773,6 +806,42 @@ mod tests {
             },
         ));
         assert_eq!(&add[7..], &["add", "--", "-leading-dash"]);
+
+        let preview = as_strings(build_subcommand_args(
+            &paths,
+            &JobRequest::PreviewVersion {
+                id: "beta".into(),
+                target: VersionTarget::Version("^2.0".into()),
+            },
+        ));
+        assert_eq!(
+            &preview[7..],
+            &["version-preview", "beta", "--version", "^2.0"]
+        );
+
+        let branch = as_strings(build_subcommand_args(
+            &paths,
+            &JobRequest::PreviewVersion {
+                id: "beta".into(),
+                target: VersionTarget::Branch("feature/x".into()),
+            },
+        ));
+        assert_eq!(
+            &branch[7..],
+            &["version-preview", "beta", "--branch", "feature/x"]
+        );
+
+        let dashed = as_strings(build_subcommand_args(
+            &paths,
+            &JobRequest::PreviewVersion {
+                id: "-odd".into(),
+                target: VersionTarget::Branch("main".into()),
+            },
+        ));
+        assert_eq!(
+            &dashed[7..],
+            &["version-preview", "--branch", "main", "--", "-odd"]
+        );
     }
 
     #[test]

@@ -315,6 +315,24 @@ pub(super) fn merge_transitive_deps(
                     existing_spec.source, dep_spec.source
                 )));
             }
+            if existing_spec.branch.is_some() {
+                if let Some(req) = &dep_spec.version {
+                    let resolved_ver = resolved_versions
+                        .get(dep_id)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if !req
+                        .matches_resolved_version(resolved_ver)
+                        .map_err(RexipeError::Config)?
+                    {
+                        return Err(RexipeError::Config(format!(
+                            "dependency version conflict for '{dep_id}': branch target '{}' does not satisfy '{req}' (required by '{requester_id}')",
+                            existing_spec.branch.as_deref().unwrap_or("")
+                        )));
+                    }
+                }
+                continue;
+            }
             let resolved_ver = resolved_versions.get(dep_id).map(String::as_str);
             merge_version_constraint(
                 dep_id,
@@ -385,6 +403,7 @@ fn transitive_dep_to_user_spec(
     UserPluginSpec {
         source: dep_spec.source.clone(),
         version: dep_spec.version.clone(),
+        branch: None,
         adapter: AdapterPreference::Auto,
         enabled: true,
         pin: false,

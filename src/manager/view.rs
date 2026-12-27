@@ -126,6 +126,8 @@ pub enum Node {
         status: String,
         status_tone: Tone,
         readonly_badge: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_bar: Option<String>,
         body: Box<Node>,
         footer: String,
         hints: Vec<KeyHint>,
