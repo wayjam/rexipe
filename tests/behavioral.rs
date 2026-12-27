@@ -941,14 +941,36 @@ fn init_is_idempotent_and_respects_readonly_init_lua() {
 
 #[test]
 fn doctor_reports_missing_rex_executable_when_absent_from_path() {
+    doctor_with_restricted_path(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_recorded_rex_executable_outside_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = TempDir::new().unwrap();
+    let rex = install.path().join("Rex Server CLI");
+    fs::write(&rex, "#!/bin/sh\nprintf 'api: revision 69\\n'\n").unwrap();
+    fs::set_permissions(&rex, fs::Permissions::from_mode(0o755)).unwrap();
+    doctor_with_restricted_path(Some(&rex));
+}
+
+fn doctor_with_restricted_path(rex: Option<&std::path::Path>) {
     let work = TempDir::new().unwrap();
     let cfg_path = work.path().join("plugins.toml");
     let lock_path = work.path().join("plugins.lock");
     let data_dir = work.path().join("data");
     fs::write(&cfg_path, "schema = 1\n").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rexipe"));
+    command
         .env("PATH", work.path())
+        .env_remove("REXIPE_REX_BIN");
+    if let Some(rex) = rex {
+        command.env("REXIPE_REX_BIN", rex);
+    }
+    let output = command
         .args([
             "--config",
             &cfg_path.to_string_lossy(),
@@ -963,11 +985,15 @@ fn doctor_reports_missing_rex_executable_when_absent_from_path() {
         .expect("rexipe binary must run");
     assert_eq!(output.status.code(), Some(3));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["rex_available"], serde_json::Value::Bool(false));
-    let issues = report["issues"].as_array().unwrap();
-    assert!(issues
+    assert_eq!(report["rex_available"], rex.is_some());
+    let revision = rex.map(|_| 69);
+    assert_eq!(report["rex_api_revision"], serde_json::json!(revision));
+    let missing = report["issues"]
+        .as_array()
+        .unwrap()
         .iter()
-        .any(|i| i.as_str() == Some("rex executable not found in PATH")));
+        .any(|issue| issue == "rex executable not found in PATH");
+    assert_eq!(missing, rex.is_none());
 }
 
 #[test]

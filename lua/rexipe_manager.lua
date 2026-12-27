@@ -1,4 +1,5 @@
 local cfg = rex.settings
+local terminal = rexipe_terminal
 local accent = rex.tui.style{ fg = "cyan", bold = true }
 local highlight = rex.tui.style{ bg = "#22445d", fg = "#ffffff", bold = true }
 local warn = rex.tui.style{ fg = "yellow", bold = true }
@@ -9,6 +10,8 @@ local strong = rex.tui.style{ bold = true }
 local state_styles = {installed = success, current = success, disabled = muted, missing = failure,
   ["needs build"] = warn, ["update available"] = accent, pinned = accent}
 local filters = { "all", "needs build", "disabled", "pinned", "missing", "updates" }
+local daemon_labels = {running = "running", stopped = "stopped", not_configured = "not set up", unknown = "unknown"}
+local daemon_styles = {running = success, stopped = warn, not_configured = muted, unknown = warn}
 
 local function status(p)
   if not p.enabled then return "disabled" end
@@ -69,13 +72,17 @@ local function show_log(c)
 end
 
 local function describe(p)
+  local daemon = p.daemon and (daemon_labels[p.daemon.state] .. " (" .. (p.daemon.owner == "external" and "external" or "rexipe-managed") .. ")") or "not declared"
+  local state = status(p)
+  local installed = p.installed and "installed" or "missing"
+  local installation = installed .. (state == installed and "" or "  ·  " .. state)
   local lines = {
-    "State     " .. status(p) .. (p.transitive and "  dependency" or "") .. (p.editable and "" or "  read-only"),
+    "Install   " .. installation .. (p.transitive and "  dependency" or "") .. (p.editable and "" or "  read-only"),
+    "Daemon    " .. daemon,
     "Source    " .. p.source, "Location  " .. p.plugin_dir,
     "Adapter   " .. (p.adapter or "unknown"), "Version   " .. (p.locked_version or p.version or "unversioned"),
     "Revision  " .. (p.locked_rev or "local"), "Requires  " .. (#p.deps > 0 and table.concat(p.deps, ", ") or "none"),
     "Blocks    " .. (#p.blocks > 0 and table.concat(p.blocks, ", ") or "none"),
-    "Service   " .. (p.has_service and "available" or "none"),
   }
   if p.build_cmd then lines[#lines+1] = "Build     " .. p.build_cmd end
   if p.update then
@@ -89,8 +96,10 @@ local function accept(self, job, result)
   local c = self.cache
   if job.args[1] == "list" then
     c.plugins = result
+    c.has_daemons = false
     local marks = {}
     for _, p in ipairs(result) do
+      if p.daemon then c.has_daemons = true end
       if p.editable and c.marks[p.id] then marks[p.id] = true end
     end
     c.marks = marks
@@ -148,10 +157,10 @@ local function run(self, args, write, notice)
     if build then show_log(c) end
     log(c, build and "Starting approved build" or "> rexipe " .. table.concat(args, " "))
   end
-  rex.after(0.01, function()
+  local function start()
     if c.closed or job.cancelled then return end
     local argv = {cfg.rexipe_bin}
-    if write then argv[#argv+1] = "--manager-write" end
+    if write and not terminal then argv[#argv+1] = "--manager-write" end
     for _, v in ipairs({"--config", cfg.config_path, "--lockfile", cfg.lockfile_path, "--data-dir", cfg.data_dir, "--json-events"}) do argv[#argv+1] = v end
     for _, v in ipairs(args) do argv[#argv+1] = v end
     local pending, final, detail, invalid = "", nil, "", false
@@ -176,39 +185,56 @@ local function run(self, args, write, notice)
       pending = pending:sub(start)
       if not c.closed and c.page.kind == "log" and start > 1 then self:redraw() end
     end
-    local handle, err = rex.exec.start(argv, {
-      stdout = output, stderr = function(chunk) detail = (detail .. chunk):sub(-512) end,
-    })
-    job.handle = handle
-    local result
-    if handle then result, err = handle:wait() end
-    if c.closed then return end
-    c.job = nil
-    if job.cancelled then c.status = "Cancelled"; log(c, c.status); self:redraw(); return end
-    local valid = not invalid and final and result and pending == "" and final.ok == result.ok
-    if not valid then
-      c.status = tostring(err or (detail ~= "" and detail) or "Result unknown. Refresh before retrying.")
-    elseif not final.ok then
-      c.status = final.error.code .. "  " .. final.error.message
-      if final.rollback then c.status = "Rollback " .. final.rollback.status .. "  " .. c.status end
-      if final.post_commit then c.status = "Committed, cleanup failed  " .. c.status end
+    local function stderr(chunk) detail = (detail .. chunk):sub(-512) end
+    local function finish(result, err)
+      if c.closed then return end
+      c.job = nil
+      if job.cancelled then c.status = "Cancelled"; log(c, c.status); self:redraw(); return end
+      local valid = not invalid and final and result and pending == "" and final.ok == result.ok
+      if not valid then
+        c.status = tostring(err or (detail ~= "" and detail) or "Result unknown. Refresh before retrying.")
+      elseif not final.ok then
+        c.status = final.error.code .. "  " .. final.error.message
+        if final.rollback then c.status = "Rollback " .. final.rollback.status .. "  " .. c.status end
+        if final.post_commit then c.status = "Committed, cleanup failed  " .. c.status end
+      else
+        c.status = notice or (write and (args[1] .. " complete") or args[1])
+      end
+      if not notice or not valid or not final.ok then
+        log(c, c.status, valid and final.ok and "ok" or "error")
+      end
+      if write then
+        if c.page.kind ~= "log" then list(c) end
+        if valid and final.ok then c.marks = {} end
+        run(self, {"list"}, false, c.status)
+      elseif valid and final.result then
+        if args[1] == "list" then c.list_error = nil end
+        accept(self, job, final.result)
+      elseif args[1] == "list" then
+        c.list_error = c.status
+        c.plugins = {}; filter(self)
+      end
+      self:redraw()
+    end
+    local handle, err
+    if terminal then
+      handle, err = terminal.start(argv, not not write, output, stderr, finish)
+      job.handle = handle
+      if not handle then finish(nil, err) end
     else
-      c.status = notice or (write and (args[1] .. " complete") or args[1])
+      handle, err = rex.exec.start(argv, {
+        stdout = output, stderr = stderr,
+        env = cfg.rex_bin and {REXIPE_REX_BIN = cfg.rex_bin} or nil,
+      })
+      job.handle = handle
+      if handle then
+        local result
+        result, err = handle:wait()
+        finish(result, err)
+      else finish(nil, err) end
     end
-    if not notice or not valid or not final.ok then
-      log(c, c.status, valid and final.ok and "ok" or "error")
-    end
-    if write then
-      if c.page.kind ~= "log" then list(c) end
-      if valid and final.ok then c.marks = {} end
-      run(self, {"list"}, false, c.status)
-    elseif valid and final.result then
-      accept(self, job, final.result)
-    elseif args[1] == "list" then
-      c.plugins = {}; filter(self)
-    end
-    self:redraw()
-  end)
+  end
+  if terminal then start() else rex.after(0.01, start) end
 end
 
 local function actions(self)
@@ -227,7 +253,7 @@ local function actions(self)
   query("r", "Refresh list", {"list"})
   query("o", "Check updates", {"outdated"})
   query("d", "Diagnostics", {"doctor"})
-  query("v", "Service status", {"service", "status"})
+  query("v", "Managed service status", {"service", "status"})
   local locked = cfg.lockfile_readonly or cfg.config_readonly
   confirm("s", locked and "Sync locked" or "Sync plugins", locked and {"sync", "--locked"} or {"sync"})
   if not cfg.lockfile_readonly then
@@ -272,6 +298,10 @@ local function key(self, event)
   local c, s, k = self.cache, self.state, event.key
   local view = c.page
   local delta = (k == "j" or k == "down") and 1 or (k == "k" or k == "up") and -1 or 0
+  if k == "ctrl+c" or (k == "q" and view.kind ~= "search" and view.kind ~= "add") then
+    self:close()
+    return
+  end
   if view.kind == "search" or view.kind == "add" then
     local search = view.kind == "search"
     if k == "esc" then
@@ -283,7 +313,7 @@ local function key(self, event)
         page(c, "Install plugin", {view.text, "Syncing may load this plugin's Lua code."}, {"add", "--", view.text})
       end
     elseif k == "backspace" then view.text = view.text:gsub("[\1-\127\194-\244][\128-\191]*$", "")
-    elseif event.text then view.text = view.text .. event.text end
+    elseif event.text then view.text = view.text .. event.text:gsub("%c", "") end
     if search then filter(self) end
     return
   end
@@ -301,7 +331,8 @@ local function key(self, event)
   if k == "esc" then
     if view.kind ~= "list" or view.details then list(c)
     elseif next(c.marks) then c.marks = {}
-    else s.query, s.filter = "", 1; filter(self) end
+    elseif s.query ~= "" or s.filter ~= 1 then s.query, s.filter = "", 1; filter(self)
+    else self:close() end
     return
   end
   if view.kind == "log" then
@@ -331,7 +362,7 @@ local function key(self, event)
   elseif k == "space" and p and p.editable and not cfg.lockfile_readonly then
     c.marks[p.id] = not c.marks[p.id] or nil
   elseif k == "?" or k == "h" then
-    local lines = {"j/k or arrows  Move    Enter  Details    Esc  Back / reset", "/  Search    f  Filter    Space  Mark for removal", "Tab  Focus wide details    l  Activity    c  Cancel query"}
+    local lines = {"q  Close Manager    Esc  Back / reset", "j/k or arrows  Move    Enter  Details    /  Search    f  Filter", "Space  Mark for removal    Tab  Focus details    l  Activity", "c  Cancel query. Confirmed writes continue after closing."}
     for _, a in ipairs(actions(self)) do lines[#lines+1] = a.key .. "  " .. a.label end
     page(c, "Actions", lines)
   else
@@ -432,14 +463,39 @@ local function draw_list(self, frame, height)
   if count > 0 then summary = summary .. "   " .. count .. " marked" end
   if query ~= "" then summary = summary .. "   /" .. query end
   frame:print(2, 2, accent(clip(summary, left-2)))
-  local name_width = math.min(22, math.max(6, left-25))
+  if not selected then
+    local title, body
+    if c.job then title = "Loading plugins…"
+    elseif c.list_error then
+      title, body = "Unable to load plugins", c.list_error
+    elseif #c.plugins > 0 then
+      title, body = "No matches", "Esc clears the search and status filter."
+    else
+      title = "No plugins yet"
+      body = (cfg.config_readonly or cfg.lockfile_readonly)
+        and "Edit the managed configuration, then sync."
+        or "Press a to add a plugin."
+    end
+    frame:print(2, 4, (c.list_error and failure or strong)(clip(title, w-2)))
+    if body and height > 2 then
+      for i, row in ipairs(wrap({body}, w-2)) do
+        if i > height-2 then break end
+        frame:print(2, i+4, muted(row))
+      end
+    end
+    return
+  end
+  local show_daemon = c.has_daemons and left >= 46
+  local name_width = math.min(22, math.max(6, left-25-(show_daemon and 12 or 0)))
   local state_x = name_width + 9
-  local value_x = state_x + 18
+  local daemon_x = state_x + 18
+  local value_x = daemon_x + (show_daemon and 12 or 0)
   local show_value = left-value_x >= 6
   local start = height >= 5 and 4 or 3
   if start == 4 then
     frame:print(7, 3, muted("PLUGIN"))
     frame:print(state_x, 3, muted(clip("STATUS", left-state_x+1)))
+    if show_daemon then frame:print(daemon_x, 3, muted("DAEMON")) end
     if show_value then frame:print(value_x, 3, muted("VERSION")) end
   end
   local visible = height+3-start
@@ -452,21 +508,21 @@ local function draw_list(self, frame, height)
     local name = prefix .. clip(p.id, name_width)
     local state = status(p)
     local label = clip(state, math.min(17, left-state_x+1))
+    local daemon = p.daemon and daemon_labels[p.daemon.state] or "-"
     local version = p.locked_version or p.version or (p.source:match("^path:") and "local" or "-")
     local value = show_value and clip(version, left-value_x+1) or ""
     local y = start + i
     if active then
       local row = name .. string.rep(" ", state_x-1-#name) .. label
+      if show_daemon then row = row .. string.rep(" ", daemon_x-1-#row) .. daemon end
       if show_value then row = row .. string.rep(" ", value_x-1-#row) .. value end
       frame:print(1, y, highlight(row .. string.rep(" ", math.max(0, left-#row))))
     else
       frame:print(1, y, name)
       frame:print(state_x, y, (state_styles[state] or strong)(label))
+      if show_daemon then frame:print(daemon_x, y, (p.daemon and daemon_styles[p.daemon.state] or muted)(daemon)) end
       if show_value then frame:print(value_x, y, muted(value)) end
     end
-  end
-  if not selected and not c.job then
-    frame:print(2, start, muted(clip(#c.plugins == 0 and "No plugins" or "No matches. Esc resets filters.", w-2)))
   end
   if not c.wide then return end
   local x, width = left+4, w-left-4
@@ -490,11 +546,12 @@ local function draw(self, frame)
   local function line(y, text, style)
     if y >= 1 and y <= h then frame:print(1, y, style and style(text) or text) end
   end
-  if h < 6 or w < 20 then line(1, "Resize Rexipe", warn); return end
+  if h < 6 or w < 20 then line(1, clip("q Close   Resize", w), warn); return end
   local height = h - 4
   local title = c.status == "list" and "Plugins" or c.status
   frame:print(2, 1, accent("REXIPE"), "   ", strong(clip(title, w-11)))
   local hint
+  local editing = v.kind == "add" or v.kind == "search"
   if v.kind == "log" then
     draw_log(c, frame, height)
     hint = w >= 56 and " Esc Back   j/k Scroll   Space Pause/Follow   g Top   G End" or " Esc Back   G Follow   j/k Scroll"
@@ -522,18 +579,19 @@ local function draw(self, frame)
   else
     draw_list(self, frame, height)
     local footer = cfg.lockfile_readonly and " Locked   r Refresh   o Updates   d Doctor   s Sync" or " r Refresh   o Updates   d Doctor   s Sync   l Activity"
-    if c.job then footer = c.job.write and " Writing   l Activity" or " c Cancel query   l Activity" end
+    if not cfg.config_readonly and not cfg.lockfile_readonly then footer = " a Add plugin  " .. footer end
+    if c.job then footer = c.job.write and " Writing continues if closed   l Activity" or " c Cancel query   l Activity" end
     line(h-1, clip(footer,w), muted)
     if v.kind == "search" then hint = " Enter Apply   Esc Cancel"
     elseif v.details then hint = " Tab List   j/k Scroll details   Enter Expand   Esc Back"
     elseif w < 60 then hint = " ? Keys   / Find   Enter Info   f Filter"
     else hint = " ? Actions   / Search   f Filter   Enter Details   j/k Move" .. (c.wide and "   Tab Focus details" or "") end
   end
-  line(h, clip(hint,w), accent)
+  line(h, clip((editing and "" or " q Close  ") .. hint,w), accent)
 end
 
-rex.block_type{
-  name = "com.rexipe.manager", title = "Rexipe",
+local manager = {
+  name = "com.rexipe.manager", title = "Plugin Manager",
   create = function(self)
     local s, c = self.state, self.cache
     s.filter, s.query = s.filter or 1, s.query or ""
@@ -549,3 +607,6 @@ rex.block_type{
     if c.job and not c.job.write and c.job.handle then c.job.handle:kill() end
   end,
 }
+
+if terminal then return manager end
+rex.block_type(manager)

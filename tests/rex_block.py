@@ -78,8 +78,22 @@ def exercise(root, binary):
         key('esc')
 
     def open_manager():
-        result = rex('do', '-s', session['session_id'], 'rexipe_open', '--json')
-        return json.loads(result)['block_ids'][0]
+        sid = session['session_id']
+        result = json.loads(rex('do', '-s', sid, 'rexipe_open', '--json'))
+        manager = result['block_ids'][0]
+        state = json.loads(rex('session', 'inspect', sid, '--json'))
+        active = next(w for w in state['windows'] if w['window_id'] == state['active_window_id'])
+        assert active['focused_block_id'] == manager, (manager, active['focused_block_id'])
+        return manager
+
+    def assert_closed():
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            blocks = rex('block', 'ls', '-s', session['session_id'], '-q', '--short=false')
+            if manager not in blocks.splitlines():
+                return
+            time.sleep(0.1)
+        raise AssertionError(f'Manager {manager} did not close')
 
     def pending():
         return [line for line in run('ps', '-axo', 'command').splitlines()
@@ -274,14 +288,28 @@ echo done-building
                 raise AssertionError('closing manager interrupted write')
             time.sleep(0.05)
         manager = open_manager()
-        key('r')
-        screen('pinned')
-        rex('block', 'close', manager)
+        resize(88, 21)
+        assert 'q Close' in screen('pinned')
+        key('q')
+        assert_closed()
+        manager = open_manager()
+        resize(88, 21)
+        screen('>     alpha')
+        key('enter')
+        screen('Location')
+        key('esc')
+        screen('>     alpha')
+        key('esc')
+        assert_closed()
         init.write_text(f'local ui = dofile("{data}/ui.lua")\n'
                         f'ui.register(dofile("{data}/manifest.lua").runtime)\n')
         rex('config', 'reload')
-        fallback = open_manager()
-        assert json.loads(rex('block', 'inspect', fallback, '--json'))['block']['flavor'] == 'com.superlogical.terminal.shell'
+        manager = open_manager()
+        assert json.loads(rex('block', 'inspect', manager, '--json'))['block']['flavor'] == 'com.superlogical.terminal.shell'
+        resize(88, 21)
+        assert 'q Close' in screen('pinned')
+        key('q')
+        assert_closed()
         print('PASS native manager, selection, search, details, multi-select, diagnostics, toggle, activity, cancellation, close during write, reload, restart, fallback')
     finally:
         rex('server', 'stop')

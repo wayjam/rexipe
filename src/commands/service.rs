@@ -1,11 +1,10 @@
-use super::paths::{
-    find_bin_in_path, load_lockfile, load_user_config, resolve_effective_plugin_root, RuntimePaths,
-};
+use super::paths::{load_lockfile, load_user_config, resolve_effective_plugin_root, RuntimePaths};
 use crate::adapter::AdapterRegistry;
 use crate::error::RexipeError;
 use crate::git::compute_build_cmd_hash;
 use crate::model::ir::ResolvedPlugin;
 use crate::model::source::PluginId;
+use crate::rex_api::find_rex_binary;
 use crate::service::{
     current_unit_path, disable_service, effective_service_command, enable_service,
     is_service_active, run_service_foreground,
@@ -84,7 +83,7 @@ pub fn cmd_service_enable(
             "plugin '{id}' does not declare [service] or [events] in rex-plugin.toml"
         ))
     })?;
-    let rex_bin = find_bin_in_path("rex");
+    let rex_bin = find_rex_binary();
     let unit_path = enable_service(&id, &svc, &resolved.data_dir, rex_bin.as_deref())?;
     Ok(ServiceToggleReport {
         id: id.to_string(),
@@ -113,7 +112,7 @@ pub fn cmd_service_status(
     let filter_id = id_filter.map(PluginId::new).transpose()?;
     let registry = AdapterRegistry::default();
     let config_dir = paths.config_dir();
-    let rex_bin = find_bin_in_path("rex");
+    let rex_bin = find_rex_binary();
     let mut items = Vec::new();
 
     for (id, spec) in &cfg.plugins {
@@ -136,7 +135,7 @@ pub fn cmd_service_status(
         };
         let unit_path = current_unit_path(id)?;
         let installed = unit_path.is_file();
-        let active = is_service_active(id);
+        let active = is_service_active(id).unwrap_or(false);
         let kind = match svc.kind {
             crate::model::plugin_manifest::ServiceKind::RexScript => "rex-script",
             crate::model::plugin_manifest::ServiceKind::Process => "process",
@@ -163,6 +162,6 @@ pub fn cmd_service_run(paths: &RuntimePaths, id_raw: &str) -> Result<i32, Rexipe
             "plugin '{id}' does not declare [service] or [events] in rex-plugin.toml"
         ))
     })?;
-    let rex_bin = find_bin_in_path("rex");
+    let rex_bin = find_rex_binary();
     run_service_foreground(&id, &svc, &resolved.data_dir, rex_bin.as_deref())
 }

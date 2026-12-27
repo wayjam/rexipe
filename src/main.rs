@@ -1,4 +1,5 @@
 mod output;
+mod terminal;
 
 use clap::{Parser, Subcommand};
 use output::Output;
@@ -10,6 +11,7 @@ use rexipe::commands::{
     RuntimePaths,
 };
 use rexipe::error::RexipeError;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,7 +19,8 @@ use std::process::ExitCode;
 #[command(
     name = "rexipe",
     version,
-    about = "Plugin manager for Superlogical Rex"
+    about = "Plugin manager for Superlogical Rex",
+    after_help = "Run rexipe without a command in a terminal to open the Manager."
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -37,11 +40,13 @@ struct Cli {
     json_events: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Open the interactive plugin manager in this terminal.
+    Manager,
     Init {
         #[arg(long)]
         no_sync: bool,
@@ -171,7 +176,10 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
         }
     }
 
-    match cli.command {
+    match cli.command.unwrap_or(Commands::Manager) {
+        Commands::Manager => {
+            terminal::run(&paths).map_err(|err| RexipeError::Runtime(err.to_string()))?
+        }
         Commands::Init { no_sync } => {
             let report = cmd_init(&paths, no_sync)?;
             if output.human(&report) {
@@ -588,7 +596,26 @@ fn main() -> ExitCode {
     let matches = command
         .try_get_matches_from_mut(args)
         .unwrap_or_else(|err| err.exit());
-    let operation = matches.subcommand_name().unwrap();
+    let operation = matches.subcommand_name().unwrap_or("manager");
+    if operation == "manager" {
+        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if matches.get_flag("json") || matches.get_flag("json_events") {
+            command.error(clap::error::ErrorKind::ArgumentConflict,
+                "the Manager needs an interactive terminal. Use a command such as rexipe list --json for machine output").exit();
+        }
+        if !tty {
+            if matches.subcommand_name().is_none() {
+                let _ = command.print_help();
+                return ExitCode::SUCCESS;
+            }
+            command
+                .error(
+                    clap::error::ErrorKind::InvalidValue,
+                    "rexipe manager requires a terminal",
+                )
+                .exit();
+        }
+    }
     #[cfg(unix)]
     if isolated {
         if !matches.get_flag("json_events") {

@@ -6,6 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn find_bin_in_path(bin: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(bin))
+        .find(|path| path.is_file())
+}
+
 #[derive(Debug)]
 pub struct ProcessLock {
     _file: File,

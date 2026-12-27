@@ -363,25 +363,34 @@ pub fn disable_service(id: &PluginId) -> Result<(PathBuf, bool), RexipeError> {
     Ok((unit_path, true))
 }
 
-pub fn is_service_active(id: &PluginId) -> bool {
+pub fn is_service_active(id: &PluginId) -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
         let target = format!("gui/{}/{}", current_uid(), launchd_label(id));
-        Command::new("launchctl")
+        let output = Command::new("launchctl")
             .args(["print", &target])
             .output()
-            .is_ok_and(|o| {
-                o.status.success()
-                    && parse_launchctl_print_active(&String::from_utf8_lossy(&o.stdout))
-            })
+            .ok()?;
+        match output.status.code() {
+            Some(0) => Some(parse_launchctl_print_active(&String::from_utf8_lossy(
+                &output.stdout,
+            ))),
+            Some(113) => Some(false),
+            _ => None,
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let unit = systemd_unit_name(id);
-        Command::new("systemctl")
+        let output = Command::new("systemctl")
             .args(["--user", "is-active", "--quiet", &unit])
-            .status()
-            .is_ok_and(|s| s.success())
+            .output()
+            .ok()?;
+        match output.status.code() {
+            Some(0) => Some(true),
+            Some(3 | 4) => Some(false),
+            _ => None,
+        }
     }
 }
 

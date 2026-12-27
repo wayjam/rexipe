@@ -151,7 +151,7 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 - Each plugin `ctx` provides `id`, `adapter`, `dir` (for Amber compatibility), `plugin_dir`, `data_dir`, `bin_dir`, `rex`, and `rexipe`.
 - Each plugin load (including `require` or `loadfile`, adapter setup, `blocks`, and `config_file`) runs inside `pcall`. If a required dependency in `dependencies` is not `"loaded"`, the dependent plugin transitions to `"blocked"` without running. If a plugin fails during loading, the loader sets its state to `"failed"`, records its error message, and cleans up its loaded modules and added paths.
 - When `runtime.strict` is `false` (default), load failures log via `rex.log("error", ...)` and `pm.load()` returns `false` without aborting `init.lua`. When `runtime.strict` is `true` or `pm.load(path, { strict = true })` is called, failures raise an error so `rex config check` and `rex config reload` report them.
-- When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers lightweight Command Palette triggers (`rexipe_open`, `rexipe_sync`, `rexipe_doctor`, plus `rexipe_add` and `rexipe_update` when `config_readonly` is false). `rexipe_open` opens the `com.rexipe.manager` block when available on Rex 1.1+ and falls back to launching `rexipe list` in a floating layer.
+- When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers Command Palette actions (`rexipe_open`, `rexipe_sync`, `rexipe_doctor`, plus `rexipe_add` and `rexipe_update` when `config_readonly` is false). `rexipe_open` opens `com.rexipe.manager` when the creator is available, otherwise it runs `rexipe manager` in a floating terminal. The native Block and the terminal Manager share the Lua interface and consume NDJSON v1.
 
 ## 5. Runtime API v1 (`require("rexipe")` and `ctx.rexipe`)
 
@@ -197,6 +197,8 @@ Public fields and functions on `rexipe`:
 ## 7. Machine interface v1
 
 `list` includes `editable` for each plugin. It is false for transitive dependencies and for declarations in read-only or symlinked files. Lockfile access is checked separately. `clean --dry-run` returns sorted `removed_dirs`. To approve that exact set, pass one `--expect-dir PATH` per directory to `clean`. A mismatch exits with drift before deletion.
+
+`list.installed` describes the plugin checkout. `list.daemon` is `null` when no daemon is known. Otherwise it contains `owner` (`rexipe` or `external`) and `state` (`running`, `stopped`, `not_configured` or `unknown`). For Rexume, this reflects the daemon lock in its default `$HOME/.local/state/rexume` directory. The lock indicates that the daemon process is alive. Rex server connectivity and alternate state directories are outside this probe.
 
 Use `--json` for one command report. `--json-events` selects UTF-8 NDJSON on stdout and conflicts with `--json`. Argument parsing, help, and version output precede the protocol. `service run` owns the terminal and rejects event mode.
 

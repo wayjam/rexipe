@@ -97,6 +97,7 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 
 | Command | Purpose |
 | :--- | :--- |
+| `rexipe` or `rexipe manager` | Open the interactive Manager in your terminal |
 | `rexipe init [--no-sync]` | Create starter `plugins.toml`, add the marked loader block to `init.lua` (unless read-only), and run initial sync |
 | `rexipe sync [--locked] [--dry-run] [--no-reload]` | Clone missing plugins, verify lockfile and release asset hashes, write `manifest.lua`, `loader.lua`, and `ui.lua`, reload Rex (auto-rolls back on failed `rex config check`) |
 | `rexipe lock` | Resolve missing lock entries into `plugins.lock` without reloading Rex |
@@ -167,13 +168,25 @@ See [the runtime example](examples/runtime/) for a library plugin (`rex-utils`),
 
 When `pm.load()` runs inside Rex, `loader.lua` automatically loads `ui.lua` and registers lightweight `rex.action` triggers under the `Plugins` category in the Command Palette:
 
-- `rexipe_open` opens `com.rexipe.manager` on Rex API 69 when the creator is available. It falls back to a terminal running `rexipe list`. Run `rexipe sync` after upgrading Rex or rexipe to regenerate the module declaration.
+- Choose **Plugins: Open Manager** in the Rex Command Palette to open the native Block. `rexipe_open` uses a floating terminal with the same Manager when the Block creator is unavailable. Run `rexipe sync` after upgrading Rex or rexipe to regenerate the module declaration.
 - `rexipe_sync` (`Plugins: Sync`) and `rexipe_doctor` (`Plugins: Doctor`) run directly in a floating terminal layer (`rex.session.new_layer`).
 - `rexipe_add` (`Plugins: Install...`) and `rexipe_update` (`Plugins: Update All`) are registered when `plugins.toml` is writable, and automatically hidden when `plugins.toml` is a symlink or read-only file (such as Nix Home Manager).
 
+### Open and close the Manager
+
+Run `rexipe` in any interactive terminal. In Rex, use the Command Palette or bind its `rexipe_open` action in your `init.lua`. Choose any unused key sequence, then run `rex config reload`.
+
+```lua
+rex.bind("ctrl+a>g", "rexipe_open")
+```
+
+Press `q` to close the Manager. `Esc` backs out of the current page, then clears marks or filters. Press `Esc` on the unfiltered list to close. While typing a source or search, `q` enters text and `Esc` cancels editing. Confirmed writes can continue after the Manager closes.
+
 ### Manager keys
 
-Press `?` for actions available on the selected plugin. Uppercase shortcuts use Shift. Use `Esc` to return to the list, clear marks, then reset filters.
+Plugin details show checkout installation and daemon status separately. The `DAEMON` column appears when a listed plugin has a known daemon and there is room. Rexume is detected by its upstream repository and checked in its default state directory. Press `r` to refresh. Use Rexume's own tools to manage its daemon.
+
+Press `?` for available actions. Uppercase shortcuts use Shift.
 
 At 100 columns or wider, the right pane shows details for the selected plugin. Press `Tab` to scroll that pane with `j` and `k`. Press `Tab` again to move through plugins. `Enter` opens full details at any width. Resizing keeps the selected plugin.
 

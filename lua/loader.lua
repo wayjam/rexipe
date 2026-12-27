@@ -485,7 +485,7 @@ function M.load(manifest_path, load_opts)
   local meta = manifest.runtime
   if meta and meta.lua_blocks and rex and rex.plugin then
     local ok, err = pcall(declare_module, "com.rexipe", meta.data_dir .. "/rexipe_manager.lua", {
-      rexipe_bin = meta.rexipe_bin, config_path = meta.config_path,
+      rexipe_bin = meta.rexipe_bin, rex_bin = meta.rex_bin, config_path = meta.config_path,
       lockfile_path = meta.lockfile_path, data_dir = meta.data_dir,
       config_readonly = meta.config_readonly, lockfile_readonly = meta.lockfile_readonly,
     })

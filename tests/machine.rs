@@ -37,6 +37,50 @@ fn events(dir: &Path, args: &[&str], status: i32) -> Vec<Value> {
     records
 }
 
+#[cfg(unix)]
+#[test]
+fn rexume_checkout_and_daemon_have_independent_states() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("plugins.toml"), "schema=1\n[plugins.companion]\nsource='git:https://github.com/Entwining/rexume.git'\n[plugins.rexume]\nsource='path:other'\n").unwrap();
+    fs::create_dir(root.join("other")).unwrap();
+    let snapshot = |installed, state: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+            .current_dir(root)
+            .env("HOME", root)
+            .args([
+                "--config",
+                "plugins.toml",
+                "--data-dir",
+                "data",
+                "list",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let items: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        let companion = items.iter().find(|item| item["id"] == "companion").unwrap();
+        assert_eq!(companion["installed"], installed);
+        assert_eq!(
+            companion["daemon"],
+            serde_json::json!({"owner":"external", "state":state})
+        );
+        let unrelated = items.iter().find(|item| item["id"] == "rexume").unwrap();
+        assert!(unrelated["daemon"].is_null());
+    };
+    snapshot(false, "not_configured");
+    fs::create_dir_all(root.join("data/store/companion")).unwrap();
+    snapshot(true, "not_configured");
+    let state_dir = root.join(".local/state/rexume");
+    fs::create_dir_all(&state_dir).unwrap();
+    let lock = fs::File::create(state_dir.join("daemon.lock")).unwrap();
+    lock.lock().unwrap();
+    snapshot(true, "running");
+    drop(lock);
+    snapshot(true, "stopped");
+}
+
 #[test]
 fn approval_rejects_changed_second_command_before_running_first() {
     let tmp = TempDir::new().unwrap();

@@ -57,6 +57,14 @@ impl RuntimePaths {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    pub fn config_readonly(&self) -> bool {
+        is_config_readonly(&self.config_path)
+    }
+
+    pub fn lockfile_readonly(&self) -> bool {
+        is_config_readonly(&self.lockfile_path)
+    }
+
     pub fn store_dir(&self) -> PathBuf {
         self.data_dir.join("store")
     }
@@ -361,13 +369,10 @@ pub(super) fn is_config_readonly(path: &Path) -> bool {
     }
 }
 
-pub(super) fn find_bin_in_path(bin: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(bin))
-        .find(|p| p.is_file())
-}
-
 pub(super) fn bin_in_path(bin: &str) -> bool {
-    find_bin_in_path(bin).is_some()
+    if bin == "rex" {
+        crate::rex_api::find_rex_binary().is_some()
+    } else {
+        crate::fs_util::find_bin_in_path(bin).is_some()
+    }
 }

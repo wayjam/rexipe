@@ -1,4 +1,13 @@
+use crate::fs_util::find_bin_in_path;
+use std::path::PathBuf;
 use std::process::Command;
+
+pub(crate) fn find_rex_binary() -> Option<PathBuf> {
+    std::env::var_os("REXIPE_REX_BIN")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .or_else(|| std::path::absolute(find_bin_in_path("rex")?).ok())
+}
 
 /// Parse `api: revision <N>` from `rex version` output.
 pub fn parse_rex_api_revision(version_output: &str) -> Option<u32> {
@@ -26,7 +35,10 @@ pub fn parse_rex_api_revision(version_output: &str) -> Option<u32> {
 }
 
 pub fn detect_rex_api_revision() -> Option<u32> {
-    let output = Command::new("rex").arg("version").output().ok()?;
+    let output = Command::new(find_rex_binary()?)
+        .arg("version")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }

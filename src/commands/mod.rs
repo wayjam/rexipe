@@ -1,4 +1,5 @@
 mod build;
+mod daemon;
 mod inspect;
 mod mutate;
 mod paths;
@@ -11,6 +12,7 @@ pub use build::{
     cmd_build, cmd_build_plan, cmd_build_with_sink, BuildEntry, BuildOptions, BuildPlan,
     BuildPlanItem, BuildReport,
 };
+pub use daemon::{DaemonOwner, DaemonState, DaemonStatus};
 pub use inspect::{cmd_clean, cmd_doctor, cmd_list, CleanReport, DoctorReport, PluginListItem};
 pub use mutate::{
     cmd_add, cmd_init, cmd_remove, cmd_remove_many, cmd_set_plugin_flag, InitLuaStatus, InitReport,

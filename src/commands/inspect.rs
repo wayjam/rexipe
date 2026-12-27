@@ -1,3 +1,4 @@
+use super::daemon::{daemon_status, DaemonStatus};
 use super::paths::{
     bin_in_path, check_plugin_rex_api, is_config_readonly, load_lockfile, load_user_config,
     resolve_effective_plugin_root, skipped_plugin_ids, RuntimePaths,
@@ -34,6 +35,7 @@ pub struct PluginListItem {
     pub build_cmd: Option<String>,
     pub blocks: Vec<String>,
     pub has_service: bool,
+    pub daemon: Option<DaemonStatus>,
     pub plugin_dir: PathBuf,
     pub deps: Vec<String>,
 }
@@ -105,6 +107,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             build_cmd,
             blocks,
             has_service,
+            daemon: daemon_status(id, &spec.source, has_service),
             plugin_dir: root,
             deps,
         });

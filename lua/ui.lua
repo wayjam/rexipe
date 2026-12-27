@@ -44,6 +44,7 @@ local function open_block_or_layer(layout, err_fallback)
   local res, err = rex.session.new_layer{
     layout = layout,
     bounds = { 0.1, 0.15, 0.8, 0.7 },
+    focus = true,
   }
   if res == nil then
     res, err = rex.session.new_window{ layout = layout }
@@ -54,13 +55,16 @@ local function open_block_or_layer(layout, err_fallback)
   return res
 end
 
-local function run_in_layer(argv)
+local function run_in_layer(runtime, subargs, manager)
+  local env = { REXIPE_REX_BIN = runtime.rex_bin }
+  if manager then env.REXIPE_FALLBACK_REX = runtime.rex_bin or "rex" end
   local layout = rex.layout.block{
     flavor = "com.superlogical.terminal.shell",
     options = {
-      command = argv,
+      command = build_argv(runtime, subargs),
       shell = "none",
-      exit = { on_completion = false },
+      exit = { on_completion = manager == true },
+      env = next(env) and env or nil,
     },
   }
   return open_block_or_layer(layout, "failed to open terminal for rexipe")
@@ -80,7 +84,7 @@ local function open_manager_block(runtime)
       end
     end
   end
-  return run_in_layer(build_argv(runtime, { "list" }))
+  return run_in_layer(runtime, { "manager" }, true)
 end
 
 local function prompt_input(spec)
@@ -97,9 +101,9 @@ end
 
 local function run_sync(runtime)
   if runtime.config_readonly then
-    return run_in_layer(build_argv(runtime, { "sync", "--locked" }))
+    return run_in_layer(runtime, { "sync", "--locked" })
   end
-  return run_in_layer(build_argv(runtime, { "sync" }))
+  return run_in_layer(runtime, { "sync" })
 end
 
 local function run_add(runtime, args)
@@ -132,15 +136,15 @@ local function run_add(runtime, args)
     table.insert(subargs, "--version")
     table.insert(subargs, version)
   end
-  return run_in_layer(build_argv(runtime, subargs))
+  return run_in_layer(runtime, subargs)
 end
 
 local function run_update(runtime, args)
   local target_id = type(args) == "table" and trim(args.id) or ""
   if #target_id > 0 then
-    return run_in_layer(build_argv(runtime, { "update", target_id }))
+    return run_in_layer(runtime, { "update", target_id })
   end
-  return run_in_layer(build_argv(runtime, { "update" }))
+  return run_in_layer(runtime, { "update" })
 end
 
 function M.register(runtime)
@@ -156,7 +160,7 @@ function M.register(runtime)
   rex.action{
     name = "rexipe_open",
     title = "Plugins: Open Manager",
-    description = "Open the rexipe manager block (" .. MANAGER_BLOCK_FLAVOR .. ")",
+    description = "Open the plugin manager. Press q to close it.",
     category = "Plugins",
     keywords = "rexipe plugins manager block list",
     run = function()
@@ -182,7 +186,7 @@ function M.register(runtime)
     category = "Plugins",
     keywords = "rexipe plugins doctor check diagnostics",
     run = function()
-      return run_in_layer(build_argv(runtime, { "doctor" }))
+      return run_in_layer(runtime, { "doctor" })
     end,
   }
 

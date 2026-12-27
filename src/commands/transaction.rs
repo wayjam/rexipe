@@ -1,6 +1,6 @@
 use super::paths::{
-    bin_in_path, expand_include_pattern, find_bin_in_path, is_config_readonly, load_user_config,
-    read_optional, resolve_effective_plugin_root, RuntimePaths,
+    expand_include_pattern, is_config_readonly, load_user_config, read_optional,
+    resolve_effective_plugin_root, RuntimePaths,
 };
 use crate::adapter::AdapterRegistry;
 use crate::deps::sort_resolved_plugins;
@@ -14,6 +14,7 @@ use crate::model::config::{
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
 use crate::model::source::{PluginId, VersionSpec};
+use crate::rex_api::find_rex_binary;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -157,12 +158,12 @@ pub(super) fn commit_generation_and_reload(
     }
     let meta = ManifestRuntimeMeta {
         rexipe_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rexipe")),
-        rex_bin: find_bin_in_path("rex").filter(|path| path.is_absolute()),
+        rex_bin: find_rex_binary(),
         config_path: paths.config_path.clone(),
         lockfile_path: paths.lockfile_path.clone(),
         data_dir: paths.data_dir.clone(),
-        config_readonly: is_config_readonly(&paths.config_path),
-        lockfile_readonly: is_config_readonly(&paths.lockfile_path),
+        config_readonly: paths.config_readonly(),
+        lockfile_readonly: paths.lockfile_readonly(),
         lua_blocks: crate::rex_api::detect_rex_api_revision().is_some_and(|rev| rev >= 69),
         ui_actions: cfg.settings.ui_actions,
         strict: cfg.settings.strict,
@@ -490,13 +491,13 @@ pub(super) fn find_plugin_declaration_file(
 }
 
 fn reload_rex_if_present() -> Result<bool, RexipeError> {
-    if !bin_in_path("rex") {
+    let Some(rex) = find_rex_binary() else {
         return Ok(false);
-    }
-    let check = Command::new("rex").args(["config", "check"]).output();
+    };
+    let check = Command::new(&rex).args(["config", "check"]).output();
     match check {
         Ok(out) if out.status.success() => {
-            let reload = Command::new("rex")
+            let reload = Command::new(&rex)
                 .args(["config", "reload"])
                 .output()
                 .map_err(|e| {
