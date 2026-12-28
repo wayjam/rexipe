@@ -1,4 +1,7 @@
-use super::paths::{load_lockfile, load_user_config, resolve_effective_plugin_root, RuntimePaths};
+use super::paths::{
+    load_lockfile, load_user_config, plugin_checkout_installed, resolve_effective_plugin_root,
+    RuntimePaths,
+};
 use crate::adapter::AdapterRegistry;
 use crate::error::RexipeError;
 use crate::git::compute_build_cmd_hash;
@@ -45,9 +48,9 @@ fn resolve_plugin_for_service(
         return Err(RexipeError::Config(format!("plugin '{id}' is disabled")));
     }
     let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, &id, spec)?;
-    if !root.is_dir() {
+    if !plugin_checkout_installed(paths, &id, spec, &root, is_dev) {
         return Err(RexipeError::Drift(format!(
-            "plugin '{id}' checkout missing at {}; run sync first",
+            "plugin '{id}' checkout missing or invalid at {}; run sync first",
             root.display()
         )));
     }
@@ -119,10 +122,10 @@ pub fn cmd_service_status(
         if filter_id.as_ref().is_some_and(|f| f != id) {
             continue;
         }
-        let Ok((root, _)) = resolve_effective_plugin_root(paths, &cfg, id, spec) else {
+        let Ok((root, is_dev)) = resolve_effective_plugin_root(paths, &cfg, id, spec) else {
             continue;
         };
-        if !root.is_dir() {
+        if !plugin_checkout_installed(paths, id, spec, &root, is_dev) {
             continue;
         }
         let Ok(resolved) =

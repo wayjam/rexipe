@@ -728,6 +728,9 @@ fn main() -> ExitCode {
         }
         return manager_write(operation);
     }
+    if operation != "manager" {
+        rexipe::git::install_git_signal_forwarder();
+    }
     let mut output = Output::new(
         matches.get_flag("json"),
         matches.get_flag("json_events"),

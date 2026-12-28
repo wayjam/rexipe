@@ -1,6 +1,6 @@
 use super::paths::{
-    is_config_readonly, load_lockfile, load_user_config, resolve_effective_plugin_root,
-    skipped_plugin_ids, RuntimePaths,
+    is_config_readonly, load_lockfile, load_user_config, plugin_checkout_installed,
+    resolve_effective_plugin_root, skipped_plugin_ids, RuntimePaths,
 };
 use super::transaction::{
     collect_active_specs, commit_generation_and_reload, Discovery, GenerationBackup,
@@ -147,9 +147,9 @@ fn prepare(
         }
         let data_dir = paths.plugin_data_dir(id);
         let (root, dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
-        if !root.is_dir() {
+        if !plugin_checkout_installed(paths, id, spec, &root, dev) {
             return Err(RexipeError::Drift(format!(
-                "plugin '{id}' checkout missing at {}; run sync first",
+                "plugin '{id}' checkout missing or invalid at {}; run sync first",
                 root.display()
             )));
         }

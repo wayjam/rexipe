@@ -1,6 +1,6 @@
 use super::paths::{
-    expand_include_pattern, is_config_readonly, load_user_config, read_optional,
-    resolve_effective_plugin_root, RuntimePaths,
+    expand_include_pattern, is_config_readonly, load_user_config, plugin_checkout_installed,
+    read_optional, resolve_effective_plugin_root, RuntimePaths,
 };
 use crate::adapter::AdapterRegistry;
 use crate::config_edit::TargetDeclarationUndo;
@@ -586,15 +586,16 @@ pub(super) fn collect_active_specs(
         if !spec.enabled || !spec.applies_to_os(current_os) {
             continue;
         }
-        let result = resolve_effective_plugin_root(paths, cfg, &id, spec).and_then(|(root, _)| {
-            if !root.is_dir() {
-                return Err(RexipeError::Drift(format!(
-                    "plugin '{id}' not installed at {}",
-                    root.display()
-                )));
-            }
-            Ok(registry.resolve(&id, spec, &root, &paths.plugin_data_dir(&id), &config_dir)?)
-        });
+        let result =
+            resolve_effective_plugin_root(paths, cfg, &id, spec).and_then(|(root, is_dev)| {
+                if !plugin_checkout_installed(paths, &id, spec, &root, is_dev) {
+                    return Err(RexipeError::Drift(format!(
+                        "plugin '{id}' not installed at {}",
+                        root.display()
+                    )));
+                }
+                Ok(registry.resolve(&id, spec, &root, &paths.plugin_data_dir(&id), &config_dir)?)
+            });
         let resolved = match result {
             Ok(plugin) => plugin,
             Err(_) if matches!(discovery, Discovery::BestEffort) => continue,

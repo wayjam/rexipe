@@ -135,15 +135,14 @@ pub fn preview_version(
     let spec = eligible_spec(paths, &cfg, &plugin)?;
     let declaration = declaration_for(paths, &plugin)?;
     let repo = paths.store_dir().join(plugin.as_str());
-    if !repo.is_dir() {
-        return Err(RexipeError::Config(format!(
-            "plugin '{plugin}' checkout missing at {}; run sync first",
+    let old_head = GitRunner::validate_checkout(&repo).map_err(|_| {
+        RexipeError::Config(format!(
+            "plugin '{plugin}' checkout missing or invalid at {}; run sync first",
             repo.display()
-        )));
-    }
+        ))
+    })?;
 
     let old_target = spec.target();
-    let old_head = GitRunner::rev_parse_head(&repo)?;
     let lock = load_lockfile(&paths.lockfile_path)?;
     let entry = lock.as_ref().and_then(|lock| lock.find(&plugin));
     let (old_lock_rev, old_lock_target, old_lock_resolved_version) = lock_snapshot(entry);
@@ -202,9 +201,9 @@ fn revalidate(
     }
 
     let repo = paths.store_dir().join(plugin.as_str());
-    if !repo.is_dir() {
+    if GitRunner::validate_checkout(&repo).is_err() {
         return Err(RexipeError::Drift(format!(
-            "plugin '{plugin}' checkout missing; review again"
+            "plugin '{plugin}' checkout missing or invalid; review again"
         )));
     }
     if GitRunner::rev_parse_head(&repo)? != plan.old_head {

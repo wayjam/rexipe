@@ -10,7 +10,10 @@ use super::transaction::{
 use crate::adapter::AdapterRegistry;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
-use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
+use crate::git::{
+    cleanup_stale_clone_staging_dirs, compute_build_cmd_hash, compute_git_tree_hash,
+    CheckoutStatus, GitRunner,
+};
 use crate::model::config::{TargetOs, UserPluginSpec};
 use crate::model::lockfile::LockedPlugin;
 use crate::model::source::PluginId;
@@ -141,6 +144,7 @@ pub(super) fn update(
         path: paths.store_dir(),
         source,
     })?;
+    cleanup_stale_clone_staging_dirs(&paths.store_dir(), None);
 
     let mut updated = Vec::new();
     let mut skipped_pinned = Vec::new();
@@ -190,18 +194,21 @@ pub(super) fn update(
             }
             let is_target = filter_id.as_ref().is_none_or(|t| t == id);
             let repo_dir = paths.store_dir().join(id.as_str());
-            if !repo_dir.exists() {
+            if GitRunner::checkout_status(&repo_dir) == CheckoutStatus::Missing {
                 let url = spec.source.clone_url().ok_or_else(|| {
                     RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
                 })?;
                 fetch_tasks.push((id.clone(), url, repo_dir, false));
             } else if is_target && !spec.pin {
+                GitRunner::validate_checkout(&repo_dir)?;
                 fetch_tasks.push((id.clone(), String::new(), repo_dir, true));
             } else if let Some(entry) = lockfile.find(id) {
-                let head = GitRunner::rev_parse_head(&repo_dir)?;
+                let head = GitRunner::validate_checkout(&repo_dir)?;
                 if head != entry.rev {
                     fetch_tasks.push((id.clone(), String::new(), repo_dir, true));
                 }
+            } else {
+                GitRunner::validate_checkout(&repo_dir)?;
             }
         }
         run_git_tasks_with_sink(fetch_tasks, sink)?;
@@ -534,7 +541,7 @@ pub fn cmd_outdated_with_sink(
             continue;
         }
         let repo_dir = paths.store_dir().join(id.as_str());
-        if repo_dir.is_dir() {
+        if GitRunner::checkout_status(&repo_dir) == CheckoutStatus::Valid {
             fetch_repos.push((id.clone(), String::new(), repo_dir, true));
         }
     }
@@ -574,14 +581,14 @@ pub fn cmd_outdated_with_sink(
             let current_version = locked
                 .map(|e| e.resolved_version.clone())
                 .filter(|v| !v.is_empty());
+            let status = GitRunner::checkout_status(&repo_dir);
             let current_rev = locked.map(|e| e.rev.clone()).or_else(|| {
-                repo_dir
-                    .is_dir()
+                (status == CheckoutStatus::Valid)
                     .then(|| GitRunner::rev_parse_head(&repo_dir).ok())
                     .flatten()
             });
 
-            if !repo_dir.is_dir() {
+            if status != CheckoutStatus::Valid {
                 let entry = OutdatedEntry {
                     id: id.to_string(),
                     source: spec.source.canonical_string(),
@@ -595,7 +602,12 @@ pub fn cmd_outdated_with_sink(
                     transitive: *is_transitive,
                     commits: Vec::new(),
                 };
-                return Ok((entry, "checkout missing".to_string()));
+                let detail = if status == CheckoutStatus::Missing {
+                    "checkout missing".to_string()
+                } else {
+                    "invalid checkout".to_string()
+                };
+                return Ok((entry, detail));
             }
 
             let (target_ref, latest_version) =

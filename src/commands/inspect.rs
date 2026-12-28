@@ -1,14 +1,16 @@
 use super::daemon::{daemon_status, DaemonStatus};
 use super::paths::{
     bin_in_path, check_plugin_rex_api, is_config_readonly, load_lockfile, load_user_config,
-    resolve_effective_plugin_root, skipped_plugin_ids, RuntimePaths,
+    plugin_checkout_installed, resolve_effective_plugin_root, skipped_plugin_ids, RuntimePaths,
 };
 use super::transaction::{collect_active_specs, Discovery};
 use crate::adapter::AdapterRegistry;
 use crate::deps::sort_resolved_plugins;
 use crate::error::{CleanupFailure, PostCommitFailure, RexipeError};
 use crate::fs_util::{write_file_atomic, ProcessLock};
-use crate::git::compute_build_cmd_hash;
+use crate::git::{
+    compute_build_cmd_hash, is_rexipe_clone_staging_dir, CheckoutStatus, GitRunner,
+};
 use crate::model::config::TargetOs;
 use crate::model::source::PluginId;
 use crate::rex_api::detect_rex_api_revision;
@@ -58,7 +60,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
     let mut items = Vec::new();
     for (id, (spec, is_transitive)) in &active_specs {
         let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
-        let installed = root.is_dir();
+        let installed = plugin_checkout_installed(paths, id, spec, &root, is_dev);
         let locked = lock.find(id);
         let locked_rev = locked.map(|e| e.rev.clone());
         let locked_version = locked
@@ -174,6 +176,26 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                             continue;
                         }
                     };
+                    if !is_dev && !spec.source.is_local() {
+                        let repo_dir = paths.store_dir().join(id.as_str());
+                        match GitRunner::checkout_status(&repo_dir) {
+                            CheckoutStatus::Missing => {
+                                issues.push(format!(
+                                    "plugin '{id}' not installed at {}",
+                                    root.display()
+                                ));
+                                continue;
+                            }
+                            CheckoutStatus::Invalid => {
+                                issues.push(format!(
+                                    "plugin '{id}' checkout at {} is not a valid git checkout",
+                                    repo_dir.display()
+                                ));
+                                continue;
+                            }
+                            CheckoutStatus::Valid => {}
+                        }
+                    }
                     if !root.is_dir() {
                         issues.push(format!("plugin '{id}' not installed at {}", root.display()));
                         continue;
@@ -316,9 +338,10 @@ pub fn cmd_clean(
                 path: store.clone(),
                 source,
             })?;
+            let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !declared.contains(name.as_str()) {
-                removed_dirs.push(entry.path());
+            if !declared.contains(name.as_str()) && !is_rexipe_clone_staging_dir(&path) {
+                removed_dirs.push(path);
             }
         }
     }
