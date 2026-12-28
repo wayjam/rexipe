@@ -70,14 +70,17 @@ pub struct ResolvedReleaseAsset {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedPlugin {
     pub id: PluginId,
+    pub name: String,
     pub adapter: AdapterKind,
     pub lua_paths: Vec<PathBuf>,
     pub entry: Option<String>,
     pub module_prefixes: Vec<String>,
     pub opts: toml::Value,
     pub config_file: Option<PathBuf>,
+    pub checkout_dir: PathBuf,
     pub plugin_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub commit: Option<String>,
     pub event_script: Option<PathBuf>,
     pub rex_api: Option<String>,
     pub blocks: Vec<ResolvedBlock>,

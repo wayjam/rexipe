@@ -624,6 +624,108 @@ pm.load("$sandbox/cases/collision/data/manifest.lua", { strict = true })
 EOF
 run_script_expect_fail "$sandbox/cases/collision/test_strict.lua"
 
+# === Case 6b: Amber runtime compatibility (single-file rex/<main>.lua, subdir, ctx fields, action registration) ===
+mkdir -p "$sandbox/amber-mono/panes/single/rex"
+cat > "$sandbox/amber-mono/panes/single/rex/single_tool.lua" <<'EOF'
+local M = {}
+
+function M.setup(opts, ctx)
+  M.seen_opts = opts
+  M.seen_ctx = ctx
+  if type(rex) == "table" and type(rex.action) == "function" then
+    rex.action({
+      name = "amber_single_ping",
+      title = "Amber Single: Ping",
+      run = function()
+        return { msg = opts.greeting or "hi", commit = ctx.commit }
+      end,
+    })
+  end
+end
+
+return M
+EOF
+git -C "$sandbox/amber-mono" init -q -b main
+git -C "$sandbox/amber-mono" config user.name "Test"
+git -C "$sandbox/amber-mono" config user.email "test@example.com"
+git -C "$sandbox/amber-mono" add .
+git -C "$sandbox/amber-mono" commit -q -m "initial amber mono"
+AMBER_TAG_COMMIT=$(git -C "$sandbox/amber-mono" rev-parse HEAD)
+git -C "$sandbox/amber-mono" tag release
+git -C "$sandbox/amber-mono" checkout -q -b release
+cat > "$sandbox/amber-mono/panes/single/rex/single_tool.lua" <<'EOF'
+local M = {}
+function M.setup(opts, ctx)
+  M.branch_only = true
+  M.seen_opts = opts
+  M.seen_ctx = ctx
+end
+return M
+EOF
+git -C "$sandbox/amber-mono" add .
+git -C "$sandbox/amber-mono" commit -q -m "branch release"
+git -C "$sandbox/amber-mono" checkout -q main
+
+mkdir -p "$sandbox/plugins/amber-local/rex"
+cat > "$sandbox/plugins/amber-local/rex/local_only.lua" <<'EOF'
+local M = {}
+function M.setup(opts, ctx)
+  M.opts = opts
+  M.ctx = ctx
+end
+return M
+EOF
+
+mkdir -p "$sandbox/cases/amber-compat"
+cat > "$sandbox/cases/amber-compat/plugins.toml" <<EOF
+schema = 1
+
+[settings]
+auto_reload = false
+ui_actions = false
+strict = true
+
+[plugins.single-tool]
+source = "git:$sandbox/amber-mono@panes/single"
+version = "$AMBER_TAG_COMMIT"
+main = "single_tool"
+opts = { greeting = "hello-amber" }
+
+[plugins.amber-local]
+source = "path:$sandbox/plugins/amber-local"
+main = "local_only"
+opts = { flag = true }
+EOF
+sync_case amber-compat
+
+cat > "$sandbox/cases/amber-compat/test.lua" <<EOF
+local pm = dofile("$sandbox/cases/amber-compat/data/loader.lua")
+assert(pm.load("$sandbox/cases/amber-compat/data/manifest.lua", { strict = true }) == true)
+local rp = require("rexipe")
+
+local single = rp.require("single-tool")
+assert(single.branch_only == nil, "exact commit migration must resolve tag commit, not branch commit")
+assert(single.seen_opts.greeting == "hello-amber")
+assert(single.seen_ctx.name == "single-tool")
+assert(single.seen_ctx.dir == "$sandbox/cases/amber-compat/data/store/single-tool")
+assert(single.seen_ctx.module_dir == "$sandbox/cases/amber-compat/data/store/single-tool/panes/single")
+assert(single.seen_ctx.plugin_dir == single.seen_ctx.module_dir)
+assert(single.seen_ctx.commit == "$AMBER_TAG_COMMIT")
+assert(single.seen_ctx.data_dir == "$sandbox/cases/amber-compat/data/data/single-tool")
+
+local loc = rp.require("amber-local")
+assert(loc.opts.flag == true)
+assert(loc.ctx.name == "amber-local")
+assert(loc.ctx.dir == "$sandbox/plugins/amber-local")
+assert(loc.ctx.module_dir == "$sandbox/plugins/amber-local")
+assert(loc.ctx.commit == nil, "local path plugin must have ctx.commit == nil")
+
+pm.teardown()
+assert(package.loaded["single_tool"] == nil)
+assert(package.loaded["local_only"] == nil)
+EOF
+run_script "$sandbox/cases/amber-compat/test.lua"
+
 # === Case 7: Rex key ownership across setup, failure and teardown ===
 if [ "$mode" = rex ]; then
   keys="$sandbox/cases/keys"

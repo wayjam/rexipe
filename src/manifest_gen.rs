@@ -199,8 +199,12 @@ pub(crate) fn render_generation(
     for plugin in plugins.iter().filter(|p| p.ready) {
         out.push_str("    {\n");
         let _ = writeln!(out, "      id = {},", escape_lua_string(plugin.id.as_str()));
+        let _ = writeln!(out, "      name = {},", escape_lua_string(&plugin.name));
         if let Some(version) = &plugin.version {
             let _ = writeln!(out, "      version = {},", escape_lua_string(version));
+        }
+        if let Some(commit) = &plugin.commit {
+            let _ = writeln!(out, "      commit = {},", escape_lua_string(commit));
         }
         for (key, ids) in [
             ("dependencies", &plugin.deps),
@@ -294,7 +298,17 @@ pub(crate) fn render_generation(
 
         let _ = writeln!(
             out,
+            "      checkout_dir = {},",
+            path_to_lua(&plugin.checkout_dir)
+        );
+        let _ = writeln!(
+            out,
             "      plugin_dir = {},",
+            path_to_lua(&plugin.plugin_dir)
+        );
+        let _ = writeln!(
+            out,
+            "      module_dir = {},",
             path_to_lua(&plugin.plugin_dir)
         );
         let _ = writeln!(out, "      data_dir = {},", path_to_lua(&plugin.data_dir));

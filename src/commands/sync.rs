@@ -713,6 +713,8 @@ fn sync_inner_with_sink(
                     let repo_dir = paths.store_dir().join(id.as_str());
                     let rev = GitRunner::rev_parse_head(&repo_dir)?;
                     let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
+                    resolved.checkout_dir = repo_dir.clone();
+                    resolved.commit = Some(rev.clone());
 
                     if let Some(mut entry) = lockfile.find(&id).cloned() {
                         if locked && entry.tree_hash != tree_hash {

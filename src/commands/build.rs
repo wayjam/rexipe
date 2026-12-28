@@ -143,6 +143,7 @@ fn prepare(
         }
         let mut plugin = registry.resolve(id, spec, &root, &data_dir, &config_dir)?;
         if !dev && !spec.source.is_local() {
+            plugin.checkout_dir = paths.store_dir().join(id.as_str());
             let selected = filter.as_ref().is_none_or(|t| t == id);
             if let Some(cmd) = &plugin.build_cmd {
                 let hash = compute_build_cmd_hash(Some(cmd));
@@ -155,9 +156,10 @@ fn prepare(
                             "plugin '{id}' missing from lockfile; run sync first"
                         ))
                     })?;
+                plugin.commit = Some(entry.rev.clone());
                 let pending = entry.needs_build(&hash);
                 if selected && (force || pending) {
-                    let head = GitRunner::rev_parse_head(&paths.store_dir().join(id.as_str()))?;
+                    let head = GitRunner::rev_parse_head(&plugin.checkout_dir)?;
                     if head != entry.rev || entry.source != spec.source {
                         return Err(RexipeError::Drift(format!("plugin '{id}' checkout or source differs from locked rev ({}); run sync first", entry.rev)));
                     }
@@ -179,8 +181,11 @@ fn prepare(
                         skipped.push(id.to_string());
                     }
                 }
-            } else if selected {
-                skipped.push(id.to_string());
+            } else {
+                plugin.commit = lock.find(id).map(|e| e.rev.clone());
+                if selected {
+                    skipped.push(id.to_string());
+                }
             }
         }
         plugins.push(plugin);

@@ -1,6 +1,6 @@
 use crate::adapter::{
-    effective_build_cmd, merge_deps, module_prefix_from_entry, resolve_config_file, AdapterError,
-    PluginAdapter,
+    effective_build_cmd, merge_deps, module_prefix_from_entry, plugin_context_name,
+    resolve_config_file, AdapterError, PluginAdapter,
 };
 use crate::model::config::UserPluginSpec;
 use crate::model::ir::{
@@ -421,14 +421,17 @@ impl PluginAdapter for NativeAdapter {
 
         Ok(ResolvedPlugin {
             id: id.clone(),
+            name: plugin_context_name(id, spec),
             adapter: AdapterKind::Native,
             lua_paths,
             entry,
             module_prefixes,
             opts: spec.opts.clone(),
             config_file: resolve_config_file(spec, config_dir),
+            checkout_dir: root.to_path_buf(),
             plugin_dir: root.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
+            commit: None,
             event_script,
             rex_api: manifest.rex_api,
             blocks,

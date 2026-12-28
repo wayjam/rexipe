@@ -230,7 +230,9 @@ pub(super) fn update(
                         check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
                         let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
                         let detail;
+                        resolved.checkout_dir = repo_dir.clone();
                         if let Some(entry) = &locked_entry {
+                            resolved.commit = Some(entry.rev.clone());
                             resolved.ready = entry.is_ready(&build_hash);
                             detail = format!(
                                 "rev {} tree {}",
@@ -240,6 +242,7 @@ pub(super) fn update(
                         } else {
                             let rev = GitRunner::rev_parse_head(&repo_dir)?;
                             let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
+                            resolved.commit = Some(rev.clone());
                             let new_entry = LockedPlugin {
                                 id: id.clone(),
                                 source: spec.source.clone(),
@@ -309,6 +312,8 @@ pub(super) fn update(
                         let new_rev = GitRunner::rev_parse_head(&repo_dir)?;
                         let mut resolved =
                             registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
+                        resolved.checkout_dir = repo_dir.clone();
+                        resolved.commit = Some(new_rev.clone());
                         check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
                         let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
                         let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
