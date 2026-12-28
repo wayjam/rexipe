@@ -206,6 +206,8 @@ Public fields and functions on `rexipe`:
 
 Use `--json` for one command report. `--json-events` selects UTF-8 NDJSON on stdout and conflicts with `--json`. Argument parsing, help, and version output precede the protocol. `service run` owns the terminal and rejects event mode.
 
+The Manager uses `update-preview [id ...]` and `update-apply --expect-plan HASH [id ...]` with `--json-events`. No IDs selects all plugins. Preview fetches refs and returns `ids`, `entries`, `skipped`, and an opaque `plan_hash`. Entries include `source`, `target`, `old_head`, the complete `old_lock` entry, `new_head`, `resolved_version`, `commits`, `stat`, and `non_fast_forward`. Apply takes the same selection and rechecks all candidates under the process lock before checkout. A changed plan returns `drift`. Apply uses the reviewed commit IDs and returns the ordinary update report. New dependencies requiring installation cause rollback. Use `update` for scripted updates without this approval step.
+
 Each invocation has one stream. Every line is a JSON object with integer `v` equal to `1` and string `event`. Ignore unknown fields and intermediate event kinds within v1. Reject unknown versions. Buffer incomplete lines across reads.
 
 | Event | Fields | Meaning |

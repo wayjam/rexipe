@@ -186,7 +186,9 @@ Press `q` to close the Manager. `Esc` backs out of the current page, then clears
 
 Plugin details show checkout installation and daemon status separately. The `DAEMON` column appears when a listed plugin has a known daemon and there is room. Rexume is detected by its upstream repository and checked in its default state directory. Press `r` to refresh. Use Rexume's own tools to manage its daemon.
 
-The list shows shortcuts for **Sync config**, **Check updates**, and **Update all**. Sync applies changed version targets and keeps the locked revision for each unchanged target. Update fetches and advances eligible Git plugins within their current targets.
+The list shows shortcuts for **Sync config**, **Check updates**, and **Update all**. Sync applies changed version targets and keeps the locked revision for each unchanged target. Press `o` to check for updates, then `u` to review the marked plugins or the selected plugin when none are marked. `U` reviews all plugins. Review shows exact commits, recent commit messages, a file summary, non-fast-forward warnings, and skipped plugins. Scroll through every page before pressing `y`. Press `n` to cancel.
+
+Review fetches Git refs without changing HEAD, declarations, or the lockfile. Confirmation checks the entire selection again and refuses a changed plan. If the update needs a new dependency or a sibling checkout needs repair, the Manager stops the transaction. Inspect the dependency changes before running `rexipe update` directly. The ordinary CLI command still applies updates without a review prompt.
 
 Select an installed Git plugin and choose **Change version target** in **Actions**, or press `t`. Enter a version expression such as `^2.0`, a tag such as `v2.0.0`, or `branch:feature/rex` for a remote branch. Review the target commit and confirm. If the target moves before confirmation, review the new preview before applying it.
 
@@ -205,7 +207,7 @@ At 100 columns or wider, the right pane shows details for the selected plugin. P
 | `r`, `o`, `d` | Refresh, check for updates, run diagnostics. After `o`, open details to see commits. |
 | `a`, `e`, `p` | Add a source, toggle enabled, toggle pin |
 | `Space`, `x` | Mark plugins, then review removal of all marked plugins, including hidden matches. With no marks, remove the selected plugin. |
-| `s`, `u`, `U` | Sync, update selected, update all unpinned plugins |
+| `s`, `u`, `U` | Sync, review marked or selected updates, review all updates |
 | `t` | Preview and change the selected plugin's version target |
 | `b`, `B` | Review the selected build (force a rebuild if current) or all pending builds |
 | `v`, `E`, `D` | Inspect services, enable or disable the selected plugin's service |

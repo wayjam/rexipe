@@ -1,6 +1,6 @@
 use crate::commands::{
     BuildPlan, BuildReport, CleanReport, DaemonOwner, DaemonState, DoctorReport, OutdatedEntry,
-    PluginListItem, RollbackReport, ServiceStatusItem, SyncReport, UpdateReport, VersionPlan,
+    PluginListItem, RollbackReport, ServiceStatusItem, SyncReport, UpdatePlan, UpdateReport, VersionPlan,
 };
 use crate::manager::view::{
     display_width, pad_cells, parse_ansi_spans, truncate_cells, wrap_spans, wrap_text, EmptyState,
@@ -131,8 +131,12 @@ pub enum JobRequest {
     Sync {
         locked: bool,
     },
-    Update {
-        target_id: Option<String>,
+    PreviewUpdate {
+        ids: Vec<String>,
+    },
+    ApplyUpdate {
+        ids: Vec<String>,
+        plan_hash: String,
     },
     PreviewVersion {
         id: String,
@@ -180,6 +184,7 @@ impl JobRequest {
                 | Self::Services
                 | Self::BuildPlan { .. }
                 | Self::CleanDryRun
+                | Self::PreviewUpdate { .. }
                 | Self::PreviewVersion { .. }
         )
     }
@@ -193,10 +198,8 @@ impl JobRequest {
             Self::BuildPlan { .. } => "build plan".into(),
             Self::CleanDryRun => "clean plan".into(),
             Self::Sync { .. } => "sync".into(),
-            Self::Update {
-                target_id: Some(id),
-            } => format!("update {id}"),
-            Self::Update { target_id: None } => "update".into(),
+            Self::PreviewUpdate { .. } => "update preview".into(),
+            Self::ApplyUpdate { .. } => "update".into(),
             Self::PreviewVersion { id, target } => match target {
                 VersionTarget::Version(version) => {
                     format!("version preview {id} at {version}")
@@ -244,10 +247,14 @@ impl JobRequest {
             Self::CleanDryRun => "rexipe clean --dry-run".into(),
             Self::Sync { locked: true } => "rexipe sync --locked".into(),
             Self::Sync { locked: false } => "rexipe sync".into(),
-            Self::Update {
-                target_id: Some(id),
-            } => format!("rexipe update {id}"),
-            Self::Update { target_id: None } => "rexipe update".into(),
+            Self::PreviewUpdate { ids } if ids.is_empty() => "rexipe update-preview".into(),
+            Self::PreviewUpdate { ids } => format!("rexipe update-preview {}", ids.join(" ")),
+            Self::ApplyUpdate { ids, plan_hash } if ids.is_empty() => {
+                format!("rexipe update-apply --expect-plan {plan_hash}")
+            }
+            Self::ApplyUpdate { ids, plan_hash } => {
+                format!("rexipe update-apply --expect-plan {plan_hash} {}", ids.join(" "))
+            }
             Self::PreviewVersion { id, target } => match target {
                 VersionTarget::Version(version) => {
                     format!("rexipe version-preview {id} --version {version}")
@@ -290,6 +297,7 @@ pub enum JobOutcome {
     Services(Vec<ServiceStatusItem>),
     BuildPlan(BuildPlan),
     CleanDryRun(CleanReport),
+    UpdatePreview(UpdatePlan),
     VersionPreview(Box<VersionPlan>),
     Sync(SyncReport),
     Update(UpdateReport),
@@ -1389,6 +1397,12 @@ impl ManagerState {
                 Some(p) if !p.editable => Some("Read-only config"),
                 Some(_) => None,
             },
+            "u" if !self.marks.is_empty() => self
+                .plugins
+                .iter()
+                .any(|p| self.marks.contains(&p.id) && update_unavailable(p).is_none())
+                .then_some(())
+                .map_or(Some("No eligible marked plugins"), |()| None),
             "u" => plugin.map_or(Some("Select a plugin"), update_unavailable),
             "b" => match plugin {
                 None => Some("Select a plugin"),
@@ -1481,22 +1495,14 @@ impl ManagerState {
                 Vec::new()
             }
             "u" | "U" => {
-                let target = if key == "u" {
-                    self.selected_plugin().map(|p| p.id.clone())
+                let ids = if key == "U" {
+                    Vec::new()
+                } else if self.marks.is_empty() {
+                    vec![self.selected_plugin().expect("eligible plugin").id.clone()]
                 } else {
-                    None
+                    self.marks.iter().cloned().collect()
                 };
-                let title = target.as_ref().map_or_else(
-                    || "Update all unpinned plugins".into(),
-                    |id| format!("Update {id}"),
-                );
-                self.open_confirm(
-                    title,
-                    None,
-                    vec!["Fetch upstream revisions, update lockfile, and reload Rex.".into()],
-                    JobRequest::Update { target_id: target },
-                );
-                Vec::new()
+                self.start_query(JobRequest::PreviewUpdate { ids })
             }
             "a" => {
                 self.mode = ViewMode::Prompt(PromptState {
@@ -1718,7 +1724,7 @@ impl ManagerState {
                         self.status = "All plugins current".into();
                         self.status_tone = Tone::Ok;
                     } else {
-                        self.status = format!("{outdated_count} plugin(s) outdated");
+                        self.status = format!("{outdated_count} outdated · u Review selected · U Review all");
                         self.status_tone = Tone::Warn;
                     }
                     Vec::new()
@@ -1778,6 +1784,43 @@ impl ManagerState {
                             plan_hash: plan.plan_hash,
                         },
                     );
+                    Vec::new()
+                }
+                JobOutcome::UpdatePreview(plan) => {
+                    if !matches!(self.mode, ViewMode::List) {
+                        return Vec::new();
+                    }
+                    let mut lines = Vec::new();
+                    for item in &plan.entries {
+                        lines.push(format!("{} · {} · {}", item.id, item.source, item.target));
+                        lines.push(format!("Old commit: {} ({})", item.old_head, item.old_lock.resolved_version));
+                        lines.push(format!("New commit: {} ({})", item.new_head, item.resolved_version));
+                        if item.non_fast_forward {
+                            lines.push("Non-fast-forward: removes commits from the current history".into());
+                        }
+                        lines.push(if item.stat.is_empty() { "No file changes".into() } else { item.stat.clone() });
+                        lines.extend(item.commits.iter().map(|line| format!("  {line}")));
+                    }
+                    for (id, reason) in plan.skipped {
+                        lines.push(format!("Skip {id}: {reason}"));
+                    }
+                    if plan.entries.is_empty() {
+                        self.status = format!("No updates · {}", lines.join(" · "));
+                        self.status_tone = Tone::Muted;
+                        for line in lines {
+                            self.log.push("review", &line, Tone::Muted);
+                        }
+                        return Vec::new();
+                    }
+                    let title = match plan.ids.as_slice() {
+                        [] => "Update all".into(),
+                        [id] => format!("Update {id}"),
+                        ids => format!("Update {} marked plugins", ids.len()),
+                    };
+                    self.open_confirm(title, None, lines, JobRequest::ApplyUpdate {
+                        ids: plan.ids,
+                        plan_hash: plan.plan_hash,
+                    });
                     Vec::new()
                 }
                 JobOutcome::VersionPreview(plan) => {
@@ -1866,6 +1909,13 @@ impl ManagerState {
                         self.status = match &request {
                             JobRequest::ApplyVersion { plan } => {
                                 format!("{} now tracks {}", plan.id, plan.new_target)
+                            }
+                            JobRequest::ApplyUpdate { ids, .. } => {
+                                for id in ids {
+                                    self.marks.remove(id);
+                                }
+                                let changed = report.updated.iter().filter(|e| e.changed).count();
+                                format!("update complete ({changed} updated)")
                             }
                             _ => {
                                 let changed = report.updated.iter().filter(|e| e.changed).count();
@@ -2606,6 +2656,7 @@ impl ManagerState {
                         }
                     }
                     ("s", _) if self.config_readonly || self.lockfile_readonly => "Sync locked",
+                    ("u", _) if !self.marks.is_empty() => "Update marked plugins",
                     _ => label,
                 };
                 let unavailable = self.action_unavailable(key, plugin);
@@ -2656,7 +2707,7 @@ impl ManagerState {
             ("Tab", "Toggle details focus on wide screens"),
             ("/", "Search"),
             ("f", "Filter by status"),
-            ("Space", "Mark for removal"),
+            ("Space", "Mark for update or removal"),
             ("c", "Cancel query"),
             ("q", "Close"),
             ("Esc", "Back or clear filters"),
@@ -2749,6 +2800,10 @@ fn update_unavailable(plugin: &PluginListItem) -> Option<&'static str> {
         Some("Plugin is disabled")
     } else if plugin.pin {
         Some("Pinned revision")
+    } else if !plugin.installed {
+        Some("Missing checkout")
+    } else if plugin.locked_rev.is_none() {
+        Some("Missing lock entry")
     } else {
         None
     }

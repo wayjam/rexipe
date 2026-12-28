@@ -149,14 +149,128 @@ fn actions_share_readonly_and_update_eligibility_with_shortcuts() {
     state.handle_key("?", None);
     state.handle_key("down", None);
     state.handle_key("down", None);
-    state.handle_key("enter", None);
     assert!(matches!(
-        state.handle_key("y", None).as_slice(),
-        [Effect::StartWrite(
-            _,
-            JobRequest::Update { target_id: None }
-        )]
+        state.handle_key("enter", None).as_slice(),
+        [Effect::StartQuery(_, JobRequest::PreviewUpdate { ids })] if ids.is_empty()
     ));
+}
+
+#[test]
+fn marked_update_requires_reading_the_full_preview_before_apply() {
+    let mut state = ManagerState::new(false, false);
+    state.resize(36, 9);
+    state.plugins = vec![
+        sample_plugin("alpha", false, true, false),
+        sample_plugin("beta", false, true, true),
+        sample_plugin("gamma", false, true, false),
+    ];
+    state.handle_key("space", None);
+    state.handle_key("down", None);
+    state.handle_key("space", None);
+    state.handle_key("down", None);
+    let effects = state.handle_key("u", None);
+    let [Effect::StartQuery(job_id, JobRequest::PreviewUpdate { ids })] = effects.as_slice() else {
+        panic!("missing update preview")
+    };
+    assert_eq!(ids, &["alpha", "beta"]);
+    let plan = serde_json::from_value(serde_json::json!({
+        "ids": ids, "plan_hash": "approved", "skipped": {"beta":"pinned"},
+        "entries": [{
+            "id":"alpha", "source":"github:example/alpha", "target":"branch:main",
+            "old_head":"a".repeat(40), "new_head":"b".repeat(40), "resolved_version":"main",
+            "old_lock":{"id":"alpha", "source":"github:example/alpha", "adapter":"raw", "rev":"a".repeat(40), "tree_hash":"tree"},
+            "non_fast_forward":true, "commits":["abc change"], "stat":"2 files changed"
+        }]
+    })).unwrap();
+    state.on_job_event(JobEvent::Finished { job_id: *job_id, result: Ok(JobOutcome::UpdatePreview(plan)) });
+    assert!(state.handle_key("y", None).is_empty());
+    let mut text = String::new();
+    for _ in 0..10 {
+        let Node::Page { body, hints, .. } = state.render_view() else { panic!("missing page") };
+        let Node::Confirm { lines, .. } = *body else { panic!("missing update confirmation") };
+        text.push_str(&lines.concat());
+        if hints.iter().any(|hint| hint.key == "y") { break; }
+        state.handle_key("pgdn", None);
+    }
+    assert!(text.contains("Non-fast-forward") && text.contains("2 files changed") && text.contains("Skip beta: pinned"), "{text}");
+    assert!(matches!(state.handle_key("y", None).as_slice(), [Effect::StartWrite(_, JobRequest::ApplyUpdate { ids: scope, plan_hash })] if scope == ids && plan_hash == "approved"));
+}
+
+#[test]
+fn update_unavailable_reasons_and_outdated_review_prompt_are_distinct() {
+    let mut state = ManagerState::new(false, false);
+    state.resize(120, 24);
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Select a plugin");
+
+    state.plugins = vec![sample_plugin("alpha", false, true, false)];
+    state.plugins[0].dev = true;
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Dev override");
+
+    state.plugins[0].dev = false;
+    state.plugins[0].source = "path:/tmp/local".into();
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Local directory");
+
+    state.plugins[0].source = "github:example/alpha".into();
+    state.plugins[0].enabled = false;
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Plugin is disabled");
+
+    state.plugins[0].enabled = true;
+    state.plugins[0].pin = true;
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Pinned revision");
+
+    state.plugins[0].pin = false;
+    state.plugins[0].installed = false;
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Missing checkout");
+
+    state.plugins[0].installed = true;
+    state.plugins[0].locked_rev = None;
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "Missing lock entry");
+
+    state.plugins[0].locked_rev = Some("abcdef1234567890".into());
+    state.plugins.push(sample_plugin("beta", false, true, true));
+    state.selected_id = Some("beta".into());
+    state.handle_key("space", None);
+    assert!(state.handle_key("u", None).is_empty());
+    assert_eq!(state.status, "No eligible marked plugins");
+
+    state.selected_id = Some("alpha".into());
+    state.handle_key("space", None);
+    let effects = state.handle_key("o", None);
+    let [Effect::StartQuery(outdated_job, JobRequest::Outdated)] = effects.as_slice() else {
+        panic!("missing outdated query");
+    };
+    state.on_job_event(JobEvent::Finished {
+        job_id: *outdated_job,
+        result: Ok(JobOutcome::Outdated(vec![OutdatedEntry {
+            id: "alpha".into(),
+            source: "github:example/alpha".into(),
+            current_version: Some("v1.0.0".into()),
+            current_rev: Some("11111111".into()),
+            latest_version: Some("v1.1.0".into()),
+            latest_rev: Some("22222222".into()),
+            outdated: true,
+            pinned: false,
+            dev: false,
+            transitive: false,
+            commits: vec!["feat: update".into()],
+        }])),
+    });
+    assert!(state.status.contains("u Review selected") && state.status.contains("U Review all"));
+
+    let preview_effects = state.handle_key("u", None);
+    let [Effect::StartQuery(preview_job, JobRequest::PreviewUpdate { ids })] = preview_effects.as_slice() else {
+        panic!("missing preview query");
+    };
+    assert_eq!(ids, &["alpha", "beta"]);
+    let cancel_effects = state.handle_key("c", None);
+    assert_eq!(cancel_effects, vec![Effect::CancelQuery(*preview_job)]);
 }
 
 #[test]

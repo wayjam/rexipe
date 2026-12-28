@@ -3,7 +3,7 @@ use super::paths::{
     RuntimePaths,
 };
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
-use super::update::{update, UpdateReport};
+use super::update::{update, ExactTarget, UpdateReport, UpdateSelection};
 use crate::config_edit::set_plugin_target_in_toml;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
@@ -271,13 +271,13 @@ pub fn apply_version(
 
     GenerationBackup::run(|backup| {
         backup.replace(plan.declaration.clone(), Some(&updated), None)?;
-        update(
-            paths,
-            Some(plan.id.as_str()),
-            no_reload,
-            backup,
-            sink,
-            Some(plan.new_head.as_str()),
-        )
+        let targets = std::collections::BTreeMap::from([(
+            plugin,
+            ExactTarget {
+                rev: plan.new_head.clone(),
+                resolved_version: plan.resolved_version.clone(),
+            },
+        )]);
+        update(paths, UpdateSelection::Exact(&targets), no_reload, backup, sink)
     })
 }

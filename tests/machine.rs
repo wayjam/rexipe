@@ -37,6 +37,134 @@ fn events(dir: &Path, args: &[&str], status: i32) -> Vec<Value> {
     records
 }
 
+#[test]
+fn reviewed_update_validates_the_whole_selection_before_checkout() {
+    use rexipe::git::GitRunner;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let repo = root.join("upstream");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let commit = |message: &str| {
+        fs::write(repo.join("init.lua"), format!("return {{name='{message}'}}\n")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", message]);
+        GitRunner::rev_parse_head(&repo).unwrap()
+    };
+    git(&["init", "-b", "main"]);
+    let base = commit("initial");
+    git(&["branch", "other"]);
+    git(&["tag", "other"]);
+    git(&["branch", "v1.0.0"]);
+    git(&["tag", "v1.0.0"]);
+    let config = root.join("plugins.toml");
+    let lock = root.join("plugins.lock");
+    let source = format!("source='git:{}'", repo.display());
+    let cfg = format!("schema=1\n[plugins.a]\n{source}\nbranch='main'\n[plugins.b]\n{source}\nbranch='other'\n[plugins.c]\n{source}\npin=true\n[plugins.d]\n{source}\nversion='^1.0'\n");
+    fs::write(&config, &cfg).unwrap();
+    events(root, &["sync", "--no-reload"], 0);
+    let head = |id: &str| GitRunner::rev_parse_head(&root.join("data/store").join(id)).unwrap();
+    let snapshot = || (
+        fs::read(&config).unwrap(), fs::read(&lock).unwrap(),
+        fs::read(root.join("data/manifest.lua")).unwrap(), head("a"), head("b"), head("c"), head("d"),
+    );
+    let before = snapshot();
+    let _ = commit("change a");
+    git(&["switch", "v1.0.0"]);
+    let _branch_v1 = commit("branch same name as tag");
+    git(&["switch", "main"]);
+    let tag_v1_1 = commit("release 1.1");
+    git(&["tag", "v1.1.0"]);
+    git(&["branch", "v1.1.0", &base]);
+    let a = commit("change a after tag");
+    git(&["switch", "other"]);
+    let b = commit("change b");
+    events(root, &["outdated"], 0);
+    let preview = |ids: &[&str]| {
+        let mut args = vec!["update-preview"];
+        args.extend_from_slice(ids);
+        events(root, &args, 0).pop().unwrap()["result"].take()
+    };
+    let apply = |plan: &Value, status| {
+        let mut args = vec!["update-apply", "--no-reload", "--expect-plan", plan["plan_hash"].as_str().unwrap()];
+        args.extend(plan["ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()));
+        events(root, &args, status)
+    };
+    let stale = preview(&["a", "b"]);
+    assert_eq!(stale["entries"][1]["new_head"], b);
+    assert_eq!(stale["entries"][1]["target"], "branch:other");
+    assert!(stale["entries"][0]["commits"][0].as_str().unwrap().contains("change a"));
+    assert!(!stale["entries"][0]["stat"].as_str().unwrap().is_empty());
+    assert_eq!(snapshot(), before);
+    let latest_b = commit("moved b");
+    let rejected = apply(&stale, 3);
+    assert_eq!(rejected.last().unwrap()["error"]["code"], "drift");
+    assert!(rejected.iter().all(|e| e["stage"] != "checkout"));
+    assert_eq!(snapshot(), before);
+    let all = preview(&[]);
+    assert_eq!(all["skipped"]["c"], "pinned");
+    fs::write(&config, cfg.replace("pin=true", "pin=false")).unwrap();
+    assert!(apply(&all, 3).iter().all(|e| e["stage"] != "checkout"));
+    fs::write(&config, &cfg).unwrap();
+    let fresh = preview(&["a", "b", "d"]);
+    assert_eq!(fresh["entries"][2]["new_head"], tag_v1_1);
+    assert_eq!(fresh["entries"][2]["resolved_version"], "1.1.0");
+    let applied = apply(&fresh, 0);
+    for id in ["a", "b", "d"] {
+        assert_eq!(applied.iter().filter(|e| e["event"] == "stage_start" && e["stage"] == "fetch" && e["id"] == id).count(), 1);
+    }
+    assert_eq!(head("a"), a);
+    assert_eq!(head("b"), latest_b);
+    assert_eq!(head("c"), base);
+    assert_eq!(head("d"), tag_v1_1);
+    assert_eq!(fs::read_to_string(&config).unwrap(), cfg);
+    let locked = rexipe::commands::load_lockfile(&lock).unwrap().unwrap();
+    assert_eq!(locked.plugin[0].rev, a);
+    assert_eq!(locked.plugin[1].rev, latest_b);
+    assert_eq!(locked.plugin[1].resolved_version, "other");
+    assert_eq!(locked.plugin[3].rev, tag_v1_1);
+    assert_eq!(locked.plugin[3].resolved_version, "1.1.0");
+    let empty = preview(&[]);
+    assert!(empty["entries"].as_array().unwrap().is_empty());
+    apply(&empty, 3);
+    git(&["branch", "-f", "main", &base]);
+    let rewind = preview(&["a"]);
+    assert_eq!(rewind["entries"][0]["non_fast_forward"], true);
+    let sibling = root.join("data/store/b");
+    GitRunner::checkout(&sibling, &base).unwrap();
+    let drifted = snapshot();
+    assert!(apply(&rewind, 3).iter().all(|e| e["stage"] != "checkout"));
+    assert_eq!(snapshot(), drifted);
+    GitRunner::checkout(&sibling, &latest_b).unwrap();
+    apply(&rewind, 0);
+    assert_eq!(head("a"), base);
+    assert_eq!(head("b"), latest_b);
+
+    fs::write(repo.join("rex-plugin.toml"), format!("schema=1\nname='b'\n[lua]\nentry='init.lua'\npaths=['.']\n[dependencies.new]\n{source}\n")).unwrap();
+    commit("introduce dependency");
+    let dependency = preview(&["b"]);
+    let before = snapshot();
+    let rejected = apply(&dependency, 3);
+    assert!(rejected.last().unwrap()["error"]["message"].as_str().unwrap().contains("dependency 'new'"));
+    assert_eq!(snapshot(), before);
+    assert!(!root.join("data/store/new").exists());
+    assert!(!rejected.iter().any(|e| e["stage"] == "clone"));
+    let mut permissions = fs::metadata(&lock).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&lock, permissions).unwrap();
+    let readonly = events(root, &["update-preview", "b"], 3);
+    assert_eq!(readonly.last().unwrap()["error"]["code"], "config");
+    assert!(!readonly.iter().any(|e| e["stage"] == "fetch"));
+}
+
 #[cfg(unix)]
 #[test]
 fn rexume_checkout_and_daemon_have_independent_states() {
