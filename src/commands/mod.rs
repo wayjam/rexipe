@@ -1,5 +1,6 @@
 mod build;
 mod daemon;
+mod history;
 mod inspect;
 mod mutate;
 mod paths;
@@ -14,6 +15,10 @@ pub use build::{
     BuildPlanItem, BuildReport,
 };
 pub use daemon::{DaemonOwner, DaemonState, DaemonStatus};
+pub use history::{
+    apply_restore, apply_restore_by_id, cmd_history, preview_restore, HistoryReport,
+    HistoryWarning, RestoreDeclarationPlan, RestorePlan, RestoreReport,
+};
 pub use inspect::{cmd_clean, cmd_doctor, cmd_list, CleanReport, DoctorReport, PluginListItem};
 pub use mutate::{
     cmd_add, cmd_add_with_options, cmd_init, cmd_remove, cmd_remove_many, cmd_set_plugin_flag,
@@ -27,7 +32,7 @@ pub use service::{
 pub use sync::{cmd_sync, cmd_sync_with_options, cmd_sync_with_sink, SyncPlanItem, SyncReport};
 pub use transaction::{cmd_rollback, PreviousGenerationMeta, RollbackReport};
 pub use update::{
-    cmd_outdated, cmd_outdated_with_sink, cmd_update, cmd_update_with_sink, OutdatedEntry,
-    UpdateEntry, UpdateReport,
+    cmd_outdated, cmd_outdated_with_sink, cmd_update, cmd_update_with_sink, ExactTarget,
+    OutdatedEntry, UpdateEntry, UpdateReport, UpdateSelection,
 };
 pub use version::{apply_version, preview_version, VersionPlan};

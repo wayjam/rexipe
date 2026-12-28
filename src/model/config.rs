@@ -71,6 +71,13 @@ pub enum DevOverride {
     Path(PathBuf),
 }
 
+pub const DEFAULT_HISTORY_LIMIT: usize = 200;
+pub const MAX_HISTORY_LIMIT: usize = 5000;
+
+fn default_history_limit() -> usize {
+    DEFAULT_HISTORY_LIMIT
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub data_dir: Option<PathBuf>,
@@ -82,6 +89,8 @@ pub struct Settings {
     pub ui_actions: bool,
     #[serde(default)]
     pub strict: bool,
+    #[serde(default = "default_history_limit")]
+    pub history_limit: usize,
 }
 
 impl Default for Settings {
@@ -93,6 +102,7 @@ impl Default for Settings {
             auto_reload: true,
             ui_actions: true,
             strict: false,
+            history_limit: DEFAULT_HISTORY_LIMIT,
         }
     }
 }
@@ -206,6 +216,12 @@ impl UserConfig {
             return Err(format!(
                 "unsupported plugins.toml schema version {}, expected {}",
                 cfg.schema, CONFIG_SCHEMA_VERSION
+            ));
+        }
+        if cfg.settings.history_limit == 0 || cfg.settings.history_limit > MAX_HISTORY_LIMIT {
+            return Err(format!(
+                "settings.history_limit must be between 1 and {MAX_HISTORY_LIMIT}, got {}",
+                cfg.settings.history_limit
             ));
         }
         for (id, spec) in &cfg.plugins {

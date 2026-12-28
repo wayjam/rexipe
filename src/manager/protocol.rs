@@ -153,7 +153,7 @@ fn input_effects(
         }
         ClientMsg::Call { method, args } => {
             let valid = match method.as_str() {
-                "refresh" | "outdated" | "doctor" | "services" => {
+                "refresh" | "outdated" | "doctor" | "services" | "history" => {
                     args.is_null() || args.as_object().is_some_and(|a| a.is_empty())
                 }
                 "select" | "filter" => {

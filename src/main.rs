@@ -3,11 +3,12 @@ mod output;
 use clap::{Parser, Subcommand};
 use output::Output;
 use rexipe::commands::{
-    apply_version, cmd_add_with_options, cmd_build_plan, cmd_build_with_sink, cmd_clean,
-    cmd_doctor, cmd_init, cmd_list, cmd_outdated_with_sink, cmd_remove_many, cmd_rollback,
-    cmd_service_disable, cmd_service_enable, cmd_service_run, cmd_service_status,
-    cmd_set_plugin_flag, cmd_sync, cmd_sync_with_sink, cmd_update_with_sink, load_user_config,
-    preview_version, BuildOptions, InitLuaStatus, PluginBoolField, RuntimePaths, VersionPlan,
+    apply_restore, apply_version, cmd_add_with_options, cmd_build_plan, cmd_build_with_sink,
+    cmd_clean, cmd_doctor, cmd_history, cmd_init, cmd_list, cmd_outdated_with_sink,
+    cmd_remove_many, cmd_rollback, cmd_service_disable, cmd_service_enable, cmd_service_run,
+    cmd_service_status, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_sink, cmd_update_with_sink,
+    load_user_config, preview_restore, preview_version, BuildOptions, InitLuaStatus,
+    PluginBoolField, RestorePlan, RuntimePaths, VersionPlan,
 };
 use rexipe::error::RexipeError;
 use std::io::IsTerminal;
@@ -147,6 +148,25 @@ enum Commands {
         dry_run: bool,
         #[arg(long, conflicts_with_all = ["dry_run", "lock"])]
         expect_dir: Vec<PathBuf>,
+    },
+    History {
+        /// Filter entries to those affecting a specific plugin id.
+        id: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    #[command(hide = true)]
+    RestorePreview {
+        #[arg(long)]
+        entry: u64,
+        id: String,
+    },
+    #[command(hide = true)]
+    RestoreApply {
+        #[arg(long)]
+        plan: String,
+        #[arg(long)]
+        no_reload: bool,
     },
     Rollback {
         #[arg(long)]
@@ -553,6 +573,79 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
                     report.pruned_lock_entries.len(),
                     report.dry_run
                 );
+            }
+        }
+        Commands::History { id, limit } => {
+            let report = cmd_history(&paths, id.as_deref(), limit)?;
+            if output.human(&report) {
+                if let Some(warning) = &report.warning {
+                    eprintln!("warning: {}", warning.message);
+                }
+                if report.entries.is_empty() {
+                    println!("no committed history entries");
+                }
+                for entry in &report.entries {
+                    println!(
+                        "#{} {} [{}] ({} change(s))",
+                        entry.id,
+                        entry.operation.as_str(),
+                        entry.outcome.as_str(),
+                        entry.changes.len()
+                    );
+                    for change in &entry.changes {
+                        let old_rev = change.old_rev().map(short_rev).unwrap_or("none");
+                        let new_rev = change.new_rev().map(short_rev).unwrap_or("removed");
+                        println!("  {}\t{} -> {}", change.id, old_rev, new_rev);
+                    }
+                }
+            }
+        }
+        Commands::RestorePreview { entry, id } => {
+            let plan = preview_restore(&paths, entry, &id)?;
+            if output.human(&plan) {
+                println!(
+                    "restore {} from #{}: {} -> {} ({})",
+                    plan.plugin_id,
+                    plan.history_id,
+                    short_rev(&plan.current_rev),
+                    short_rev(&plan.target_rev),
+                    plan.target_version
+                );
+                if let Some(edit) = &plan.declaration_edit {
+                    println!(
+                        "  declaration {}: {} -> {}",
+                        edit.declaration.display(),
+                        edit.from,
+                        edit.to
+                    );
+                }
+                if plan.needs_build {
+                    println!("  needs build after restore");
+                }
+            }
+        }
+        Commands::RestoreApply { plan, no_reload } => {
+            let parsed: RestorePlan = serde_json::from_str(&plan)
+                .map_err(|err| RexipeError::Config(format!("invalid restore plan: {err}")))?;
+            let report = apply_restore(&paths, &parsed, no_reload, output)?;
+            if output.human(&report) {
+                println!(
+                    "restored {} from #{}: {} -> {} ({})",
+                    report.plugin_id,
+                    report.history_id,
+                    short_rev(&report.old_rev),
+                    short_rev(&report.new_rev),
+                    report.resolved_version
+                );
+                if let Some(decl) = &report.declaration_edited {
+                    println!("  declaration restored: {}", decl.display());
+                }
+                if report.needs_build {
+                    println!(
+                        "  needs build: run `rexipe build {} --yes`",
+                        report.plugin_id
+                    );
+                }
             }
         }
         Commands::Rollback { no_reload } => {

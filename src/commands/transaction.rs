@@ -6,12 +6,14 @@ use crate::adapter::AdapterRegistry;
 use crate::config_edit::TargetDeclarationUndo;
 use crate::deps::sort_resolved_plugins;
 use crate::error::{RexipeError, RollbackOutcome, RollbackStatus, RolledBackError};
-use crate::fs_util::{write_file_atomic, ProcessLock};
+use crate::fs_util::ProcessLock;
 use crate::git::GitRunner;
 use crate::manifest_gen::{render_generation, ManifestRuntimeMeta};
 use crate::model::config::{
     AdapterPreference, PluginFragment, TargetOs, UserConfig, UserPluginSpec,
 };
+use super::history::record_history_in_backup;
+use crate::model::history::HistoryOperation;
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
 use crate::model::source::{PluginId, VersionSpec};
@@ -26,13 +28,24 @@ const LOADER_LUA: &str = include_str!("../../lua/loader.lua");
 const UI_LUA: &str = include_str!("../../lua/ui.lua");
 const MANAGER_LUA: &str = include_str!("../../lua/rexipe_manager.lua");
 
-fn restore_file(path: &Path, text: Option<&str>) -> Result<(), RexipeError> {
-    if let Some(text) = text {
-        return write_file_atomic(path, text);
+fn restore_file_bytes(path: &Path, bytes: Option<&[u8]>) -> Result<(), RexipeError> {
+    if let Some(bytes) = bytes {
+        return crate::fs_util::write_bytes_atomic(path, bytes);
     }
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RexipeError::Io {
+            path: path.into(),
+            source,
+        }),
+    }
+}
+
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, RexipeError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(RexipeError::Io {
             path: path.into(),
             source,
@@ -80,9 +93,11 @@ impl PreviousGenerationMeta {
 
 #[derive(Default)]
 pub(super) struct GenerationBackup {
-    files: Vec<(PathBuf, Option<String>)>,
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
     checkouts: Vec<(PathBuf, String)>,
     target_edits: Vec<TargetDeclarationUndo>,
+    history_context: Option<(HistoryOperation, Option<String>)>,
+    history_entry_id: Option<u64>,
 }
 
 impl GenerationBackup {
@@ -106,19 +121,40 @@ impl GenerationBackup {
         self.target_edits.push(undo);
     }
 
+    pub(super) fn set_history_context(
+        &mut self,
+        operation: HistoryOperation,
+        detail: Option<String>,
+    ) {
+        self.history_context = Some((operation, detail));
+    }
+
+    pub(super) fn history_entry_id(&self) -> Option<u64> {
+        self.history_entry_id
+    }
+
     pub(super) fn replace(
         &mut self,
         path: PathBuf,
         text: Option<&str>,
         previous: Option<PathBuf>,
     ) -> Result<(), RexipeError> {
-        let old = read_optional(&path)?;
+        self.replace_bytes(path, text.map(str::as_bytes), previous)
+    }
+
+    pub(super) fn replace_bytes(
+        &mut self,
+        path: PathBuf,
+        bytes: Option<&[u8]>,
+        previous: Option<PathBuf>,
+    ) -> Result<(), RexipeError> {
+        let old = read_optional_bytes(&path)?;
         let snapshot = previous.is_some();
         if let Some(previous) = previous {
-            self.replace(previous, old.as_deref(), None)?;
+            self.replace_bytes(previous, old.as_deref(), None)?;
         }
-        if old.as_deref() != text || snapshot {
-            restore_file(&path, text)?;
+        if old.as_deref() != bytes || snapshot {
+            restore_file_bytes(&path, bytes)?;
             self.files.push((path, old));
         }
         Ok(())
@@ -130,7 +166,7 @@ impl GenerationBackup {
         let mut checkouts_restored = Vec::new();
 
         for (path, old) in self.files.into_iter().rev() {
-            match restore_file(&path, old.as_deref()) {
+            match restore_file_bytes(&path, old.as_deref()) {
                 Ok(()) => files_restored.push(path),
                 Err(e) => errors.push(format!("{}: {e}", path.display())),
             }
@@ -173,6 +209,7 @@ impl GenerationBackup {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_generation_and_reload(
     backup: &mut GenerationBackup,
     paths: &RuntimePaths,
@@ -181,6 +218,8 @@ pub(super) fn commit_generation_and_reload(
     skipped_ids: &BTreeSet<PluginId>,
     new_lock_text: Option<&str>,
     no_reload: bool,
+    history_op: HistoryOperation,
+    history_detail: Option<String>,
 ) -> Result<bool, RexipeError> {
     let sorted = sort_resolved_plugins(resolved_plugins, skipped_ids)?;
     let mut names = BTreeSet::new();
@@ -213,6 +252,18 @@ pub(super) fn commit_generation_and_reload(
         strict: cfg.settings.strict,
     };
     let manifest_lua = render_generation(&sorted, Some(&meta), skipped_ids);
+    let old_lock_raw = read_optional(&paths.lockfile_path)?;
+    let old_lock = old_lock_raw
+        .as_deref()
+        .map(Lockfile::parse_toml)
+        .transpose()
+        .map_err(RexipeError::Drift)?
+        .unwrap_or_default();
+    let new_lock = match new_lock_text {
+        Some(text) => Lockfile::parse_toml(text).map_err(RexipeError::Runtime)?,
+        None => old_lock.clone(),
+    };
+
     let previous_lock = paths.previous_lockfile_path();
     if let Some(text) = new_lock_text {
         if is_config_readonly(&paths.lockfile_path) {
@@ -223,8 +274,7 @@ pub(super) fn commit_generation_and_reload(
         }
         backup.replace(paths.lockfile_path.clone(), Some(text), Some(previous_lock))?;
     } else {
-        let current_lock = read_optional(&paths.lockfile_path)?;
-        backup.replace(previous_lock, current_lock.as_deref(), None)?;
+        backup.replace(previous_lock, old_lock_raw.as_deref(), None)?;
     }
     backup.replace(
         paths.manifest_path(),
@@ -251,6 +301,23 @@ pub(super) fn commit_generation_and_reload(
         paths.data_dir.join("rexipe_manager.lua"),
         Some(MANAGER_LUA),
         None,
+    )?;
+    let will_reload = !no_reload && cfg.settings.auto_reload && find_rex_binary().is_some();
+    let target_edits = backup.target_edits.clone();
+    let (effective_op, effective_detail) = backup
+        .history_context
+        .clone()
+        .unwrap_or((history_op, history_detail));
+    backup.history_entry_id = record_history_in_backup(
+        backup,
+        paths,
+        cfg.settings.history_limit,
+        effective_op,
+        &old_lock,
+        &new_lock,
+        &target_edits,
+        will_reload,
+        effective_detail,
     )?;
     if !no_reload && cfg.settings.auto_reload {
         reload_rex_if_present()
@@ -347,18 +414,31 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
         .map(PreviousGenerationMeta::parse_toml)
         .transpose()
         .map_err(RexipeError::Drift)?;
-    let auto_reload = !no_reload && load_user_config(&paths.config_path)?.settings.auto_reload;
+    let cfg = load_user_config(&paths.config_path)?;
+    let auto_reload = !no_reload && cfg.settings.auto_reload;
     let declaration_writes = match &prev_meta {
         Some(meta) => prepare_declaration_restores(&paths.config_path, &meta.target_edits)?,
         None => Vec::new(),
     };
-    let restore_lock = prev_lock.is_some() && read_optional(&paths.lockfile_path)? != prev_lock;
+    let current_lock_raw = read_optional(&paths.lockfile_path)?;
+    let current_lock = current_lock_raw
+        .as_deref()
+        .map(Lockfile::parse_toml)
+        .transpose()
+        .map_err(RexipeError::Drift)?
+        .unwrap_or_default();
+    let restore_lock = prev_lock.is_some() && current_lock_raw != prev_lock;
     if restore_lock && is_config_readonly(&paths.lockfile_path) {
         return Err(RexipeError::Config(format!(
             "{} is read-only or a symlink",
             paths.lockfile_path.display()
         )));
     }
+    let new_lock = if restore_lock {
+        lock.clone().unwrap_or_default()
+    } else {
+        current_lock.clone()
+    };
     let mut checkout_targets = Vec::new();
     if let Some(lock) = lock {
         for entry in lock.plugin {
@@ -372,6 +452,21 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
             checkout_targets.push((entry.id.to_string(), repo, entry.rev));
         }
     }
+    let rollback_target_edits: Vec<TargetDeclarationUndo> = prev_meta
+        .as_ref()
+        .map(|meta| {
+            meta.target_edits
+                .iter()
+                .map(|undo| TargetDeclarationUndo {
+                    id: undo.id.clone(),
+                    declaration: undo.declaration.clone(),
+                    source: undo.source.clone(),
+                    before: undo.expected_after.clone(),
+                    expected_after: undo.before.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     GenerationBackup::run(|backup| {
         let mut declarations_restored = Vec::new();
         for (path, updated) in declaration_writes {
@@ -393,6 +488,18 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
         if prev_meta.is_some() {
             backup.replace(prev_meta_path.clone(), None, None)?;
         }
+        let will_reload = auto_reload && find_rex_binary().is_some();
+        backup.history_entry_id = record_history_in_backup(
+            backup,
+            paths,
+            cfg.settings.history_limit,
+            HistoryOperation::Rollback,
+            &current_lock,
+            &new_lock,
+            &rollback_target_edits,
+            will_reload,
+            Some("rollback to previous generation".into()),
+        )?;
         let reloaded = auto_reload && reload_rex_if_present()?;
         Ok(RollbackReport {
             manifest_restored: true,

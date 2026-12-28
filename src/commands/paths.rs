@@ -100,6 +100,10 @@ impl RuntimePaths {
     pub fn previous_rollback_path(&self) -> PathBuf {
         self.previous_dir().join("rollback.toml")
     }
+
+    pub fn history_path(&self) -> PathBuf {
+        self.data_dir.join("history.json")
+    }
 }
 
 fn default_config_path() -> PathBuf {

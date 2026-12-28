@@ -1,11 +1,13 @@
 use crate::commands::{
-    BuildPlan, BuildReport, CleanReport, DaemonOwner, DaemonState, DoctorReport, OutdatedEntry,
-    PluginListItem, RollbackReport, ServiceStatusItem, SyncReport, UpdateReport, VersionPlan,
+    BuildPlan, BuildReport, CleanReport, DaemonOwner, DaemonState, DoctorReport, HistoryReport,
+    OutdatedEntry, PluginListItem, RestorePlan, RestoreReport, RollbackReport, ServiceStatusItem,
+    SyncReport, UpdateReport, VersionPlan,
 };
 use crate::manager::view::{
     display_width, pad_cells, parse_ansi_spans, truncate_cells, wrap_spans, wrap_text, EmptyState,
     KeyHint, KvItem, LogLine, Node, SplitFocus, StyledSpan, TableRow, Tone,
 };
+use crate::model::history::{HistoryEntry, HistoryOutcome, HistoryPluginChange};
 use crate::progress::ProgressEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -33,6 +35,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("E", "Enable service"),
     ("D", "Disable service"),
     ("C", "Review cleanup"),
+    ("H", "History"),
     ("R", "Rollback"),
     ("r", "Refresh"),
     ("l", "Activity"),
@@ -128,6 +131,14 @@ pub enum JobRequest {
         force: bool,
     },
     CleanDryRun,
+    History,
+    PreviewRestore {
+        history_id: u64,
+        plugin_id: String,
+    },
+    ApplyRestore {
+        plan: Box<RestorePlan>,
+    },
     Sync {
         locked: bool,
     },
@@ -180,7 +191,9 @@ impl JobRequest {
                 | Self::Services
                 | Self::BuildPlan { .. }
                 | Self::CleanDryRun
+                | Self::History
                 | Self::PreviewVersion { .. }
+                | Self::PreviewRestore { .. }
         )
     }
 
@@ -192,6 +205,14 @@ impl JobRequest {
             Self::Services => "services".into(),
             Self::BuildPlan { .. } => "build plan".into(),
             Self::CleanDryRun => "clean plan".into(),
+            Self::History => "history".into(),
+            Self::PreviewRestore {
+                history_id,
+                plugin_id,
+            } => format!("restore preview {plugin_id} (#{history_id})"),
+            Self::ApplyRestore { plan } => {
+                format!("restore {} (#{})", plan.plugin_id, plan.history_id)
+            }
             Self::Sync { .. } => "sync".into(),
             Self::Update {
                 target_id: Some(id),
@@ -242,6 +263,17 @@ impl JobRequest {
                 target_id: None, ..
             } => "rexipe build --plan".into(),
             Self::CleanDryRun => "rexipe clean --dry-run".into(),
+            Self::History => "rexipe history".into(),
+            Self::PreviewRestore {
+                history_id,
+                plugin_id,
+            } => format!("rexipe restore-preview --entry {history_id} {plugin_id}"),
+            Self::ApplyRestore { plan } => {
+                format!(
+                    "rexipe restore-apply --plan <{}#{}>",
+                    plan.plugin_id, plan.history_id
+                )
+            }
             Self::Sync { locked: true } => "rexipe sync --locked".into(),
             Self::Sync { locked: false } => "rexipe sync".into(),
             Self::Update {
@@ -290,7 +322,10 @@ pub enum JobOutcome {
     Services(Vec<ServiceStatusItem>),
     BuildPlan(BuildPlan),
     CleanDryRun(CleanReport),
+    History(HistoryReport),
     VersionPreview(Box<VersionPlan>),
+    RestorePreview(Box<RestorePlan>),
+    Restored(RestoreReport),
     Sync(SyncReport),
     Update(UpdateReport),
     Build(BuildReport),
@@ -436,6 +471,14 @@ pub enum ViewMode {
     Services {
         scroll: usize,
     },
+    History {
+        selected: usize,
+        details_scroll: Option<usize>,
+    },
+    HistoryDetails {
+        selected: usize,
+        scroll: usize,
+    },
     Prompt(PromptState),
     Confirm(ConfirmState),
 }
@@ -576,6 +619,7 @@ pub struct ManagerState {
     pub outdated: BTreeMap<String, OutdatedEntry>,
     pub doctor: Option<DoctorReport>,
     pub services: Vec<ServiceStatusItem>,
+    pub history: Option<HistoryReport>,
     pub filter: FilterKind,
     pub query: String,
     pub selected_id: Option<String>,
@@ -601,6 +645,7 @@ impl ManagerState {
             outdated: BTreeMap::new(),
             doctor: None,
             services: Vec::new(),
+            history: None,
             filter: FilterKind::All,
             query: String::new(),
             selected_id: None,
@@ -804,6 +849,7 @@ impl ManagerState {
             "outdated" => self.start_query(JobRequest::Outdated),
             "doctor" => self.start_query(JobRequest::Doctor),
             "services" => self.start_query(JobRequest::Services),
+            "history" => self.start_query(JobRequest::History),
             "select" => {
                 if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
                     self.selected_id = Some(id.to_string());
@@ -831,6 +877,7 @@ impl ManagerState {
             return Vec::new();
         }
         let steps = delta.unsigned_abs() as usize;
+        let history_len = self.history_row_count();
         let scroll_limit = match &self.mode {
             ViewMode::List if self.details_scroll.is_some() => {
                 let width = self
@@ -843,6 +890,19 @@ impl ManagerState {
             ViewMode::Help { .. } => Some(self.render_help(0)),
             ViewMode::Doctor { .. } => Some(self.render_doctor(0)),
             ViewMode::Services { .. } => Some(self.render_services(0)),
+            ViewMode::History {
+                selected,
+                details_scroll: Some(_),
+            } => {
+                let width = self
+                    .viewport
+                    .width
+                    .saturating_sub(self.viewport.width / 2 + 1);
+                Some(self.render_history_details(*selected, 0, width))
+            }
+            ViewMode::HistoryDetails { selected, .. } => {
+                Some(self.render_history_details(*selected, 0, self.viewport.width))
+            }
             _ => None,
         }
         .and_then(|node| match node {
@@ -879,11 +939,31 @@ impl ManagerState {
             ViewMode::Details { scroll }
             | ViewMode::Help { scroll }
             | ViewMode::Doctor { scroll }
-            | ViewMode::Services { scroll } => {
+            | ViewMode::Services { scroll }
+            | ViewMode::HistoryDetails { scroll, .. } => {
                 *scroll = scroll
                     .saturating_add_signed(delta as isize)
                     .min(scroll_limit);
                 self.dirty = true;
+                Vec::new()
+            }
+            ViewMode::History {
+                details_scroll: Some(scroll),
+                ..
+            } => {
+                *scroll = scroll
+                    .saturating_add_signed(delta as isize)
+                    .min(scroll_limit);
+                self.dirty = true;
+                Vec::new()
+            }
+            ViewMode::History { selected, .. } => {
+                if history_len > 0 {
+                    *selected = selected
+                        .saturating_add_signed(delta as isize)
+                        .min(history_len - 1);
+                    self.dirty = true;
+                }
                 Vec::new()
             }
             ViewMode::Actions { selected, .. } => {
@@ -902,14 +982,27 @@ impl ManagerState {
     }
 
     pub fn handle_click_row(&mut self, id: &str) -> Vec<Effect> {
-        if !matches!(self.mode, ViewMode::List) {
-            return Vec::new();
-        }
-        if self.visible_plugins().iter().any(|item| item.id == id) {
-            self.selected_id = Some(id.into());
-            self.details_scroll = None;
-            self.dirty = true;
-            return vec![Effect::PersistState(self.persisted_state())];
+        let history_idx = self.history_row_index_by_id(id);
+        match &mut self.mode {
+            ViewMode::List => {
+                if self.visible_plugins().iter().any(|item| item.id == id) {
+                    self.selected_id = Some(id.into());
+                    self.details_scroll = None;
+                    self.dirty = true;
+                    return vec![Effect::PersistState(self.persisted_state())];
+                }
+            }
+            ViewMode::History {
+                selected,
+                details_scroll,
+            } => {
+                if let Some(idx) = history_idx {
+                    *selected = idx;
+                    *details_scroll = None;
+                    self.dirty = true;
+                }
+            }
+            _ => {}
         }
         Vec::new()
     }
@@ -927,6 +1020,9 @@ impl ManagerState {
             ViewMode::Log => self.handle_log_key(&normalized),
             ViewMode::Actions { selected, details } => {
                 self.handle_action_menu(&normalized, *selected, *details)
+            }
+            ViewMode::History { .. } | ViewMode::HistoryDetails { .. } => {
+                self.handle_history_key(&normalized)
             }
             ViewMode::Details { .. }
             | ViewMode::Help { .. }
@@ -1141,6 +1237,171 @@ impl ManagerState {
         }
     }
 
+    fn history_rows(&self) -> Vec<(&HistoryEntry, &HistoryPluginChange)> {
+        let Some(report) = &self.history else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in &report.entries {
+            for change in &entry.changes {
+                out.push((entry, change));
+            }
+        }
+        out
+    }
+
+    fn history_row_count(&self) -> usize {
+        self.history_rows().len()
+    }
+
+    fn history_row_index_by_id(&self, row_id: &str) -> Option<usize> {
+        self.history_rows()
+            .into_iter()
+            .position(|(entry, change)| format!("{}:{}", entry.id, change.id) == row_id)
+    }
+
+    fn selected_history_change(&self, selected: usize) -> Option<(&HistoryEntry, &HistoryPluginChange)> {
+        self.history_rows().into_iter().nth(selected)
+    }
+
+    fn handle_history_key(&mut self, key: &str) -> Vec<Effect> {
+        match self.mode.clone() {
+            ViewMode::HistoryDetails { selected, .. } => match key {
+                "esc" => {
+                    self.mode = ViewMode::History {
+                        selected,
+                        details_scroll: None,
+                    };
+                    self.dirty = true;
+                    Vec::new()
+                }
+                "j" | "down" => self.handle_scroll(1),
+                "k" | "up" => self.handle_scroll(-1),
+                "pgdn" | "ctrl+d" => self.handle_scroll(self.viewport.body_height() as i32),
+                "pgup" | "ctrl+u" => self.handle_scroll(-(self.viewport.body_height() as i32)),
+                "g" | "home" => {
+                    self.mode = ViewMode::HistoryDetails {
+                        selected,
+                        scroll: 0,
+                    };
+                    self.dirty = true;
+                    Vec::new()
+                }
+                "R" => self.request_history_restore(selected),
+                "r" => self.start_query(JobRequest::History),
+                "c" => self.cancel_active_query(),
+                _ => Vec::new(),
+            },
+            ViewMode::History {
+                selected,
+                details_scroll,
+            } => match key {
+                "esc" if details_scroll.is_some() => {
+                    self.mode = ViewMode::History {
+                        selected,
+                        details_scroll: None,
+                    };
+                    self.dirty = true;
+                    Vec::new()
+                }
+                "esc" => {
+                    self.mode = ViewMode::List;
+                    self.dirty = true;
+                    Vec::new()
+                }
+                "tab" if self.viewport.is_wide() && self.history_row_count() > 0 => {
+                    self.mode = ViewMode::History {
+                        selected,
+                        details_scroll: if details_scroll.is_some() {
+                            None
+                        } else {
+                            Some(0)
+                        },
+                    };
+                    self.dirty = true;
+                    Vec::new()
+                }
+                "j" | "down" => self.handle_scroll(1),
+                "k" | "up" => self.handle_scroll(-1),
+                "pgdn" | "ctrl+d" => self.handle_scroll(self.viewport.body_height() as i32),
+                "pgup" | "ctrl+u" => self.handle_scroll(-(self.viewport.body_height() as i32)),
+                "g" | "home" => {
+                    if details_scroll.is_some() {
+                        self.handle_scroll(i32::MIN)
+                    } else {
+                        self.mode = ViewMode::History {
+                            selected: 0,
+                            details_scroll: None,
+                        };
+                        self.dirty = true;
+                        Vec::new()
+                    }
+                }
+                "G" | "end" => {
+                    if details_scroll.is_some() {
+                        self.handle_scroll(i32::MAX)
+                    } else {
+                        let last = self.history_row_count().saturating_sub(1);
+                        self.mode = ViewMode::History {
+                            selected: last,
+                            details_scroll: None,
+                        };
+                        self.dirty = true;
+                        Vec::new()
+                    }
+                }
+                "enter" => {
+                    if self.selected_history_change(selected).is_some() {
+                        self.mode = ViewMode::HistoryDetails {
+                            selected,
+                            scroll: 0,
+                        };
+                        self.dirty = true;
+                    }
+                    Vec::new()
+                }
+                "R" => self.request_history_restore(selected),
+                "r" => self.start_query(JobRequest::History),
+                "c" => self.cancel_active_query(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    fn request_history_restore(&mut self, selected: usize) -> Vec<Effect> {
+        if self.write_job.is_some() {
+            self.status = "Write in progress".into();
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        }
+        if self.lockfile_readonly {
+            self.status = "Read-only lockfile".into();
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        }
+        let Some((entry, change)) = self.selected_history_change(selected) else {
+            self.status = "No history item selected".into();
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        };
+        if change.old_lock.is_none() {
+            self.status = "No previous revision to restore for initial install".into();
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        }
+        let history_id = entry.id;
+        let plugin_id = change.id.to_string();
+        self.start_query(JobRequest::PreviewRestore {
+            history_id,
+            plugin_id,
+        })
+    }
+
     fn handle_overlay_key(&mut self, key: &str) -> Vec<Effect> {
         match key {
             "esc" => {
@@ -1175,7 +1436,7 @@ impl ManagerState {
             "c" => self.cancel_active_query(),
             "?" if matches!(self.mode, ViewMode::Details { .. }) => self.open_actions(),
             _ if matches!(self.mode, ViewMode::Details { .. })
-                || matches!(key, "o" | "d" | "v" | "b" | "B" | "C") =>
+                || matches!(key, "o" | "d" | "v" | "H" | "b" | "B" | "C") =>
             {
                 self.run_action(key)
             }
@@ -1427,6 +1688,7 @@ impl ManagerState {
             "o" => self.start_query(JobRequest::Outdated),
             "d" => self.start_query(JobRequest::Doctor),
             "v" => self.start_query(JobRequest::Services),
+            "H" => self.start_query(JobRequest::History),
             "e" => self.prompt_toggle_enabled(),
             "p" => self.prompt_toggle_pin(),
             "b" => self.request_build_plan(),
@@ -1751,6 +2013,84 @@ impl ManagerState {
                     }
                     Vec::new()
                 }
+                JobOutcome::History(report) => {
+                    if let Some(warning) = &report.warning {
+                        self.status = format!("History warning: {}", warning.message);
+                        self.status_tone = Tone::Warn;
+                    } else if report.entries.is_empty() {
+                        self.status = "No committed history".into();
+                        self.status_tone = Tone::Muted;
+                    } else {
+                        self.status = format!("History: {} entry(s)", report.entries.len());
+                        self.status_tone = Tone::Default;
+                    }
+                    self.history = Some(report);
+                    if matches!(
+                        self.mode,
+                        ViewMode::List | ViewMode::History { .. } | ViewMode::HistoryDetails { .. }
+                    ) {
+                        self.mode = ViewMode::History {
+                            selected: 0,
+                            details_scroll: None,
+                        };
+                    }
+                    Vec::new()
+                }
+                JobOutcome::RestorePreview(plan) => {
+                    if !matches!(
+                        self.mode,
+                        ViewMode::History { .. } | ViewMode::HistoryDetails { .. } | ViewMode::List
+                    ) {
+                        return Vec::new();
+                    }
+                    let mut lines = vec![
+                        format!("History entry: #{}", plan.history_id),
+                        format!("Plugin: {}", plan.plugin_id),
+                        format!("Source: {}", plan.source),
+                        format!(
+                            "Current commit: {} ({})",
+                            plan.current_rev,
+                            if plan.current_version.is_empty() {
+                                "-"
+                            } else {
+                                &plan.current_version
+                            }
+                        ),
+                        format!(
+                            "Restore commit: {} ({})",
+                            plan.target_rev,
+                            if plan.target_version.is_empty() {
+                                "-"
+                            } else {
+                                &plan.target_version
+                            }
+                        ),
+                        format!("Affected plugins: {}", plan.affected_plugins.join(", ")),
+                        format!(
+                            "Build required after restore: {}",
+                            if plan.needs_build { "yes" } else { "no" }
+                        ),
+                    ];
+                    if let Some(edit) = &plan.declaration_edit {
+                        lines.push(format!("Declaration file: {}", edit.declaration.display()));
+                        lines.push(format!("Declaration target: {} -> {}", edit.from, edit.to));
+                    } else {
+                        lines.push("Declaration target: unchanged".into());
+                    }
+                    for note in &plan.notes {
+                        lines.push(format!("Note: {note}"));
+                    }
+                    let warning = plan.needs_build.then(|| {
+                        "Restored revision requires running a build before Rex loads it.".into()
+                    });
+                    self.open_confirm(
+                        format!("Restore {} from #{}", plan.plugin_id, plan.history_id),
+                        warning,
+                        lines,
+                        JobRequest::ApplyRestore { plan },
+                    );
+                    Vec::new()
+                }
                 JobOutcome::BuildPlan(plan) => {
                     if !matches!(self.mode, ViewMode::List) {
                         return Vec::new();
@@ -1899,6 +2239,26 @@ impl ManagerState {
                         self.status = format!("cleaned {} dir(s)", report.removed_dirs.len());
                         self.status_tone = Tone::Ok;
                     }
+                    JobOutcome::Restored(report) => {
+                        self.status = if report.needs_build {
+                            format!(
+                                "restored {} to {} (needs build)",
+                                report.plugin_id,
+                                short_rev(&report.new_rev)
+                            )
+                        } else {
+                            format!(
+                                "restored {} to {}",
+                                report.plugin_id,
+                                short_rev(&report.new_rev)
+                            )
+                        };
+                        self.status_tone = if report.needs_build {
+                            Tone::Warn
+                        } else {
+                            Tone::Ok
+                        };
+                    }
                     JobOutcome::RolledBack(_) => {
                         self.status = "rollback complete".into();
                         self.status_tone = Tone::Ok;
@@ -1966,6 +2326,21 @@ impl ManagerState {
                 "Managed services".into(),
                 vec![KeyHint::new("r", "Refresh"), KeyHint::new("Esc", "Back")],
             ),
+            ViewMode::History {
+                selected,
+                details_scroll,
+            } => self.render_history(*selected, *details_scroll),
+            ViewMode::HistoryDetails { selected, scroll } => {
+                let mut hints = vec![KeyHint::new("j/k", "Scroll"), KeyHint::new("Esc", "Back")];
+                if self.selected_history_change(*selected).is_some_and(|(_, c)| c.old_lock.is_some()) {
+                    hints.insert(0, KeyHint::new("R", "Preview restore"));
+                }
+                (
+                    self.render_history_details(*selected, *scroll, self.viewport.width),
+                    "History details".into(),
+                    hints,
+                )
+            }
             ViewMode::Prompt(p) if p.kind == PromptKind::Search => {
                 let (body, _, _) = self.render_list_or_split();
                 (
@@ -2090,7 +2465,7 @@ impl ManagerState {
             table
         };
 
-        let mut footer_parts = vec!["r Refresh   d Doctor   l Activity".to_string()];
+        let mut footer_parts = vec!["r Refresh   H History   d Doctor   l Activity".to_string()];
         if !self.has_action_bar() {
             footer_parts.insert(0, "s Sync   o Check   U Update all".into());
         }
@@ -2577,6 +2952,299 @@ impl ManagerState {
         )
     }
 
+    fn render_history(
+        &self,
+        selected: usize,
+        details_scroll: Option<usize>,
+    ) -> (Node, String, Vec<KeyHint>) {
+        let rows = self.history_rows();
+        let clamped = if rows.is_empty() {
+            0
+        } else {
+            selected.min(rows.len() - 1)
+        };
+        let width = self.viewport.width;
+        let wide = self.viewport.is_wide() && !rows.is_empty();
+        let left_width = if wide { width / 2 } else { width };
+        let table = self.render_history_table(clamped, left_width as usize);
+        let body = if wide {
+            Node::Split {
+                left_width,
+                focus: if details_scroll.is_some() {
+                    SplitFocus::Right
+                } else {
+                    SplitFocus::Left
+                },
+                left: Box::new(table),
+                right: Box::new(self.render_history_details(
+                    clamped,
+                    details_scroll.unwrap_or(0),
+                    width - left_width - 1,
+                )),
+            }
+        } else {
+            table
+        };
+
+        let mut hints = vec![
+            KeyHint::new("Enter", "Details"),
+            KeyHint::new("r", "Refresh"),
+            KeyHint::new("Esc", "Back"),
+        ];
+        if rows
+            .get(clamped)
+            .is_some_and(|(_, change)| change.old_lock.is_some())
+        {
+            hints.insert(0, KeyHint::new("R", "Preview restore"));
+        }
+        if wide {
+            hints.push(KeyHint::new(
+                "Tab",
+                if details_scroll.is_some() {
+                    "Focus list"
+                } else {
+                    "Focus details"
+                },
+            ));
+        }
+        let footer = match self.history.as_ref().and_then(|h| h.warning.as_ref()) {
+            Some(warning) => format!("History warning: {}", warning.message),
+            None => format!(
+                "Committed update history ({} record(s), limit {})",
+                rows.len(),
+                self.history.as_ref().map_or(200, |h| h.limit)
+            ),
+        };
+        (body, footer, hints)
+    }
+
+    fn render_history_table(&self, selected: usize, width: usize) -> Node {
+        let rows = self.history_rows();
+        let height = self.page_body_height().saturating_sub(2);
+        let start = selected
+            .saturating_sub(height / 2)
+            .min(rows.len().saturating_sub(height));
+        let op_width = 14usize;
+        let rev_width = if width >= 54 { 19usize } else { 11usize };
+        let id_width = 5usize;
+        let name_width = width
+            .saturating_sub(8 + id_width + op_width + rev_width)
+            .max(8);
+        let columns = [
+            ("ID", id_width),
+            ("PLUGIN", name_width),
+            ("OP", op_width),
+            ("REV", rev_width),
+        ];
+        let headers = format!(
+            "      {}",
+            columns
+                .iter()
+                .map(|(name, col_w)| pad_cells(name, *col_w))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let table_rows = rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .map(|(idx, (entry, change))| {
+                let old_short = change.old_rev().map(short_rev).unwrap_or("none");
+                let new_short = change.new_rev().map(short_rev).unwrap_or("removed");
+                let rev_cell = format!("{old_short}->{new_short}");
+                let op_tone = match entry.outcome {
+                    HistoryOutcome::Committed => Tone::Accent,
+                    HistoryOutcome::CommittedCleanupFailed => Tone::Warn,
+                };
+                let cells = [
+                    (format!("#{}", entry.id), Tone::Muted),
+                    (change.id.to_string(), Tone::Strong),
+                    (entry.operation.as_str().to_string(), op_tone),
+                    (rev_cell, Tone::Default),
+                ];
+                TableRow {
+                    id: format!("{}:{}", entry.id, change.id),
+                    selected: idx == selected,
+                    marked: false,
+                    cells: cells
+                        .into_iter()
+                        .zip(columns)
+                        .map(|((value, tone), (_, col_w))| {
+                            StyledSpan::styled(pad_cells(&value, col_w), tone)
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let empty = if rows.is_empty() {
+            let (title, detail) = match self.history.as_ref().and_then(|h| h.warning.as_ref()) {
+                Some(warning) => ("History file malformed", warning.message.as_str()),
+                None => (
+                    "No committed history yet",
+                    "Successful updates, version changes, and restores appear here.",
+                ),
+            };
+            Some(EmptyState {
+                title: title.into(),
+                detail: detail.into(),
+            })
+        } else {
+            None
+        };
+        Node::Table {
+            summary: format!("{} history change(s)", rows.len()),
+            headers,
+            rows: table_rows,
+            empty,
+        }
+    }
+
+    fn render_history_details(&self, selected: usize, scroll: usize, width: u16) -> Node {
+        let Some((entry, change)) = self.selected_history_change(selected) else {
+            return self.kv_view(
+                "History details".into(),
+                0,
+                width,
+                Vec::new(),
+                vec!["No history record selected".into()],
+            );
+        };
+        let mut items = vec![
+            KvItem {
+                key: "Entry".into(),
+                value: format!("#{}", entry.id),
+                tone: Tone::Strong,
+            },
+            KvItem {
+                key: "Plugin".into(),
+                value: change.id.to_string(),
+                tone: Tone::Strong,
+            },
+            KvItem {
+                key: "Operation".into(),
+                value: entry.operation.as_str().into(),
+                tone: Tone::Accent,
+            },
+            KvItem {
+                key: "Outcome".into(),
+                value: entry.outcome.as_str().into(),
+                tone: match entry.outcome {
+                    HistoryOutcome::Committed => Tone::Ok,
+                    HistoryOutcome::CommittedCleanupFailed => Tone::Warn,
+                },
+            },
+            KvItem {
+                key: "Timestamp".into(),
+                value: entry.timestamp_unix.to_string(),
+                tone: Tone::Muted,
+            },
+            KvItem {
+                key: "Reloaded".into(),
+                value: if entry.reloaded { "yes" } else { "no" }.into(),
+                tone: Tone::Default,
+            },
+            KvItem {
+                key: "Old rev".into(),
+                value: change
+                    .old_rev()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "none".into()),
+                tone: Tone::Muted,
+            },
+            KvItem {
+                key: "New rev".into(),
+                value: change
+                    .new_rev()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "removed".into()),
+                tone: Tone::Default,
+            },
+        ];
+        if let Some(old_ver) = change
+            .old_lock
+            .as_ref()
+            .map(|e| e.resolved_version.as_str())
+            .filter(|v| !v.is_empty())
+        {
+            items.push(KvItem {
+                key: "Old ver".into(),
+                value: old_ver.into(),
+                tone: Tone::Muted,
+            });
+        }
+        if let Some(new_ver) = change
+            .new_lock
+            .as_ref()
+            .map(|e| e.resolved_version.as_str())
+            .filter(|v| !v.is_empty())
+        {
+            items.push(KvItem {
+                key: "New ver".into(),
+                value: new_ver.into(),
+                tone: Tone::Default,
+            });
+        }
+        if let Some(old_target) = change.old_target() {
+            items.push(KvItem {
+                key: "Old target".into(),
+                value: old_target.to_string(),
+                tone: Tone::Muted,
+            });
+        }
+        if let Some(new_target) = change.new_target() {
+            items.push(KvItem {
+                key: "New target".into(),
+                value: new_target.to_string(),
+                tone: Tone::Default,
+            });
+        }
+        if let Some(decl) = &change.declaration_change {
+            items.push(KvItem {
+                key: "Decl file".into(),
+                value: decl.declaration.display().to_string(),
+                tone: Tone::Muted,
+            });
+        }
+        if change.needs_build {
+            items.push(KvItem {
+                key: "Build".into(),
+                value: "pending build at commit time".into(),
+                tone: Tone::Warn,
+            });
+        }
+        let mut extra = Vec::new();
+        if let Some(detail) = &entry.detail {
+            extra.push(format!("Detail: {detail}"));
+        }
+        if entry.changes.len() > 1 {
+            let others: Vec<String> = entry
+                .changes
+                .iter()
+                .filter(|c| c.id != change.id)
+                .map(|c| c.id.to_string())
+                .collect();
+            extra.push(format!(
+                "Other plugins in #{}: {} (restore only moves {})",
+                entry.id,
+                others.join(", "),
+                change.id
+            ));
+        }
+        if change.old_lock.is_some() {
+            extra.push("Press R to preview restoring this plugin to its previous commit.".into());
+        } else {
+            extra.push("Initial install record cannot be restored to an earlier commit.".into());
+        }
+        self.kv_view(
+            format!("History   #{} {}", entry.id, change.id),
+            scroll,
+            width,
+            items,
+            extra,
+        )
+    }
+
     fn render_actions(&self, selected: usize) -> (Node, String, Vec<KeyHint>) {
         let plugin = self.selected_plugin();
         let width = self.viewport.width.saturating_sub(2) as usize;
@@ -2651,6 +3319,7 @@ impl ManagerState {
     fn render_help(&self, scroll: usize) -> Node {
         let keys = [
             ("?", "Open actions"),
+            ("H", "Update history & per-plugin restore"),
             ("j/k / arrows", "Move or scroll"),
             ("Enter", "Plugin details or run action"),
             ("Tab", "Toggle details focus on wide screens"),
@@ -2796,6 +3465,7 @@ fn normalize_key(key: &str, text: Option<&str>) -> String {
         "shift+u" => "U".into(),
         "shift+e" => "E".into(),
         "shift+d" => "D".into(),
+        "shift+h" => "H".into(),
         "escape" => "esc".into(),
         "pageup" => "pgup".into(),
         "pagedown" => "pgdn".into(),

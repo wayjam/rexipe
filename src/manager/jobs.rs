@@ -1,7 +1,7 @@
 use crate::commands::{
-    BuildPlan, BuildReport, CleanReport, DoctorReport, OutdatedEntry, PluginListItem,
-    RollbackReport, RuntimePaths, ServiceStatusItem, ServiceToggleReport, SyncReport, UpdateReport,
-    VersionPlan,
+    BuildPlan, BuildReport, CleanReport, DoctorReport, HistoryReport, OutdatedEntry,
+    PluginListItem, RestorePlan, RestoreReport, RollbackReport, RuntimePaths, ServiceStatusItem,
+    ServiceToggleReport, SyncReport, UpdateReport, VersionPlan,
 };
 use crate::manager::state::{JobEvent, JobFailure, JobId, JobOutcome, JobRequest, VersionTarget};
 use crate::progress::ProgressEvent;
@@ -180,6 +180,27 @@ fn build_subcommand_args(paths: &RuntimePaths, req: &JobRequest) -> Vec<OsString
         JobRequest::CleanDryRun => {
             args.push("clean".into());
             args.push("--dry-run".into());
+        }
+        JobRequest::History => {
+            args.push("history".into());
+        }
+        JobRequest::PreviewRestore {
+            history_id,
+            plugin_id,
+        } => {
+            args.push("restore-preview".into());
+            args.push("--entry".into());
+            args.push(history_id.to_string().into());
+            push_plugin_id(&mut args, plugin_id);
+        }
+        JobRequest::ApplyRestore { plan } => {
+            args.push("restore-apply".into());
+            args.push("--plan".into());
+            args.push(
+                serde_json::to_string(plan)
+                    .expect("restore plan serializes")
+                    .into(),
+            );
         }
         JobRequest::Sync { locked } => {
             args.push("sync".into());
@@ -676,6 +697,15 @@ fn decode_outcome(req: &JobRequest, val: Value) -> Result<JobOutcome, String> {
         JobRequest::Clean { .. } => serde_json::from_value::<CleanReport>(val)
             .map(JobOutcome::Cleaned)
             .map_err(|e| format!("invalid clean result: {e}")),
+        JobRequest::History => serde_json::from_value::<HistoryReport>(val)
+            .map(JobOutcome::History)
+            .map_err(|e| format!("invalid history result: {e}")),
+        JobRequest::PreviewRestore { .. } => serde_json::from_value::<Box<RestorePlan>>(val)
+            .map(JobOutcome::RestorePreview)
+            .map_err(|e| format!("invalid restore preview result: {e}")),
+        JobRequest::ApplyRestore { .. } => serde_json::from_value::<RestoreReport>(val)
+            .map(JobOutcome::Restored)
+            .map_err(|e| format!("invalid restore apply result: {e}")),
         JobRequest::Rollback => serde_json::from_value::<RollbackReport>(val)
             .map(JobOutcome::RolledBack)
             .map_err(|e| format!("invalid rollback result: {e}")),
@@ -841,6 +871,21 @@ mod tests {
         assert_eq!(
             &dashed[7..],
             &["version-preview", "--branch", "main", "--", "-odd"]
+        );
+
+        let history = as_strings(build_subcommand_args(&paths, &JobRequest::History));
+        assert_eq!(&history[7..], &["history"]);
+
+        let restore_preview = as_strings(build_subcommand_args(
+            &paths,
+            &JobRequest::PreviewRestore {
+                history_id: 42,
+                plugin_id: "alpha".into(),
+            },
+        ));
+        assert_eq!(
+            &restore_preview[7..],
+            &["restore-preview", "--entry", "42", "alpha"]
         );
     }
 

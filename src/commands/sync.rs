@@ -11,6 +11,7 @@ use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
 use crate::model::config::{TargetOs, UserPluginSpec};
+use crate::model::history::HistoryOperation;
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::LockedPlugin;
 use crate::model::source::{PluginId, VersionTarget};
@@ -181,7 +182,16 @@ pub fn cmd_sync_with_sink(
     }
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
     GenerationBackup::run(|backup| {
-        sync_inner_with_sink(paths, locked, no_reload, &[], backup, sink)
+        sync_inner_with_sink(
+            paths,
+            locked,
+            no_reload,
+            &[],
+            backup,
+            sink,
+            HistoryOperation::Sync,
+            None,
+        )
     })
 }
 
@@ -489,11 +499,23 @@ pub(super) fn sync_inner(
     no_reload: bool,
     prune_lock_ids: &[PluginId],
     backup: &mut GenerationBackup,
+    history_op: HistoryOperation,
+    history_detail: Option<String>,
 ) -> Result<SyncReport, RexipeError> {
     let mut sink = NoopSink;
-    sync_inner_with_sink(paths, locked, no_reload, prune_lock_ids, backup, &mut sink)
+    sync_inner_with_sink(
+        paths,
+        locked,
+        no_reload,
+        prune_lock_ids,
+        backup,
+        &mut sink,
+        history_op,
+        history_detail,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_inner_with_sink(
     paths: &RuntimePaths,
     locked: bool,
@@ -501,6 +523,8 @@ fn sync_inner_with_sink(
     prune_lock_ids: &[PluginId],
     backup: &mut GenerationBackup,
     sink: &mut dyn ProgressSink,
+    history_op: HistoryOperation,
+    history_detail: Option<String>,
 ) -> Result<SyncReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
     let existing_lock = load_lockfile(&paths.lockfile_path)?;
@@ -847,6 +871,8 @@ fn sync_inner_with_sink(
         &skipped_ids,
         new_lock_text.as_deref(),
         no_reload,
+        history_op,
+        history_detail,
     )?;
 
     Ok(SyncReport {

@@ -1,4 +1,13 @@
-use rexipe::commands::{BuildPlan, BuildPlanItem, OutdatedEntry, PluginListItem};
+use rexipe::commands::{
+    BuildPlan, BuildPlanItem, HistoryReport, OutdatedEntry, PluginListItem, RestorePlan,
+    RestoreReport,
+};
+use rexipe::model::history::{
+    HistoryEntry, HistoryOperation, HistoryOutcome, HistoryPluginChange,
+};
+use rexipe::model::ir::AdapterKind;
+use rexipe::model::lockfile::LockedPlugin;
+use rexipe::model::source::{PluginId, PluginSource, VersionTarget};
 use rexipe::manager::state::{
     Effect, FilterKind, JobEvent, JobFailure, JobOutcome, JobRequest, ManagerState, PersistedState,
     Viewport,
@@ -8,6 +17,7 @@ use rexipe::manager::view::{
 };
 use rexipe::progress::ProgressEvent;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 fn sample_plugin(id: &str, needs_build: bool, enabled: bool, pin: bool) -> PluginListItem {
     PluginListItem {
@@ -467,4 +477,131 @@ fn unicode_width_and_persisted_state_roundtrip() {
         "pinned"
     );
     assert_eq!(parse_ansi_spans("\x1bé正常", Tone::Default)[0].text, "正常");
+}
+
+#[test]
+fn history_view_details_and_targeted_restore_confirm_flow() {
+    let mut state = ManagerState::new(false, false);
+    state.resize(120, 24);
+
+    let eff = state.handle_key("H", None);
+    let hist_job = match eff.as_slice() {
+        [Effect::StartQuery(id, JobRequest::History)] => *id,
+        other => panic!("expected History query, got {other:?}"),
+    };
+
+    let old_lock = LockedPlugin {
+        id: PluginId::new("alpha").unwrap(),
+        source: PluginSource::from_str("github:example/alpha").unwrap(),
+        subdir: String::new(),
+        adapter: AdapterKind::Raw,
+        resolved_version: "1.0.0".into(),
+        rev: "1111111111111111111111111111111111111111".into(),
+        tree_hash: "sha256:aaa".into(),
+        build_cmd_hash: String::new(),
+        built_rev: "1111111111111111111111111111111111111111".into(),
+        release_assets: Default::default(),
+        target: Some(VersionTarget::Default),
+    };
+    let mut new_lock = old_lock.clone();
+    new_lock.resolved_version = "2.0.0".into();
+    new_lock.rev = "2222222222222222222222222222222222222222".into();
+
+    state.on_job_event(JobEvent::Finished {
+        job_id: hist_job,
+        result: Ok(JobOutcome::History(HistoryReport {
+            path: PathBuf::from("/tmp/data/history.json"),
+            limit: 200,
+            entries: vec![HistoryEntry {
+                id: 7,
+                timestamp_unix: 1700000000,
+                operation: HistoryOperation::Update,
+                outcome: HistoryOutcome::Committed,
+                detail: Some("update all".into()),
+                reloaded: true,
+                changes: vec![HistoryPluginChange {
+                    id: PluginId::new("alpha").unwrap(),
+                    old_lock: Some(old_lock.clone()),
+                    new_lock: Some(new_lock),
+                    declaration_change: None,
+                    needs_build: false,
+                }],
+            }],
+            warning: None,
+        })),
+    });
+
+    // Wide screen shows Split(Table, KvList("History   #7 alpha"))
+    let Node::Page { body, .. } = state.render_view() else {
+        panic!("expected Page")
+    };
+    let Node::Split { left, right, .. } = *body else {
+        panic!("expected Split in wide History view")
+    };
+    assert!(matches!(*left, Node::Table { .. }));
+    match *right {
+        Node::KvList { title, .. } => assert_eq!(title, "History   #7 alpha"),
+        other => panic!("expected history details KvList, got {other:?}"),
+    }
+
+    // Press R to preview restore -> dispatches read-only PreviewRestore query
+    let preview_eff = state.handle_key("R", None);
+    let preview_job = match preview_eff.as_slice() {
+        [Effect::StartQuery(id, JobRequest::PreviewRestore { history_id: 7, plugin_id })]
+            if plugin_id == "alpha" =>
+        {
+            *id
+        }
+        other => panic!("expected PreviewRestore query, got {other:?}"),
+    };
+
+    let plan = RestorePlan {
+        history_id: 7,
+        plugin_id: PluginId::new("alpha").unwrap(),
+        source: "github:example/alpha".into(),
+        current_rev: "2222222222222222222222222222222222222222".into(),
+        current_version: "2.0.0".into(),
+        target_rev: "1111111111111111111111111111111111111111".into(),
+        target_version: "1.0.0".into(),
+        target_lock: old_lock,
+        declaration_edit: None,
+        needs_build: false,
+        affected_plugins: vec!["alpha".into()],
+        notes: vec!["No other installed plugins will be moved or installed.".into()],
+    };
+    state.on_job_event(JobEvent::Finished {
+        job_id: preview_job,
+        result: Ok(JobOutcome::RestorePreview(Box::new(plan))),
+    });
+
+    // Confirm with y -> dispatches ApplyRestore write job
+    let apply_eff = state.handle_key("y", None);
+    let apply_job = match apply_eff.as_slice() {
+        [Effect::StartWrite(id, JobRequest::ApplyRestore { plan })]
+            if plan.plugin_id.as_str() == "alpha" && plan.history_id == 7 =>
+        {
+            *id
+        }
+        other => panic!("expected StartWrite(ApplyRestore), got {other:?}"),
+    };
+
+    // Finishing restore refreshes plugin list and reports restored revision
+    let follow = state.on_job_event(JobEvent::Finished {
+        job_id: apply_job,
+        result: Ok(JobOutcome::Restored(RestoreReport {
+            history_id: 7,
+            plugin_id: "alpha".into(),
+            old_rev: "2222222222222222222222222222222222222222".into(),
+            new_rev: "1111111111111111111111111111111111111111".into(),
+            resolved_version: "1.0.0".into(),
+            declaration_edited: None,
+            needs_build: false,
+            reloaded: true,
+        })),
+    });
+    assert!(matches!(
+        follow.as_slice(),
+        [Effect::StartQuery(_, JobRequest::List)]
+    ));
+    assert!(state.status.contains("restored alpha to 11111111"));
 }

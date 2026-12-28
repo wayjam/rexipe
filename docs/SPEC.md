@@ -17,6 +17,7 @@ dev_dir = "~/Code/rex-plugins"
 auto_reload = true
 ui_actions = true
 strict = false
+history_limit = 200
 
 [plugins.<id>]
 source = "github:<owner>/<repo>[@<subdir>]"
@@ -156,6 +157,7 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 - When `runtime.strict` is `false` (default), load failures log via `rex.log("error", ...)` and `pm.load()` returns `false` without aborting `init.lua`. When `runtime.strict` is `true` or `pm.load(path, { strict = true })` is called, failures raise an error so `rex config check` and `rex config reload` report them.
 - When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers Command Palette actions (`rexipe_open`, `rexipe_sync`, `rexipe_doctor`, plus `rexipe_add` and `rexipe_update` when `config_readonly` is false). `rexipe_open` opens `com.rexipe.manager` when the creator is available, otherwise it runs `rexipe manager` in a floating terminal. The native Block and terminal Manager share a Rust state machine. The Block exchanges view snapshots with `rexipe manager --stdio` over a separate versioned NDJSON protocol. Both managers run confirmed writes in separate Unix process groups.
 - **Change version target** previews the declaration, target, and Git commit. The apply operation revalidates that preview under the process lock and uses the reviewed commit. Failure before commit restores the declaration, lock, and checkout. After commit, `rexipe rollback` restores the previous target in that declaration along with the lockfile, manifest, and checkout unless the declaration moved, became read-only, or changed target. The operation requires a writable declaration and lockfile, and an enabled, installed, unpinned Git plugin.
+- **Persistent update history and targeted restore**: committed lockfile and declaration target deltas are stored in `<data_dir>/history.json` (schema version 1, bounded by `settings.history_limit`, default `200`, max `5000`, written inside `GenerationBackup` before final Rex reload so failed reloads roll history back). Malformed history files never block `list` or `sync`; on the next committed write the malformed raw bytes are preserved beside the file (`history.json.corrupt-<timestamp>`) and a fresh bounded log starts. `rexipe history` and the Manager History view (`H`) inspect committed entries without loading history during normal `list`. Targeted per-plugin restore (`restore-preview` / `restore-apply` or `R` in History) previews commit, target, build impact, and declaration edits, edits declarations via `config_edit` only when the recorded path, source, and expected target still match and are writable, refuses dirty checkouts, missing commits, incompatible dependencies, or changes that would move/install other plugins unseen, and uses exact-commit transactional apply so subsequent `sync` and `sync --locked` preserve the restored state.
 
 ## 5. Runtime API v1 (`require("rexipe")` and `ctx.rexipe`)
 

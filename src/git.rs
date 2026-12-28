@@ -194,6 +194,35 @@ impl GitRunner {
         Self::run(Some(repo), &["rev-parse", &format!("{target}^{{commit}}")])
     }
 
+    pub fn show_file_optional(
+        repo: &Path,
+        rev: &str,
+        rel_path: &str,
+    ) -> Result<Option<String>, GitError> {
+        let spec = format!("{rev}:{rel_path}");
+        let output = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(repo)
+            .args(["show", &spec])
+            .output()?;
+        if output.status.success() {
+            return Ok(Some(
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.contains("exists on disk, but not in")
+            || stderr.contains("does not exist in")
+            || stderr.contains("path ") && stderr.contains("does not exist")
+        {
+            return Ok(None);
+        }
+        Err(GitError::CommandFailed {
+            args: format!("show {spec}"),
+            stderr,
+        })
+    }
+
     pub fn is_dirty(repo: &Path) -> Result<bool, GitError> {
         let out = Self::run(Some(repo), &["status", "--porcelain"])?;
         Ok(!out.is_empty())

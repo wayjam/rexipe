@@ -3,16 +3,18 @@ use super::paths::{
     RuntimePaths,
 };
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
-use super::update::{update, UpdateReport};
+use super::update::{update, ExactTarget, UpdateReport, UpdateSelection};
 use crate::config_edit::{set_and_verify_plugin_target, TargetDeclarationUndo};
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::GitRunner;
 use crate::model::config::{TargetOs, UserConfig, UserPluginSpec};
+use crate::model::history::HistoryOperation;
 use crate::model::lockfile::LockedPlugin;
 use crate::model::source::{validate_branch_name, PluginId, VersionSpec, VersionTarget};
 use crate::progress::ProgressSink;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -268,18 +270,21 @@ pub fn apply_version(
     let is_fragment = undo.declaration != paths.config_path;
     let updated = set_and_verify_plugin_target(&raw, &undo.id, &undo.expected_after, is_fragment)?;
 
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        undo.id.clone(),
+        ExactTarget {
+            rev: plan.new_head.clone(),
+            resolved_version: plan.resolved_version.clone(),
+        },
+    );
+    let detail = format!("{} target {} -> {}", plan.id, plan.old_target, plan.new_target);
     GenerationBackup::run(|backup| {
         backup.replace(undo.declaration.clone(), Some(&updated), None)?;
         if undo.before != undo.expected_after {
             backup.record_target_edit(undo);
         }
-        update(
-            paths,
-            Some(plan.id.as_str()),
-            no_reload,
-            backup,
-            sink,
-            Some(plan.new_head.as_str()),
-        )
+        backup.set_history_context(HistoryOperation::VersionTarget, Some(detail));
+        update(paths, UpdateSelection::Exact(&targets), no_reload, backup, sink)
     })
 }
