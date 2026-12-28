@@ -69,6 +69,7 @@ enum Commands {
         no_reload: bool,
     },
     Build {
+        /// One plugin ID or a comma-separated selection. Omit for all plugins.
         id: Option<String>,
         #[arg(long)]
         yes: bool,

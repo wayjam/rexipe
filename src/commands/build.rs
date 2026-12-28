@@ -16,7 +16,7 @@ use crate::model::source::PluginId;
 use crate::progress::{NoopSink, ProgressEvent, ProgressSink};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -94,6 +94,14 @@ pub fn cmd_build_plan(
     Ok(prepare(paths, target_id, force)?.plan)
 }
 
+pub(super) fn pending_builds(plugins: &[ResolvedPlugin]) -> Vec<String> {
+    plugins
+        .iter()
+        .filter(|plugin| !plugin.ready && plugin.build_cmd.is_some())
+        .map(|plugin| plugin.id.to_string())
+        .collect()
+}
+
 struct PreparedBuild {
     cfg: UserConfig,
     lock: Lockfile,
@@ -109,8 +117,12 @@ fn prepare(
     let cfg = load_user_config(&paths.config_path)?;
     let os = TargetOs::current();
     let specs = collect_active_specs(paths, &cfg, os, Discovery::RequireComplete)?;
-    let filter = target.map(PluginId::new).transpose()?;
-    if let Some(id) = &filter {
+    let filter = target
+        .into_iter()
+        .flat_map(|ids| ids.split(','))
+        .map(PluginId::new)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for id in &filter {
         if !specs.contains_key(id) {
             return Err(RexipeError::Config(format!(
                 "plugin '{id}' is not declared in {}",
@@ -144,7 +156,7 @@ fn prepare(
         let mut plugin = registry.resolve(id, spec, &root, &data_dir, &config_dir)?;
         if !dev && !spec.source.is_local() {
             plugin.checkout_dir = paths.store_dir().join(id.as_str());
-            let selected = filter.as_ref().is_none_or(|t| t == id);
+            let selected = filter.is_empty() || filter.contains(id);
             if let Some(cmd) = &plugin.build_cmd {
                 let hash = compute_build_cmd_hash(Some(cmd));
                 let entry = lock
@@ -190,11 +202,12 @@ fn prepare(
         }
         plugins.push(plugin);
     }
-    let bytes = serde_json::to_vec(&("rexipe-build-v1", target, force, &entries))
+    let target = target.map(|_| filter.iter().map(PluginId::as_str).collect::<Vec<_>>().join(","));
+    let bytes = serde_json::to_vec(&("rexipe-build-v1", &target, force, &entries))
         .map_err(|e| RexipeError::Runtime(e.to_string()))?;
     let plan_hash = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
     let plan = BuildPlan {
-        target: target.map(str::to_owned),
+        target,
         force,
         plan_hash,
         entries,
@@ -343,7 +356,8 @@ fn execute(
     read_result.map_err(|e| RexipeError::Runtime(format!("reading output for '{id}': {e}")))?;
     if !status.success() {
         return Err(RexipeError::Runtime(format!(
-            "build failed for '{id}' ({status}): {}",
+            "build failed for '{id}' ({status}): {}\n{}",
+            item.cmd,
             tail.make_contiguous().join("\n")
         )));
     }

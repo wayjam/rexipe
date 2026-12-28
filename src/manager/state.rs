@@ -28,6 +28,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("p", "Pin / Unpin"),
     ("x", "Remove"),
     ("a", "Add plugin"),
+    ("w", "Review pending builds"),
     ("B", "Review all builds"),
     ("d", "Run Doctor"),
     ("v", "View services"),
@@ -72,6 +73,8 @@ pub struct PersistedState {
     pub query: String,
     #[serde(default)]
     pub selected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_review: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +596,9 @@ pub struct ManagerState {
     pub query: String,
     pub selected_id: Option<String>,
     pub marks: BTreeSet<String>,
+    reported_pending: Option<Vec<String>>,
+    build_review: Vec<String>,
+    retry_build: Option<JobRequest>,
     pub mode: ViewMode,
     details_scroll: Option<usize>,
     pub status: String,
@@ -620,6 +626,9 @@ impl ManagerState {
             query: String::new(),
             selected_id: None,
             marks: BTreeSet::new(),
+            reported_pending: None,
+            build_review: Vec::new(),
+            retry_build: None,
             mode: ViewMode::List,
             details_scroll: None,
             status: "Loading...".into(),
@@ -640,6 +649,16 @@ impl ManagerState {
             self.filter = p.filter;
             self.query = p.query;
             self.selected_id = p.selected;
+            if let Some(ids) = p
+                .build_review
+                .filter(|ids| ids.len() <= MAX_INPUT_BYTES && !ids.bytes().any(|b| b.is_ascii_control()))
+            {
+                self.build_review = ids
+                    .split(',')
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
         }
         self.dirty = true;
         self.start_query(JobRequest::List)
@@ -650,6 +669,9 @@ impl ManagerState {
             filter: self.filter,
             query: self.query.clone(),
             selected: self.selected_id.clone(),
+            build_review: (!self.build_review.is_empty())
+                .then(|| self.build_review.join(","))
+                .filter(|ids| ids.len() <= MAX_INPUT_BYTES),
         }
     }
 
@@ -763,6 +785,7 @@ impl ManagerState {
         }
         let job_id = self.alloc_job_id();
         if matches!(req, JobRequest::Build { .. }) {
+            self.retry_build = None;
             self.log.clear_for("Build log");
             self.mode = ViewMode::Log;
         }
@@ -1108,6 +1131,13 @@ impl ManagerState {
     fn handle_log_key(&mut self, key: &str) -> Vec<Effect> {
         let rows = self.log_body_rows();
         match key {
+            "w" if self.write_job.is_none()
+                && !self.lockfile_readonly
+                && self.retry_build.is_some() =>
+            {
+                self.mode = ViewMode::List;
+                self.start_query(self.retry_build.clone().unwrap())
+            }
             "esc" | "l" => {
                 self.mode = ViewMode::List;
                 self.dirty = true;
@@ -1196,7 +1226,7 @@ impl ManagerState {
             "c" => self.cancel_active_query(),
             "?" if matches!(self.mode, ViewMode::Details { .. }) => self.open_actions(),
             _ if matches!(self.mode, ViewMode::Details { .. })
-                || matches!(key, "o" | "d" | "v" | "b" | "B" | "C") =>
+                || matches!(key, "o" | "d" | "v" | "b" | "w" | "B" | "C") =>
             {
                 self.run_action(key)
             }
@@ -1380,19 +1410,22 @@ impl ManagerState {
     ) -> Option<&'static str> {
         if matches!(
             key,
-            "s" | "U" | "e" | "u" | "t" | "b" | "p" | "x" | "a" | "B" | "E" | "D" | "C" | "R"
+            "s" | "U" | "e" | "u" | "t" | "b" | "w" | "p" | "x" | "a" | "B" | "E" | "D" | "C" | "R"
         ) && self.write_job.is_some()
         {
             return Some("Write in progress");
         }
         if matches!(
             key,
-            "U" | "e" | "u" | "t" | "b" | "p" | "x" | "a" | "B" | "R"
+            "U" | "e" | "u" | "t" | "b" | "w" | "p" | "x" | "a" | "B" | "R"
         ) && self.lockfile_readonly
         {
             return Some("Read-only lockfile");
         }
         match key {
+            "w" if self.build_review.is_empty() || self.plugins.is_empty() => {
+                Some("No new pending builds")
+            }
             "a" if self.config_readonly => Some("Read-only config"),
             "t" => match plugin {
                 None => Some("Select a plugin"),
@@ -1457,8 +1490,8 @@ impl ManagerState {
             "e" => self.prompt_toggle_enabled(),
             "p" => self.prompt_toggle_pin(),
             "b" => self.request_build_plan(),
-            "B" => self.start_query(JobRequest::BuildPlan {
-                target_id: None,
+            "w" | "B" => self.start_query(JobRequest::BuildPlan {
+                target_id: (key == "w").then(|| self.build_review.join(",")),
                 force: false,
             }),
             "x" => self.prompt_remove(),
@@ -1693,6 +1726,34 @@ impl ManagerState {
         }
     }
 
+    fn reconcile_build_review(&mut self, items: &[PluginListItem]) {
+        let pending = items
+            .iter()
+            .filter(|p| p.enabled && p.needs_build && p.installed)
+            .map(|p| (p.id.as_str(), p))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(mut ids) = self.reported_pending.take() {
+            let previous = self
+                .plugins
+                .iter()
+                .filter(|p| p.enabled && p.needs_build && p.installed)
+                .map(|p| (p.id.as_str(), p))
+                .collect::<BTreeMap<_, _>>();
+            ids.retain(|id| {
+                pending.get(id.as_str()).is_some_and(|new| {
+                    previous.get(id.as_str()).is_none_or(|old| {
+                        old.locked_rev != new.locked_rev
+                            || old.build_cmd != new.build_cmd
+                            || old.source != new.source
+                    })
+                })
+            });
+            self.build_review = ids;
+        } else {
+            self.build_review.retain(|id| pending.contains_key(id.as_str()));
+        }
+    }
+
     fn finish_query(
         &mut self,
         request: JobRequest,
@@ -1716,13 +1777,28 @@ impl ManagerState {
             }
             Ok(outcome) => match outcome {
                 JobOutcome::List(items) => {
+                    if self.write_job.is_some() {
+                        return Vec::new();
+                    }
+                    let reported = self.reported_pending.is_some();
+                    self.reconcile_build_review(&items);
+                    let had_plugins = !self.plugins.is_empty();
                     let count = items.iter().filter(|p| p.installed).count();
                     self.marks
                         .retain(|id| items.iter().any(|p| p.editable && &p.id == id));
                     let needs_build = items.iter().filter(|p| p.needs_build).count();
                     self.plugins = items;
                     self.ensure_selection();
-                    if self.status == "Loading..."
+                    if reported && !self.build_review.is_empty() && !self.lockfile_readonly {
+                        let count = self.build_review.len();
+                        self.status = format!(
+                            "{} · {count} pending build{}",
+                            self.status,
+                            if count == 1 { "" } else { "s" }
+                        );
+                        self.status_tone = Tone::Warn;
+                    } else if !had_plugins
+                        || self.status == "Loading..."
                         || self.status.ends_with(" installed")
                         || self.status.ends_with(" needs build")
                     {
@@ -1921,19 +1997,28 @@ impl ManagerState {
                 };
                 self.status_tone = Tone::Danger;
                 self.log.push("stderr", &self.status, Tone::Danger);
-                self.start_query(JobRequest::List)
+                if let JobRequest::Build { target_id, force, .. } = request {
+                    self.retry_build = Some(JobRequest::BuildPlan { target_id, force });
+                }
+                let mut effects = self.start_query(JobRequest::List);
+                effects.push(Effect::PersistState(self.persisted_state()));
+                effects
             }
             Ok(outcome) => {
                 match outcome {
                     JobOutcome::Build(report) => {
+                        self.build_review
+                            .retain(|id| !report.built.iter().any(|p| p.id == *id));
                         self.status = format!("build complete ({} built)", report.built.len());
                         self.status_tone = Tone::Ok;
                     }
                     JobOutcome::Sync(report) => {
+                        self.reported_pending = Some(report.pending_builds);
                         self.status = format!("sync complete ({} synced)", report.synced.len());
                         self.status_tone = Tone::Ok;
                     }
                     JobOutcome::Update(report) => {
+                        self.reported_pending = Some(report.pending_builds);
                         self.status = match &request {
                             JobRequest::ApplyVersion { plan } => {
                                 format!("{} now tracks {}", plan.id, plan.new_target)
@@ -1969,7 +2054,8 @@ impl ManagerState {
                         self.status = format!("removed {}", ids.join(", "));
                         self.status_tone = Tone::Ok;
                     }
-                    JobOutcome::Added { source, .. } => {
+                    JobOutcome::Added { source, report } => {
+                        self.reported_pending = Some(report.pending_builds);
                         self.status = format!("added {source}");
                         self.status_tone = Tone::Ok;
                     }
@@ -1986,9 +2072,15 @@ impl ManagerState {
                         self.status_tone = Tone::Ok;
                     }
                 }
+                if self.reported_pending.is_some() {
+                    self.build_review.clear();
+                    self.retry_build = None;
+                }
                 self.log.push("status", &self.status, self.status_tone);
                 self.outdated.clear();
-                self.start_query(JobRequest::List)
+                let mut effects = self.start_query(JobRequest::List);
+                effects.push(Effect::PersistState(self.persisted_state()));
+                effects
             }
         }
     }
@@ -2000,7 +2092,7 @@ impl ManagerState {
             (false, true) => Some("read-only lock".into()),
             _ => None,
         };
-        let (body, footer, hints) = match &self.mode {
+        let (body, footer, mut hints) = match &self.mode {
             ViewMode::List => self.render_list_or_split(),
             ViewMode::Details { scroll } => (
                 self.render_details(*scroll, self.viewport.width),
@@ -2095,6 +2187,13 @@ impl ManagerState {
             }
         };
 
+        if matches!(self.mode, ViewMode::Log)
+            && self.retry_build.is_some()
+            && self.write_job.is_none()
+            && !self.lockfile_readonly
+        {
+            hints.insert(0, KeyHint::new("w", "Review retry"));
+        }
         Node::Page {
             title: "rexipe".into(),
             status,
@@ -2183,6 +2282,15 @@ impl ManagerState {
         }
         if !self.marks.is_empty() {
             footer_parts.push(format!("{} marked", self.marks.len()));
+        }
+        if self.action_unavailable("w", None).is_none() {
+            footer_parts.insert(
+                0,
+                format!(
+                    "w Review pending builds ({})   B Review all",
+                    self.build_review.len()
+                ),
+            );
         }
         let footer = footer_parts.join(" · ");
 

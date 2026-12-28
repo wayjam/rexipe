@@ -1,4 +1,7 @@
-use rexipe::commands::{BuildPlan, BuildPlanItem, OutdatedEntry, PluginListItem};
+use rexipe::commands::{
+    BuildEntry, BuildPlan, BuildPlanItem, BuildReport, OutdatedEntry, PluginListItem, SyncReport,
+    UpdateEntry, UpdateReport,
+};
 use rexipe::manager::runtime::{BindingConflict, LoadState, RuntimeInfo, ServerMeta, Snapshot};
 use rexipe::manager::state::{
     Effect, FilterKind, JobEvent, JobFailure, JobOutcome, JobRequest, ManagerState, PersistedState,
@@ -573,6 +576,7 @@ fn unicode_width_and_persisted_state_roundtrip() {
             filter: FilterKind::Pinned,
             query: "beta".into(),
             selected: Some("beta".into()),
+            build_review: None,
         }),
     );
     assert_eq!(state.filter, FilterKind::Pinned);
@@ -708,4 +712,382 @@ fn unicode_width_and_persisted_state_roundtrip() {
         "pinned"
     );
     assert_eq!(parse_ansi_spans("\x1bé正常", Tone::Default)[0].text, "正常");
+}
+
+#[test]
+fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_restart() {
+    let existing = |rev: &str| {
+        let mut item = sample_plugin("existing", true, true, false);
+        item.locked_rev = Some(rev.into());
+        item
+    };
+    let mut state = ManagerState::new(false, false);
+    let init = state.init(
+        Viewport {
+            width: 120,
+            height: 24,
+        },
+        None,
+    );
+    let Effect::StartQuery(list_id, JobRequest::List) = init[0] else {
+        panic!("expected initial list query")
+    };
+    state.on_job_event(JobEvent::Finished {
+        job_id: list_id,
+        result: Ok(JobOutcome::List(vec![existing("1111111111111111")])),
+    });
+    assert!(state.handle_key("w", None).is_empty());
+    assert_eq!(state.status, "No new pending builds");
+
+    state.handle_key("a", None);
+    state.handle_key("", Some("github:example/added"));
+    state.handle_key("enter", None);
+    let add_eff = state.handle_key("y", None);
+    let Effect::StartWrite(add_id, JobRequest::Add { .. }) = add_eff[0] else {
+        panic!("expected Add write")
+    };
+    let refresh = state.on_job_event(JobEvent::Finished {
+        job_id: add_id,
+        result: Ok(JobOutcome::Added {
+            source: "github:example/added".into(),
+            report: SyncReport {
+                synced: vec!["existing".into(), "added".into()],
+                skipped: Vec::new(),
+                manifest_path: PathBuf::from("/tmp/manifest.lua"),
+                reloaded: false,
+                dry_run: false,
+                planned: Vec::new(),
+                pending_builds: vec!["existing".into(), "added".into()],
+            },
+        }),
+    });
+    let Effect::StartQuery(refresh_id, JobRequest::List) = refresh[0] else {
+        panic!("expected post-add refresh")
+    };
+    let persisted = state.on_job_event(JobEvent::Finished {
+        job_id: refresh_id,
+        result: Ok(JobOutcome::List(vec![
+            existing("1111111111111111"),
+            sample_plugin("added", true, true, false),
+        ])),
+    });
+    let Some(Effect::PersistState(saved)) = persisted.into_iter().next() else {
+        panic!("expected persisted state")
+    };
+    assert_eq!(saved.build_review.as_deref(), Some("added"));
+
+    let Node::Page { footer, status, .. } = state.render_view() else {
+        panic!("expected page")
+    };
+    assert!(status.contains("1 pending build"), "{status}");
+    assert!(footer.contains("w Review pending builds (1)"), "{footer}");
+    assert!(footer.contains("B Review all"), "{footer}");
+
+    let mut readonly = ManagerState::new(false, true);
+    let ro_init = readonly.init(
+        Viewport {
+            width: 120,
+            height: 24,
+        },
+        Some(saved.clone()),
+    );
+    let Effect::StartQuery(ro_list, JobRequest::List) = ro_init[0] else {
+        panic!("expected list for readonly")
+    };
+    readonly.on_job_event(JobEvent::Finished {
+        job_id: ro_list,
+        result: Ok(JobOutcome::List(vec![
+            existing("1111111111111111"),
+            sample_plugin("added", true, true, false),
+        ])),
+    });
+    assert!(readonly.handle_key("w", None).is_empty());
+    assert_eq!(readonly.status, "Read-only lockfile");
+
+    let mut restarted = ManagerState::new(false, false);
+    let restart_init = restarted.init(
+        Viewport {
+            width: 120,
+            height: 24,
+        },
+        Some(saved),
+    );
+    let Effect::StartQuery(restart_list, JobRequest::List) = restart_init[0] else {
+        panic!("expected list after restart")
+    };
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: restart_list,
+        result: Ok(JobOutcome::List(vec![
+            existing("1111111111111111"),
+            sample_plugin("added", true, true, false),
+        ])),
+    });
+
+    let scoped_eff = restarted.handle_key("w", None);
+    let Effect::StartQuery(plan_id, JobRequest::BuildPlan { target_id, force }) = &scoped_eff[0]
+    else {
+        panic!("expected scoped build plan")
+    };
+    assert_eq!(target_id.as_deref(), Some("added"));
+    assert!(!force);
+
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: *plan_id,
+        result: Ok(JobOutcome::BuildPlan(BuildPlan {
+            target: Some("added".into()),
+            force: false,
+            plan_hash: "sha256:added".into(),
+            entries: vec![BuildPlanItem {
+                id: "added".into(),
+                rev: "abcdef12".into(),
+                cmd: "sh build.sh".into(),
+                source: "github:example/added".into(),
+                cwd: PathBuf::from("/tmp/store/added"),
+                data_dir: PathBuf::from("/tmp/data/added"),
+                requires_approval: true,
+            }],
+            skipped: Vec::new(),
+        })),
+    });
+    assert!(restarted.handle_key("n", None).is_empty());
+    assert_eq!(restarted.status, "Cancelled");
+
+    let all_eff = restarted.handle_key("B", None);
+    assert!(matches!(
+        all_eff.as_slice(),
+        [Effect::StartQuery(
+            _,
+            JobRequest::BuildPlan {
+                target_id: None,
+                force: false
+            }
+        )]
+    ));
+
+    let again_eff = restarted.handle_key("w", None);
+    let Effect::StartQuery(plan_id2, JobRequest::BuildPlan { target_id, .. }) = &again_eff[1] else {
+        panic!("expected scoped build plan retry after cancel")
+    };
+    assert_eq!(target_id.as_deref(), Some("added"));
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: *plan_id2,
+        result: Ok(JobOutcome::BuildPlan(BuildPlan {
+            target: Some("added".into()),
+            force: false,
+            plan_hash: "sha256:added".into(),
+            entries: vec![BuildPlanItem {
+                id: "added".into(),
+                rev: "abcdef12".into(),
+                cmd: "sh build.sh".into(),
+                source: "github:example/added".into(),
+                cwd: PathBuf::from("/tmp/store/added"),
+                data_dir: PathBuf::from("/tmp/data/added"),
+                requires_approval: true,
+            }],
+            skipped: Vec::new(),
+        })),
+    });
+    let build_eff = restarted.handle_key("y", None);
+    let Effect::StartWrite(build_id, JobRequest::Build { target_id, .. }) = &build_eff[0] else {
+        panic!("expected scoped build write")
+    };
+    assert_eq!(target_id.as_deref(), Some("added"));
+
+    let fail_refresh = restarted.on_job_event(JobEvent::Finished {
+        job_id: *build_id,
+        result: Err(JobFailure::Command {
+            message: "runtime  build failed for 'added' (exit status: 7): sh build.sh\nboom".into(),
+            rollback: None,
+            post_commit: false,
+        }),
+    });
+    let Effect::StartQuery(fail_list, JobRequest::List) = fail_refresh[0] else {
+        panic!("expected list after failed build")
+    };
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: fail_list,
+        result: Ok(JobOutcome::List(vec![
+            existing("1111111111111111"),
+            sample_plugin("added", true, true, false),
+        ])),
+    });
+    let Node::Page { hints, .. } = restarted.render_view() else {
+        panic!("expected build log page")
+    };
+    assert!(hints.iter().any(|h| h.key == "w" && h.label == "Review retry"));
+
+    let retry_eff = restarted.handle_key("w", None);
+    let Effect::StartQuery(retry_plan, JobRequest::BuildPlan { target_id, .. }) = &retry_eff[0]
+    else {
+        panic!("expected retry build plan")
+    };
+    assert_eq!(target_id.as_deref(), Some("added"));
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: *retry_plan,
+        result: Ok(JobOutcome::BuildPlan(BuildPlan {
+            target: Some("added".into()),
+            force: false,
+            plan_hash: "sha256:added2".into(),
+            entries: vec![BuildPlanItem {
+                id: "added".into(),
+                rev: "abcdef12".into(),
+                cmd: "sh build.sh".into(),
+                source: "github:example/added".into(),
+                cwd: PathBuf::from("/tmp/store/added"),
+                data_dir: PathBuf::from("/tmp/data/added"),
+                requires_approval: true,
+            }],
+            skipped: Vec::new(),
+        })),
+    });
+    let stale_list = restarted.handle_call("refresh", &serde_json::json!({}));
+    let Effect::StartQuery(stale_list_id, JobRequest::List) = stale_list[0] else {
+        panic!("expected refresh while review open")
+    };
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: stale_list_id,
+        result: Ok(JobOutcome::List(vec![
+            existing("1111111111111111"),
+            sample_plugin("added", true, true, false),
+        ])),
+    });
+    assert!(matches!(restarted.render_view(), Node::Page { body, .. } if matches!(*body, Node::Confirm { .. })));
+    let ok_eff = restarted.handle_key("y", None);
+    let Effect::StartWrite(ok_id, JobRequest::Build { .. }) = ok_eff[0] else {
+        panic!("expected confirmed retry write")
+    };
+    let done_refresh = restarted.on_job_event(JobEvent::Finished {
+        job_id: ok_id,
+        result: Ok(JobOutcome::Build(BuildReport {
+            built: vec![BuildEntry {
+                id: "added".into(),
+                cmd: "sh build.sh".into(),
+                rev: "abcdef12".into(),
+            }],
+            skipped: Vec::new(),
+            reloaded: false,
+        })),
+    });
+    let Effect::StartQuery(done_list, JobRequest::List) = done_refresh[0] else {
+        panic!("expected list after successful build")
+    };
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: done_list,
+        result: Ok(JobOutcome::List(vec![
+            existing("1111111111111111"),
+            sample_plugin("added", false, true, false),
+        ])),
+    });
+    restarted.handle_key("esc", None);
+    assert!(restarted.handle_key("w", None).is_empty());
+    assert_eq!(restarted.status, "No new pending builds");
+
+    restarted.handle_key("U", None);
+    let upd_eff = restarted.handle_key("y", None);
+    let Effect::StartWrite(upd_id, JobRequest::Update { .. }) = upd_eff[0] else {
+        panic!("expected update write")
+    };
+    let upd_refresh = restarted.on_job_event(JobEvent::Finished {
+        job_id: upd_id,
+        result: Ok(JobOutcome::Update(UpdateReport {
+            updated: vec![UpdateEntry {
+                id: "existing".into(),
+                old_rev: "1111111111111111".into(),
+                new_rev: "2222222222222222".into(),
+                resolved_version: "v2.0.0".into(),
+                changed: true,
+                commits: vec!["feat: change".into()],
+                needs_build: true,
+            }],
+            skipped_pinned: Vec::new(),
+            reloaded: false,
+            pending_builds: vec!["existing".into()],
+        })),
+    });
+    let Effect::StartQuery(upd_list, JobRequest::List) = upd_refresh[0] else {
+        panic!("expected list after update")
+    };
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: upd_list,
+        result: Ok(JobOutcome::List(vec![
+            existing("2222222222222222"),
+            sample_plugin("added", false, true, false),
+        ])),
+    });
+    let changed_eff = restarted.handle_key("w", None);
+    assert!(matches!(
+        changed_eff.as_slice(),
+        [Effect::StartQuery(
+            _,
+            JobRequest::BuildPlan {
+                target_id: Some(target),
+                force: false
+            }
+        )] if target == "existing"
+    ));
+}
+
+#[test]
+fn list_reconciliation_does_not_overwrite_open_confirm_or_non_list_page() {
+    let mut state = ManagerState::new(false, false);
+    state.resize(120, 24);
+    state.plugins = vec![sample_plugin("alpha", true, true, false)];
+    state.selected_id = Some("alpha".into());
+
+    let sync_eff = state.handle_key("s", None);
+    assert!(sync_eff.is_empty());
+    let start = state.handle_key("y", None);
+    let Effect::StartWrite(sync_id, JobRequest::Sync { .. }) = start[0] else {
+        panic!("expected sync write")
+    };
+    let refresh = state.on_job_event(JobEvent::Finished {
+        job_id: sync_id,
+        result: Ok(JobOutcome::Sync(SyncReport {
+            synced: vec!["alpha".into(), "beta".into()],
+            skipped: Vec::new(),
+            manifest_path: PathBuf::from("/tmp/manifest.lua"),
+            reloaded: false,
+            dry_run: false,
+            planned: Vec::new(),
+            pending_builds: vec!["alpha".into(), "beta".into()],
+        })),
+    });
+    let Effect::StartQuery(refresh_id, JobRequest::List) = refresh[0] else {
+        panic!("expected post-sync refresh")
+    };
+
+    state.handle_key("enter", None);
+    state.on_job_event(JobEvent::Finished {
+        job_id: refresh_id,
+        result: Ok(JobOutcome::List(vec![
+            sample_plugin("alpha", true, true, false),
+            sample_plugin("beta", true, true, false),
+        ])),
+    });
+    assert!(matches!(state.render_view(), Node::Page { body, .. } if matches!(*body, Node::KvList { .. })));
+
+    let plan_eff = state.handle_key("w", None);
+    let Effect::StartQuery(plan_id, JobRequest::BuildPlan { target_id, .. }) = &plan_eff[0] else {
+        panic!("expected scoped plan from details")
+    };
+    assert_eq!(target_id.as_deref(), Some("beta"));
+    state.on_job_event(JobEvent::Finished {
+        job_id: *plan_id,
+        result: Ok(JobOutcome::BuildPlan(BuildPlan {
+            target: Some("beta".into()),
+            force: false,
+            plan_hash: "sha256:beta".into(),
+            entries: vec![BuildPlanItem {
+                id: "beta".into(),
+                rev: "abcdef12".into(),
+                cmd: "sh build.sh".into(),
+                source: "github:example/beta".into(),
+                cwd: PathBuf::from("/tmp/store/beta"),
+                data_dir: PathBuf::from("/tmp/data/beta"),
+                requires_approval: true,
+            }],
+            skipped: Vec::new(),
+        })),
+    });
+    assert!(matches!(state.render_view(), Node::Page { body, .. } if matches!(*body, Node::Confirm { .. })));
 }

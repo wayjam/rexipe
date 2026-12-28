@@ -141,6 +141,8 @@ pub struct SyncPlanItem {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SyncReport {
+    #[serde(default)]
+    pub pending_builds: Vec<String>,
     pub synced: Vec<String>,
     pub skipped: Vec<String>,
     pub manifest_path: PathBuf,
@@ -480,6 +482,7 @@ fn sync_dry_run(
         reloaded: false,
         dry_run: true,
         planned,
+        pending_builds: Vec::new(),
     })
 }
 
@@ -840,6 +843,7 @@ fn sync_inner_with_sink(
         None
     };
 
+    let pending_builds = super::build::pending_builds(&resolved_plugins);
     let skipped_ids = skipped_plugin_ids(&cfg, current_os);
     let reloaded = commit_generation_and_reload(
         backup,
@@ -858,5 +862,6 @@ fn sync_inner_with_sink(
         reloaded,
         dry_run: false,
         planned: Vec::new(),
+        pending_builds,
     })
 }

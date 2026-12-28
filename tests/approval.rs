@@ -1,5 +1,5 @@
 use rexipe::commands::{
-    cmd_build, cmd_build_plan, cmd_build_with_sink, cmd_sync, cmd_update, BuildOptions,
+    cmd_add, cmd_build, cmd_build_plan, cmd_build_with_sink, cmd_sync, cmd_update, BuildOptions,
     RuntimePaths,
 };
 use rexipe::error::RexipeError;
@@ -313,4 +313,60 @@ fn build_drains_stdout_and_stderr_without_deadlock() {
         .count();
     assert_eq!(stdout, 20000);
     assert_eq!(stderr, 20000);
+}
+
+#[test]
+fn add_sync_update_and_failed_build_report_pending_builds_and_command() {
+    let upstream_a = TempDir::new().unwrap();
+    init_local_git_repo(upstream_a.path());
+    fs::write(upstream_a.path().join("init.lua"), "return {}\n").unwrap();
+    run_git(upstream_a.path(), &["add", "."]);
+    run_git(upstream_a.path(), &["commit", "-m", "v1"]);
+
+    let upstream_b = TempDir::new().unwrap();
+    init_local_git_repo(upstream_b.path());
+    fs::write(upstream_b.path().join("init.lua"), "return {}\n").unwrap();
+    run_git(upstream_b.path(), &["add", "."]);
+    run_git(upstream_b.path(), &["commit", "-m", "v1"]);
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &paths.config_path,
+        format!(
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nbuild = \"echo built-a\"\n",
+            upstream_a.path().display()
+        ),
+    )
+    .unwrap();
+
+    let synced = cmd_sync(&paths, false, true).unwrap();
+    assert_eq!(synced.pending_builds, vec!["alpha"]);
+
+    let added = cmd_add(
+        &paths,
+        &format!("git:{}", upstream_b.path().display()),
+        Some("beta"),
+        None,
+        Some("echo failing-step >&2; exit 7"),
+        true,
+    )
+    .unwrap();
+    assert_eq!(added.pending_builds, vec!["alpha", "beta"]);
+
+    fs::write(upstream_b.path().join("extra.txt"), "v2").unwrap();
+    run_git(upstream_b.path(), &["add", "."]);
+    run_git(upstream_b.path(), &["commit", "-m", "v2"]);
+    let updated = cmd_update(&paths, Some("beta"), true).unwrap();
+    assert_eq!(updated.pending_builds, vec!["alpha", "beta"]);
+
+    let err = cmd_build(&paths, Some("beta"), true, false, true).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("beta"), "{message}");
+    assert!(message.contains("echo failing-step >&2; exit 7"), "{message}");
+    assert!(message.contains("failing-step"), "{message}");
 }
