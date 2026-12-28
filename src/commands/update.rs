@@ -15,6 +15,7 @@ use crate::git::{
     CheckoutStatus, GitRunner,
 };
 use crate::model::config::{TargetOs, UserPluginSpec};
+use crate::model::history::HistoryOperation;
 use crate::model::lockfile::LockedPlugin;
 use crate::model::source::PluginId;
 use crate::progress::{NoopSink, ProgressSink};
@@ -66,11 +67,13 @@ pub fn cmd_update_with_sink(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ExactTarget {
     pub rev: String,
     pub resolved_version: String,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(super) enum UpdateSelection<'a> {
     Latest(Option<&'a str>),
     Exact(&'a BTreeMap<PluginId, ExactTarget>),
@@ -469,6 +472,16 @@ pub(super) fn update(
         }
 
         for (dep_id, dep_spec) in next_discovered {
+            if exact.is_some() {
+                let dep_repo = paths.store_dir().join(dep_id.as_str());
+                let already_installed = dep_spec.source.is_local()
+                    || (dep_repo.is_dir() && lockfile.find(&dep_id).is_some());
+                if !already_installed {
+                    return Err(RexipeError::Config(format!(
+                        "exact update rejected newly discovered dependency '{dep_id}' requiring installation"
+                    )));
+                }
+            }
             effective_specs.insert(dep_id, dep_spec);
         }
     }
@@ -483,6 +496,18 @@ pub(super) fn update(
     let lock_text = lockfile.to_toml_string().map_err(RexipeError::Runtime)?;
     let pending_builds = super::build::pending_builds(&resolved_plugins);
     let skipped_ids = skipped_plugin_ids(&cfg, current_os);
+    let default_detail = match selection {
+        UpdateSelection::Latest(None) => Some("update all".into()),
+        UpdateSelection::Latest(Some(id)) => Some(format!("update {id}")),
+        UpdateSelection::Exact(targets) => Some(format!(
+            "update {}",
+            targets
+                .keys()
+                .map(PluginId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    };
     let reloaded = commit_generation_and_reload(
         backup,
         paths,
@@ -491,6 +516,8 @@ pub(super) fn update(
         &skipped_ids,
         Some(&lock_text),
         no_reload,
+        HistoryOperation::Update,
+        default_detail,
     )?;
 
     Ok(UpdateReport {

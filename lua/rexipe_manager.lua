@@ -251,7 +251,8 @@ local manager = {
   title = "Plugin Manager",
   methods = {
     refresh = method("refresh"), outdated = method("outdated"), doctor = method("doctor"),
-    services = method("services"), select = method("select", "id"), filter = method("filter", "query"),
+    services = method("services"), history = method("history"), select = method("select", "id"),
+    filter = method("filter", "query"),
   },
   create = function(self)
     local s = self.state

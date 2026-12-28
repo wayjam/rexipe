@@ -78,6 +78,10 @@ pub fn unique_temp_path(target: &Path) -> PathBuf {
 }
 
 pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), RexipeError> {
+    write_bytes_atomic(path, content.as_bytes())
+}
+
+pub fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), RexipeError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|source| RexipeError::Io {
@@ -92,7 +96,7 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), RexipeError> 
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(content)?;
         file.sync_all()?;
         Ok(())
     })();

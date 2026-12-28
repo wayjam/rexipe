@@ -1,3 +1,4 @@
+use super::history::mark_history_cleanup_failed;
 use super::paths::{is_config_readonly, read_optional, RuntimePaths};
 use super::sync::{sync_inner, SyncReport};
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
@@ -7,6 +8,7 @@ use crate::config_edit::{
 use crate::error::{CleanupFailure, PostCommitFailure, RexipeError};
 use crate::fs_util::ProcessLock;
 use crate::manifest_gen::escape_lua_string;
+use crate::model::history::HistoryOperation;
 use crate::model::source::{
     home_dir, validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
 };
@@ -75,7 +77,15 @@ pub fn cmd_add_with_options(
     let updated = add_plugin_to_toml_with_target(&existing, &id, &source, &target, build_raw)?;
     GenerationBackup::run(|backup| {
         backup.replace(paths.config_path.clone(), Some(&updated), None)?;
-        sync_inner(paths, false, no_reload, &[], backup)
+        sync_inner(
+            paths,
+            false,
+            no_reload,
+            &[],
+            backup,
+            HistoryOperation::Add,
+            Some(format!("add {id}")),
+        )
     })
 }
 
@@ -174,7 +184,15 @@ pub fn cmd_init(paths: &RuntimePaths, no_sync: bool) -> Result<InitReport, Rexip
         let synced = if no_sync {
             false
         } else {
-            sync_inner(paths, false, true, &[], backup)?;
+            sync_inner(
+                paths,
+                false,
+                true,
+                &[],
+                backup,
+                HistoryOperation::Sync,
+                Some("init".into()),
+            )?;
             true
         };
 
@@ -231,7 +249,11 @@ pub fn cmd_remove_many<S: AsRef<str>>(
         per_file.entry(target_file).or_default().push(id.clone());
     }
 
-    let report = GenerationBackup::run(|backup| {
+    let remove_detail = format!(
+        "remove {}",
+        ids.iter().map(PluginId::as_str).collect::<Vec<_>>().join(", ")
+    );
+    let (report, history_entry_id) = GenerationBackup::run(|backup| {
         for (target_file, file_ids) in per_file {
             let mut content =
                 fs::read_to_string(&target_file).map_err(|source| RexipeError::Io {
@@ -243,7 +265,16 @@ pub fn cmd_remove_many<S: AsRef<str>>(
             }
             backup.replace(target_file, Some(&content), None)?;
         }
-        sync_inner(paths, false, no_reload, &ids, backup)
+        let report = sync_inner(
+            paths,
+            false,
+            no_reload,
+            &ids,
+            backup,
+            HistoryOperation::Remove,
+            Some(remove_detail),
+        )?;
+        Ok((report, backup.history_entry_id()))
     })?;
 
     let mut cleanup_failures = Vec::new();
@@ -258,6 +289,14 @@ pub fn cmd_remove_many<S: AsRef<str>>(
     }
 
     if !cleanup_failures.is_empty() {
+        if let Some(entry_id) = history_entry_id {
+            let summary = cleanup_failures
+                .iter()
+                .map(|f| format!("{} '{}': {}", f.operation, f.id, f.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let _ = mark_history_cleanup_failed(paths, entry_id, summary);
+        }
         return Err(RexipeError::PostCommit(Box::new(PostCommitFailure {
             operation: "service_cleanup".to_string(),
             failures: cleanup_failures,
@@ -303,8 +342,17 @@ pub fn cmd_set_plugin_flag(
         source,
     })?;
     let updated = set_plugin_bool_field(&existing, &id, field.key(), value)?;
+    let flag_detail = format!("{} {}={}", id, field.key(), value);
     GenerationBackup::run(|backup| {
         backup.replace(target_file, Some(&updated), None)?;
-        sync_inner(paths, false, no_reload, &[], backup)
+        sync_inner(
+            paths,
+            false,
+            no_reload,
+            &[],
+            backup,
+            HistoryOperation::ToggleFlag,
+            Some(flag_detail),
+        )
     })
 }

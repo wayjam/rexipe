@@ -1,5 +1,6 @@
 mod build;
 mod daemon;
+mod history;
 mod inspect;
 mod mutate;
 mod paths;
@@ -15,6 +16,10 @@ pub use build::{
     BuildPlanItem, BuildReport,
 };
 pub use daemon::{DaemonOwner, DaemonState, DaemonStatus};
+pub use history::{
+    apply_restore, apply_restore_by_id, cmd_history, preview_restore, HistoryReport,
+    HistoryWarning, RestoreDeclarationPlan, RestorePlan, RestoreReport,
+};
 pub use inspect::{cmd_clean, cmd_doctor, cmd_list, CleanReport, DoctorReport, PluginListItem};
 pub use mutate::{
     cmd_add, cmd_add_with_options, cmd_init, cmd_remove, cmd_remove_many, cmd_set_plugin_flag,
