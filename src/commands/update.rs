@@ -8,6 +8,7 @@ use super::transaction::{
     GenerationBackup,
 };
 use crate::adapter::AdapterRegistry;
+use crate::build_state::evaluate_build_readiness;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
@@ -231,7 +232,13 @@ pub(super) fn update(
                         let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
                         let detail;
                         if let Some(entry) = &locked_entry {
-                            resolved.ready = entry.is_ready(&build_hash);
+                            let readiness = evaluate_build_readiness(
+                                &resolved,
+                                Some(entry),
+                                Some(&entry.rev),
+                                false,
+                            )?;
+                            resolved.ready = readiness.is_ready();
                             detail = format!(
                                 "rev {} tree {}",
                                 short_rev(&entry.rev),
@@ -257,7 +264,13 @@ pub(super) fn update(
                                 release_assets: resolved.release_asset_hashes.clone(),
                                 target: Some(spec.target()),
                             };
-                            resolved.ready = new_entry.is_ready(&build_hash);
+                            let readiness = evaluate_build_readiness(
+                                &resolved,
+                                Some(&new_entry),
+                                Some(&rev),
+                                false,
+                            )?;
+                            resolved.ready = readiness.is_ready();
                             lockfile.upsert(new_entry);
                             detail =
                                 format!("rev {} tree {}", short_rev(&rev), short_rev(&tree_hash));
@@ -315,15 +328,6 @@ pub(super) fn update(
 
                         let built_rev = if build_hash.is_empty() {
                             new_rev.clone()
-                        } else if let Some(prev) = &old_entry {
-                            if prev.rev == new_rev
-                                && prev.build_cmd_hash == build_hash
-                                && prev.built_rev == new_rev
-                            {
-                                new_rev.clone()
-                            } else {
-                                String::new()
-                            }
                         } else {
                             String::new()
                         };
@@ -342,7 +346,13 @@ pub(super) fn update(
                             target: Some(spec.target()),
                         };
 
-                        let needs_build = new_entry.needs_build(&build_hash);
+                        let readiness = evaluate_build_readiness(
+                            &resolved,
+                            Some(&new_entry),
+                            Some(&new_rev),
+                            false,
+                        )?;
+                        let needs_build = readiness.needs_build();
                         resolved.ready = !needs_build;
                         let commits = GitRunner::commit_summary(&repo_dir, &old_rev, &new_rev);
                         let changed = old_rev != new_rev;

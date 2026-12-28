@@ -1,17 +1,20 @@
 use super::paths::{
-    is_config_readonly, load_lockfile, load_user_config, resolve_effective_plugin_root,
-    skipped_plugin_ids, RuntimePaths,
+    load_lockfile, load_user_config, resolve_effective_plugin_root, skipped_plugin_ids,
+    RuntimePaths,
 };
 use super::transaction::{
     collect_active_specs, commit_generation_and_reload, Discovery, GenerationBackup,
 };
 use crate::adapter::AdapterRegistry;
+use crate::build_state::{
+    build_receipt_path, evaluate_build_readiness, make_build_receipt, missing_build_outputs,
+    remove_build_receipt, ResolvedBuildOutput,
+};
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
-use crate::git::{compute_build_cmd_hash, GitRunner};
+use crate::git::GitRunner;
 use crate::model::config::{TargetOs, UserConfig};
 use crate::model::ir::ResolvedPlugin;
-use crate::model::lockfile::Lockfile;
 use crate::model::source::PluginId;
 use crate::progress::{NoopSink, ProgressEvent, ProgressSink};
 use serde::{Deserialize, Serialize};
@@ -46,6 +49,8 @@ pub struct BuildPlanItem {
     pub source: String,
     pub cwd: PathBuf,
     pub data_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
     pub requires_approval: bool,
 }
 
@@ -94,10 +99,16 @@ pub fn cmd_build_plan(
     Ok(prepare(paths, target_id, force)?.plan)
 }
 
+struct PreparedPlanItem {
+    id: PluginId,
+    outputs: Vec<ResolvedBuildOutput>,
+    plan: BuildPlanItem,
+}
+
 struct PreparedBuild {
     cfg: UserConfig,
-    lock: Lockfile,
     plugins: Vec<ResolvedPlugin>,
+    items: Vec<PreparedPlanItem>,
     plan: BuildPlan,
 }
 
@@ -118,7 +129,7 @@ fn prepare(
             )));
         }
     }
-    let mut lock = load_lockfile(&paths.lockfile_path)?.ok_or_else(|| {
+    let lock = load_lockfile(&paths.lockfile_path)?.ok_or_else(|| {
         RexipeError::Drift(format!(
             "missing lockfile at {}; run sync first",
             paths.lockfile_path.display()
@@ -128,6 +139,7 @@ fn prepare(
     let config_dir = paths.config_dir();
     let mut plugins = Vec::new();
     let mut entries = Vec::new();
+    let mut items = Vec::new();
     let mut skipped = Vec::new();
     for (id, (spec, _)) in &specs {
         if !spec.enabled || !spec.applies_to_os(os) {
@@ -142,42 +154,66 @@ fn prepare(
             )));
         }
         let mut plugin = registry.resolve(id, spec, &root, &data_dir, &config_dir)?;
-        if !dev && !spec.source.is_local() {
+        let is_local = dev || spec.source.is_local();
+        if !is_local {
             let selected = filter.as_ref().is_none_or(|t| t == id);
             if let Some(cmd) = &plugin.build_cmd {
-                let hash = compute_build_cmd_hash(Some(cmd));
-                let entry = lock
-                    .plugin
-                    .iter_mut()
-                    .find(|e| &e.id == id)
-                    .ok_or_else(|| {
+                let locked = lock.find(id);
+                if selected {
+                    let entry = locked.ok_or_else(|| {
                         RexipeError::Drift(format!(
                             "plugin '{id}' missing from lockfile; run sync first"
                         ))
                     })?;
-                let pending = entry.needs_build(&hash);
-                if selected && (force || pending) {
                     let head = GitRunner::rev_parse_head(&paths.store_dir().join(id.as_str()))?;
                     if head != entry.rev || entry.source != spec.source {
-                        return Err(RexipeError::Drift(format!("plugin '{id}' checkout or source differs from locked rev ({}); run sync first", entry.rev)));
+                        return Err(RexipeError::Drift(format!(
+                            "plugin '{id}' checkout or source differs from locked rev ({}); run sync first",
+                            entry.rev
+                        )));
                     }
-                    entries.push(BuildPlanItem {
-                        id: id.to_string(),
-                        rev: head,
-                        cmd: cmd.clone(),
-                        source: spec.source.canonical_string(),
-                        cwd: root,
-                        data_dir,
-                        requires_approval: pending,
-                    });
-                    entry.build_cmd_hash = hash;
-                    entry.built_rev.clone_from(&entry.rev);
-                    plugin.ready = true;
-                } else {
-                    plugin.ready = !pending;
-                    if selected {
+                    let readiness =
+                        evaluate_build_readiness(&plugin, Some(entry), Some(&head), false)?;
+                    let pending = readiness.needs_build();
+                    if force || pending {
+                        let output_specs: Vec<String> = plugin
+                            .build_outputs
+                            .iter()
+                            .map(|output| output.spec.clone())
+                            .collect();
+                        let plan_item = BuildPlanItem {
+                            id: id.to_string(),
+                            rev: head,
+                            cmd: cmd.clone(),
+                            source: spec.source.canonical_string(),
+                            cwd: root,
+                            data_dir,
+                            outputs: output_specs,
+                            requires_approval: pending,
+                        };
+                        items.push(PreparedPlanItem {
+                            id: id.clone(),
+                            outputs: plugin.build_outputs.clone(),
+                            plan: BuildPlanItem {
+                                id: plan_item.id.clone(),
+                                rev: plan_item.rev.clone(),
+                                cmd: plan_item.cmd.clone(),
+                                source: plan_item.source.clone(),
+                                cwd: plan_item.cwd.clone(),
+                                data_dir: plan_item.data_dir.clone(),
+                                outputs: plan_item.outputs.clone(),
+                                requires_approval: plan_item.requires_approval,
+                            },
+                        });
+                        entries.push(plan_item);
+                        plugin.ready = true;
+                    } else {
+                        plugin.ready = true;
                         skipped.push(id.to_string());
                     }
+                } else {
+                    let readiness = evaluate_build_readiness(&plugin, locked, None, false)?;
+                    plugin.ready = readiness.is_ready();
                 }
             } else if selected {
                 skipped.push(id.to_string());
@@ -197,8 +233,8 @@ fn prepare(
     };
     Ok(PreparedBuild {
         cfg,
-        lock,
         plugins,
+        items,
         plan,
     })
 }
@@ -214,8 +250,8 @@ pub fn cmd_build_with_sink(
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
     let PreparedBuild {
         cfg,
-        lock,
         plugins,
+        items,
         plan,
     } = prepare(paths, options.target_id, options.force)?;
     if let Some(expected) = options.expect_plan {
@@ -228,26 +264,39 @@ pub fn cmd_build_with_sink(
     }
     if !options.approve {
         if let Some(item) = plan.entries.iter().find(|item| item.requires_approval) {
-            return Err(RexipeError::Drift(format!("plugin '{}' requires confirmation before running build command '{}'; re-run with --yes", item.id, item.cmd)));
+            return Err(RexipeError::Drift(format!(
+                "plugin '{}' requires confirmation before running build command '{}'; re-run with --yes",
+                item.id, item.cmd
+            )));
         }
     }
-    if !plan.entries.is_empty() && is_config_readonly(&paths.lockfile_path) {
-        return Err(RexipeError::Config(format!(
-            "{} is read-only or a symlink",
-            paths.lockfile_path.display()
-        )));
-    }
     let mut built = Vec::new();
-    for item in plan.entries {
+    let mut receipts_to_commit = Vec::new();
+    for prepared in items {
+        let item = prepared.plan;
         fs::create_dir_all(&item.data_dir).map_err(|source| RexipeError::Io {
             path: item.data_dir.clone(),
             source,
         })?;
+        // Invalidate any prior local receipt before running the command so a
+        // failed rebuild at the same commit cannot leave stale readiness behind.
+        remove_build_receipt(&item.data_dir)?;
         sink.emit(ProgressEvent::StageStart {
             id: item.id.clone(),
             stage: "build".into(),
         });
-        let result = execute(&item, options.stream_output, sink);
+        let result = execute(&item, options.stream_output, sink).and_then(|()| {
+            let missing = missing_build_outputs(&prepared.outputs, &item.cwd, &item.data_dir);
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(RexipeError::Runtime(format!(
+                    "build for '{}' finished but declared output(s) missing: {}",
+                    item.id,
+                    missing.join(", ")
+                )))
+            }
+        });
         let detail = match &result {
             Ok(()) => format!("rev {}", item.rev),
             Err(e) => format!("failed: {e}"),
@@ -258,6 +307,9 @@ pub fn cmd_build_with_sink(
             detail,
         });
         result?;
+        let receipt = make_build_receipt(&prepared.id, &item.rev, &item.cmd, &prepared.outputs);
+        let receipt_text = receipt.to_toml_string().map_err(RexipeError::Runtime)?;
+        receipts_to_commit.push((build_receipt_path(&item.data_dir), receipt_text));
         built.push(BuildEntry {
             id: item.id,
             cmd: item.cmd,
@@ -267,16 +319,18 @@ pub fn cmd_build_with_sink(
     let reloaded = if built.is_empty() {
         false
     } else {
-        let text = lock.to_toml_string().map_err(RexipeError::Runtime)?;
         let skipped = skipped_plugin_ids(&cfg, TargetOs::current());
         GenerationBackup::run(|backup| {
+            for (receipt_path, receipt_text) in &receipts_to_commit {
+                backup.replace(receipt_path.clone(), Some(receipt_text.as_str()), None)?;
+            }
             commit_generation_and_reload(
                 backup,
                 paths,
                 &cfg,
                 plugins,
                 &skipped,
-                Some(&text),
+                None,
                 options.no_reload,
             )
         })?
@@ -300,6 +354,7 @@ fn execute(
         .env("REXIPE_PLUGIN_ID", id)
         .env("REXIPE_PLUGIN_DIR", &item.cwd)
         .env("REXIPE_DATA_DIR", &item.data_dir)
+        .env("REXIPE_BIN_DIR", item.data_dir.join("bin"))
         .stdin(Stdio::null());
     if inherit {
         eprintln!("[rexipe] building '{id}': {}", item.cmd);

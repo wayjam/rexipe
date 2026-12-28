@@ -29,6 +29,7 @@ os = ["macos", "linux"]
 main = "optional_module"
 config = "hooks/optional.lua"
 build = "optional shell override"
+build_outputs = ["$BIN_DIR/tool", "dist/index.js", "node_modules/"] # optional artifact override
 deps = ["base-plugin"]
 opts = {}
 ```
@@ -65,9 +66,11 @@ Invariants:
 - `target` records the configured target as `default`, `version:<expression>`, or `branch:<name>`. Normal sync reuses the locked commit while the target is unchanged. When the declaration changes, normal sync resolves the new target and updates the lock. Locked sync rejects known target drift. Older entries can omit `target`.
 - `tree_hash` hashes sorted Git-tracked relative paths and file contents (via `git ls-files -z`), so untracked or gitignored build artifacts such as `node_modules/` created by `build = "npm ci"` do not trigger drift under `--locked`.
 - `build_cmd_hash` hashes the trimmed build command string with SHA-256.
-- `release_assets` records normalized `sha256:<hex>` digests declared in `rex-plugin.toml`; `--locked` sync and `doctor` flag drift if manifest asset hashes diverge from the lockfile.
-- A plugin with a build command is ready only when `built_rev == rev` and `build_cmd_hash` matches the current command hash.
-- Unbuilt plugins stay out of `manifest.plugins` until `rexipe build --yes` succeeds, and appear in `manifest.inactive` with state `"pending_build"`.
+- `built_rev` is retained as a legacy advisory field for older lockfile readers and never grants local build readiness in a fresh data directory.
+- `release_assets` records normalized `sha256:<hex>` digests declared in `rex-plugin.toml`; `--locked` sync and `doctor` flag drift if manifest asset hashes diverge from the lockfile, and `doctor` verifies existing asset files against their declared SHA-256 digest.
+- Local build readiness is stored per data directory in `<data_dir>/data/<id>/build-receipt.toml` (`schema = 1`, `id`, `rev`, `build_cmd_hash`, `platform`, `outputs_hash`, `verified_outputs`). A plugin with an effective build command is ready only when its local receipt matches the current commit, trimmed command hash, `<os>-<arch>` platform, and declared build outputs hash, and every declared build output exists with matching type inside its owning root.
+- `rexipe build --yes` writes local receipts and `manifest.lua` transactionally without mutating `plugins.lock`, so approved local builds succeed even when `plugins.lock` is read-only or symlinked. Starting a build invalidates any pre-existing local receipt for that plugin so a failed rebuild at the same commit cannot keep stale readiness.
+- Unbuilt plugins stay out of `manifest.plugins` until `rexipe build --yes` succeeds, and appear in `manifest.inactive` with state `"pending_build"`. `rexipe service enable` / `run` also require local build readiness. `rexipe rollback` refuses to restore a previous manifest that marks a built plugin ready when the local receipt does not match the restored commit or declared outputs.
 
 ## 3. Native plugin manifest (`rex-plugin.toml`)
 
@@ -93,6 +96,10 @@ plugins = ["rex-notify"]
 
 [build]
 cmd = "make release"
+# Optional explicit artifact declarations (strings or `{ path = "...", kind = "file" | "dir" }`):
+# trailing "/" implies kind = "dir". Paths resolve relative to the plugin checkout root
+# (or `$PLUGIN_DIR/`), `$DATA_DIR/`, or `$BIN_DIR/` (`$DATA_DIR/bin`).
+outputs = ["$BIN_DIR/my-tool", "dist/bundle.js", "node_modules/"]
 
 [[blocks]]
 name = "my-block"
@@ -132,6 +139,7 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 - `[release.assets."<os>-<arch>"]` downloads `https://` or `file://` binaries, verifies SHA-256 before moving into place, and marks them executable.
 - `[dependencies.<id>]` resolves transitive Git dependencies across sync, update, and build waves, rejects conflicting source URLs or incompatible version constraints, locks them, and orders them before dependents in `manifest.lua`.
 - `[optional]` lists optional plugin IDs in `plugins = [...]`. When an optional plugin is enabled and present in the resolved graph, `rexipe` orders it before its consumer and rejects cycles formed through present optional dependencies. Missing, disabled, or OS-skipped optional plugins do not fail sync or block consumer loading.
+- `[build]` runs via `sh -c <cmd>` with working directory set to the plugin checkout and environment variables `REXIPE_PLUGIN_ID`, `REXIPE_PLUGIN_DIR`, `REXIPE_DATA_DIR`, and `REXIPE_BIN_DIR`. Optional `outputs` entries validate relative paths without `..`, absolute paths, `\`, or unknown `$VAR` prefixes; readiness checks file/directory presence and canonical root containment without executable permission probes. Setting `build_outputs` in `plugins.toml` replaces manifest `outputs` (`build_outputs = []` clears them); setting `build = ""` disables the manifest build command.
 - `[service]` (and legacy `[events]`) are opt-in and never start automatically; use `rexipe service enable/disable/status/run <id>`.
 
 ## 4. Runtime loader (`manifest.lua`, `loader.lua`, `ui.lua`, and `rexipe_manager.lua`)
@@ -200,7 +208,7 @@ Public fields and functions on `rexipe`:
 
 ## 7. Machine interface v1
 
-`list` includes `editable` for each plugin. It is false for transitive dependencies and for declarations in read-only or symlinked files. Lockfile access is checked separately. `clean --dry-run` returns sorted `removed_dirs`. To approve that exact set, pass one `--expect-dir PATH` per directory to `clean`. A mismatch exits with drift before deletion.
+`list` includes `editable`, `needs_build`, `build_status` (`"not_required"`, `"pending_build"`, `"built_unverified"`, or `"artifacts_verified"`), and optional `missing_build_outputs` for each plugin. `editable` is false for transitive dependencies and for declarations in read-only or symlinked files. Lockfile access is checked separately; approved local builds do not modify `plugins.lock`. `clean --dry-run` returns sorted `removed_dirs`. To approve that exact set, pass one `--expect-dir PATH` per directory to `clean`. A mismatch exits with drift before deletion.
 
 `list.installed` describes the plugin checkout. `list.daemon` is `null` when no daemon is known. Otherwise it contains `owner` (`rexipe` or `external`) and `state` (`running`, `stopped`, `not_configured` or `unknown`). For Rexume, this reflects the daemon lock in its default `$HOME/.local/state/rexume` directory. The lock indicates that the daemon process is alive. Rex server connectivity and alternate state directories are outside this probe.
 
@@ -218,6 +226,6 @@ Each invocation has one stream. Every line is a JSON object with integer `v` equ
 
 `sync`, `update`, `outdated`, and `build` can emit progress. A successful process exits 0. Errors carry `error.code`, `error.exit_code`, and display-only `error.message`. Codes are `config`, `drift`, `source`, `dependencies`, `adapter`, `git`, `io`, `runtime`, `plan_changed`, `doctor_failed`, and `post_commit`. A missing terminal record or exit status inconsistent with `ok` means the result is unknown. Refresh the snapshot before choosing another operation.
 
-`build [id] --plan` returns `target`, `force`, `entries`, `skipped`, and opaque `plan_hash`. Each entry contains `id`, `source`, `rev`, `cwd`, `data_dir`, `cmd`, and `requires_approval`. Display the complete command before approving. Use the same target and force flag with `--yes --expect-plan HASH`. Event mode requires the hash with `--yes`. The CLI recomputes the ordered plan under the process lock and rejects a mismatch before starting any command. A new revision or changed command needs approval. This check covers the plan fields. Build scripts still run with the user's privileges and can modify files outside the checkout.
+`build [id] --plan` returns `target`, `force`, `entries`, `skipped`, and opaque `plan_hash`. Each entry contains `id`, `source`, `rev`, `cwd`, `data_dir`, `cmd`, optional `outputs`, and `requires_approval`. Display the complete command before approving. Use the same target and force flag with `--yes --expect-plan HASH`. Event mode requires the hash with `--yes`. The CLI recomputes the ordered plan under the process lock and rejects a mismatch before starting any command. A new revision, changed command, or changed declared outputs needs approval. This check covers all plan fields including `outputs`. Build scripts still run with the user's privileges and can modify files outside the checkout.
 
 A failed generation operation can include `rollback` with `status` equal to `restored` or `incomplete`, `files_restored`, `checkouts_restored`, and `errors`. The lock covers cooperating processes using the same data directory. Recovery applies to handled errors. Process termination, downloaded assets, build effects, and OS services are outside this guarantee. `remove` disables services after commit. `clean --lock` writes the pruned lock before deleting checkouts. A `post_commit` error includes `post_commit.failures` with `id`, `operation`, and `message`. Retry the failed cleanup separately. Never assume a failed exit implies unchanged configuration.

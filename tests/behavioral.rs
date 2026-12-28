@@ -37,6 +37,7 @@ fn dummy_spec(source: &str, adapter: AdapterPreference) -> UserPluginSpec {
         main: None,
         config: None,
         build: None,
+        build_outputs: None,
         deps: Vec::new(),
         opts: toml::Value::Table(toml::map::Map::new()),
     }
@@ -63,6 +64,7 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
         version: None,
         transitive_deps: std::collections::BTreeMap::new(),
         build_cmd: None,
+        build_outputs: Vec::new(),
         required_bins: Vec::new(),
         deps: deps.iter().map(|d| PluginId::new(*d).unwrap()).collect(),
         ready: true,
@@ -128,9 +130,8 @@ fn plugin_id_and_source_boundary_validation() {
 #[test]
 fn lockfile_round_trip_and_build_gating() {
     let build_hash = compute_build_cmd_hash(Some("make release"));
-    let other_hash = compute_build_cmd_hash(Some("make evil"));
 
-    let mut locked = LockedPlugin {
+    let locked = LockedPlugin {
         id: PluginId::new("fast-tool").unwrap(),
         source: "github:alice/fast-tool".parse().unwrap(),
         subdir: String::new(),
@@ -139,23 +140,32 @@ fn lockfile_round_trip_and_build_gating() {
         rev: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         tree_hash: "sha256:1234".to_string(),
         build_cmd_hash: build_hash.clone(),
-        built_rev: String::new(),
+        built_rev: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         release_assets: std::collections::BTreeMap::new(),
         target: None,
     };
-
-    assert!(locked.needs_build(&build_hash));
-    assert!(!locked.is_ready(&build_hash));
-
-    locked.built_rev = locked.rev.clone();
-    assert!(locked.is_ready(&build_hash));
-    assert!(!locked.is_ready(&other_hash));
 
     let mut lockfile = Lockfile::default();
     lockfile.upsert(locked.clone());
     let serialized = lockfile.to_toml_string().unwrap();
     let parsed = Lockfile::parse_toml(&serialized).unwrap();
     assert_eq!(parsed.find(&locked.id), Some(&locked));
+
+    // Portable legacy `built_rev` never grants readiness in a fresh local data directory.
+    let tmp = TempDir::new().unwrap();
+    let mut resolved = dummy_resolved("fast-tool", &[]);
+    resolved.plugin_dir = tmp.path().join("checkout");
+    resolved.data_dir = tmp.path().join("data/fast-tool");
+    resolved.build_cmd = Some("make release".to_string());
+    let readiness = rexipe::build_state::evaluate_build_readiness(
+        &resolved,
+        Some(&locked),
+        Some(&locked.rev),
+        false,
+    )
+    .unwrap();
+    assert!(readiness.needs_build());
+    assert_eq!(readiness.status, rexipe::build_state::BuildStatus::PendingBuild);
 }
 
 #[test]

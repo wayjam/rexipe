@@ -3,9 +3,10 @@ pub mod native;
 pub mod raw;
 pub mod script;
 
+use crate::build_state::{resolve_build_outputs, ResolvedBuildOutput};
 use crate::model::config::UserPluginSpec;
 use crate::model::ir::{AdapterKind, ResolvedPlugin};
-use crate::model::plugin_manifest::PluginManifestError;
+use crate::model::plugin_manifest::{BuildOutputSpec, PluginManifestError};
 use crate::model::source::{expand_tilde, PluginId};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -126,7 +127,39 @@ pub(crate) fn effective_build_cmd(
     if spec.source.is_local() {
         return None;
     }
-    spec.build.clone().or(manifest_build)
+    match spec.build.as_deref().map(str::trim) {
+        Some("") => None,
+        Some(cmd) => Some(cmd.to_string()),
+        None => manifest_build
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty()),
+    }
+}
+
+pub(crate) fn effective_build_outputs(
+    id: &PluginId,
+    adapter: AdapterKind,
+    spec: &UserPluginSpec,
+    root: &Path,
+    data_dir: &Path,
+    has_build_cmd: bool,
+    manifest_outputs: &[BuildOutputSpec],
+) -> Result<Vec<ResolvedBuildOutput>, AdapterError> {
+    if spec.source.is_local() || !has_build_cmd {
+        return Ok(Vec::new());
+    }
+    let (raw, field) = match spec.build_outputs.as_deref() {
+        Some(user_outputs) => (user_outputs, "build_outputs"),
+        None => (manifest_outputs, "build.outputs"),
+    };
+    resolve_build_outputs(root, data_dir, raw, field).map_err(|reason| {
+        AdapterError::ResolutionFailed {
+            id: id.clone(),
+            adapter,
+            root: root.to_path_buf(),
+            reason,
+        }
+    })
 }
 
 pub(crate) fn module_prefix_from_entry(entry: &str) -> String {

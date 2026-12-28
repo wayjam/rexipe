@@ -2,6 +2,7 @@ mod output;
 
 use clap::{Parser, Subcommand};
 use output::Output;
+use rexipe::build_state::BuildStatus;
 use rexipe::commands::{
     apply_version, cmd_add_with_options, cmd_build_plan, cmd_build_with_sink, cmd_clean,
     cmd_doctor, cmd_init, cmd_list, cmd_outdated_with_sink, cmd_remove_many, cmd_rollback,
@@ -311,6 +312,9 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
                 if output.human(&plan) {
                     for item in &plan.entries {
                         println!("{} at {}: {}", item.id, item.rev, item.cmd);
+                        if !item.outputs.is_empty() {
+                            println!("  outputs: {}", item.outputs.join(", "));
+                        }
                     }
                     println!("plan: {}", plan.plan_hash);
                 }
@@ -459,6 +463,10 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
                     }
                     if item.needs_build {
                         flags.push("needs-build");
+                    } else if item.build_status == BuildStatus::BuiltUnverified {
+                        flags.push("built-unverified");
+                    } else if item.build_status == BuildStatus::ArtifactsVerified {
+                        flags.push("artifacts-verified");
                     }
                     if !item.blocks.is_empty() {
                         flags.push("block");

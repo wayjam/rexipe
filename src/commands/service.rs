@@ -1,7 +1,7 @@
 use super::paths::{load_lockfile, load_user_config, resolve_effective_plugin_root, RuntimePaths};
 use crate::adapter::AdapterRegistry;
+use crate::build_state::evaluate_build_readiness;
 use crate::error::RexipeError;
-use crate::git::compute_build_cmd_hash;
 use crate::model::ir::ResolvedPlugin;
 use crate::model::source::PluginId;
 use crate::rex_api::find_rex_binary;
@@ -58,16 +58,14 @@ fn resolve_plugin_for_service(
     })?;
     let registry = AdapterRegistry::default();
     let resolved = registry.resolve(&id, spec, &root, &plugin_data_dir, &paths.config_dir())?;
-    if !is_dev && !spec.source.is_local() {
-        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-        if !build_hash.is_empty() {
-            let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
-            let ready = lock.find(&id).is_some_and(|e| e.is_ready(&build_hash));
-            if !ready {
-                return Err(RexipeError::Drift(format!(
-                    "plugin '{id}' requires build before enabling service: run 'rexipe build {id} --yes'"
-                )));
-            }
+    let is_local = is_dev || spec.source.is_local();
+    if !is_local {
+        let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
+        let readiness = evaluate_build_readiness(&resolved, lock.find(&id), None, false)?;
+        if readiness.needs_build() {
+            return Err(RexipeError::Drift(format!(
+                "plugin '{id}' requires build before enabling service: run 'rexipe build {id} --yes'"
+            )));
         }
     }
     Ok((id, resolved))

@@ -5,12 +5,13 @@ use super::paths::{
 };
 use super::transaction::{collect_active_specs, Discovery};
 use crate::adapter::AdapterRegistry;
+use crate::build_state::{evaluate_build_readiness, BuildStatus};
 use crate::deps::sort_resolved_plugins;
 use crate::error::{CleanupFailure, PostCommitFailure, RexipeError};
 use crate::fs_util::{write_file_atomic, ProcessLock};
-use crate::git::compute_build_cmd_hash;
 use crate::model::config::TargetOs;
 use crate::model::source::PluginId;
+use crate::release::sha256_file;
 use crate::rex_api::detect_rex_api_revision;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -34,6 +35,10 @@ pub struct PluginListItem {
     pub adapter: Option<String>,
     pub installed: bool,
     pub needs_build: bool,
+    #[serde(default)]
+    pub build_status: BuildStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_build_outputs: Vec<String>,
     pub build_cmd: Option<String>,
     pub blocks: Vec<String>,
     pub has_service: bool,
@@ -66,6 +71,8 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             .filter(|v| !v.is_empty());
         let mut adapter = locked.map(|e| e.adapter.as_str().to_string());
         let mut needs_build = false;
+        let mut build_status = BuildStatus::NotRequired;
+        let mut missing_build_outputs = Vec::new();
         let mut build_cmd = None;
         let mut blocks = Vec::new();
         let mut has_service = false;
@@ -83,12 +90,14 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
                     .map(|b| b.flavor.clone().unwrap_or_else(|| b.name.clone()))
                     .collect();
                 has_service = !*is_transitive && resolved.service.is_some();
-                if !is_dev && !spec.source.is_local() {
+                let is_local = is_dev || spec.source.is_local();
+                if !is_local {
                     build_cmd = resolved.build_cmd.clone();
-                    let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                    needs_build =
-                        locked.map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
                 }
+                let readiness = evaluate_build_readiness(&resolved, locked, None, is_local)?;
+                needs_build = readiness.needs_build();
+                build_status = readiness.status;
+                missing_build_outputs = readiness.missing_outputs;
             }
         }
 
@@ -107,6 +116,8 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             adapter,
             installed,
             needs_build,
+            build_status,
+            missing_build_outputs,
             build_cmd,
             blocks,
             has_service,
@@ -196,25 +207,44 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                                 issues.push(err.to_string());
                             }
 
-                            if !is_dev && !spec.source.is_local() {
-                                let build_hash =
-                                    compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                                let needs_build = lock
-                                    .find(id)
-                                    .map_or(!build_hash.is_empty(), |e| e.needs_build(&build_hash));
-                                if needs_build {
+                            let is_local = is_dev || spec.source.is_local();
+                            let readiness =
+                                evaluate_build_readiness(&resolved, lock.find(id), None, is_local)?;
+                            if readiness.needs_build() {
+                                if !readiness.missing_outputs.is_empty() {
                                     issues.push(format!(
-                                    "plugin '{id}' requires build: run 'rexipe build {id} --yes'"
-                                ));
+                                        "plugin '{id}' requires build (missing outputs: {}): run 'rexipe build {id} --yes'",
+                                        readiness.missing_outputs.join(", ")
+                                    ));
+                                } else {
+                                    issues.push(format!(
+                                        "plugin '{id}' requires build: run 'rexipe build {id} --yes'"
+                                    ));
                                 }
                             }
 
                             if let Some(asset) = &resolved.release_asset {
                                 if !asset.dest.is_file() {
                                     issues.push(format!(
-                                    "plugin '{id}' release asset missing at {}; run 'rexipe sync'",
-                                    asset.dest.display()
-                                ));
+                                        "plugin '{id}' release asset missing at {}; run 'rexipe sync'",
+                                        asset.dest.display()
+                                    ));
+                                } else {
+                                    match sha256_file(&asset.dest) {
+                                        Ok(actual) if actual != asset.sha256 => {
+                                            issues.push(format!(
+                                                "plugin '{id}' release asset sha256 mismatch at {}; run 'rexipe sync'",
+                                                asset.dest.display()
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            issues.push(format!(
+                                                "plugin '{id}' release asset unreadable at {}: {err}",
+                                                asset.dest.display()
+                                            ));
+                                        }
+                                        Ok(_) => {}
+                                    }
                                 }
                             }
                             if !is_dev && !spec.source.is_local() {

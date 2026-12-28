@@ -7,6 +7,7 @@ use super::transaction::{
     GenerationBackup,
 };
 use crate::adapter::AdapterRegistry;
+use crate::build_state::evaluate_build_readiness;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
@@ -423,16 +424,30 @@ fn sync_dry_run(
                             &resolved.release_asset_hashes,
                             &mut dummy_dirty,
                         )?;
-                        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
-                        if entry.needs_build(&build_hash) {
+                        let readiness = evaluate_build_readiness(
+                            &resolved,
+                            Some(entry),
+                            Some(&entry.rev),
+                            false,
+                        )?;
+                        if readiness.needs_build() {
                             if action == "up_to_date" {
                                 action = "needs_build".to_string();
                             }
-                            details.push("build required before loading".to_string());
+                            if !readiness.missing_outputs.is_empty() {
+                                details.push(format!(
+                                    "build required before loading (missing outputs: {})",
+                                    readiness.missing_outputs.join(", ")
+                                ));
+                            } else {
+                                details.push("build required before loading".to_string());
+                            }
                         }
                     } else if resolved.build_cmd.is_some() {
                         details.push("build may be required after target change".to_string());
                     }
+                } else if resolved.build_cmd.is_some() {
+                    details.push("build required before loading".to_string());
                 }
                 if let Some(asset) = &resolved.release_asset {
                     if !asset.dest.is_file() {
@@ -722,15 +737,6 @@ fn sync_inner_with_sink(
                             )));
                         }
                         if target_changed {
-                            let built_rev = if build_hash.is_empty()
-                                || (entry.rev == rev
-                                    && entry.build_cmd_hash == build_hash
-                                    && entry.built_rev == rev)
-                            {
-                                rev.clone()
-                            } else {
-                                String::new()
-                            };
                             let new_entry = LockedPlugin {
                                 id: id.clone(),
                                 source: spec.source.clone(),
@@ -740,11 +746,21 @@ fn sync_inner_with_sink(
                                 rev: rev.clone(),
                                 tree_hash: tree_hash.clone(),
                                 build_cmd_hash: build_hash.clone(),
-                                built_rev,
+                                built_rev: if build_hash.is_empty() {
+                                    rev.clone()
+                                } else {
+                                    String::new()
+                                },
                                 release_assets: resolved.release_asset_hashes.clone(),
                                 target: Some(declared.clone()),
                             };
-                            resolved.ready = new_entry.is_ready(&build_hash);
+                            let readiness = evaluate_build_readiness(
+                                &resolved,
+                                Some(&new_entry),
+                                Some(&rev),
+                                false,
+                            )?;
+                            resolved.ready = readiness.is_ready();
                             lockfile.upsert(new_entry);
                             lock_dirty = true;
                         } else {
@@ -756,6 +772,15 @@ fn sync_inner_with_sink(
                                 &resolved.release_asset_hashes,
                                 &mut entry_dirty,
                             )?;
+                            if !locked && entry.build_cmd_hash != build_hash {
+                                entry.build_cmd_hash = build_hash.clone();
+                                if build_hash.is_empty() {
+                                    entry.built_rev = rev.clone();
+                                } else {
+                                    entry.built_rev.clear();
+                                }
+                                entry_dirty = true;
+                            }
                             if entry.target.is_none() && !locked {
                                 entry.target = Some(declared.clone());
                                 entry_dirty = true;
@@ -764,7 +789,13 @@ fn sync_inner_with_sink(
                                 lockfile.upsert(entry.clone());
                                 lock_dirty = true;
                             }
-                            resolved.ready = entry.is_ready(&build_hash);
+                            let readiness = evaluate_build_readiness(
+                                &resolved,
+                                Some(&entry),
+                                Some(&rev),
+                                false,
+                            )?;
+                            resolved.ready = readiness.is_ready();
                         }
                     } else {
                         let new_entry = LockedPlugin {
@@ -784,7 +815,13 @@ fn sync_inner_with_sink(
                             release_assets: resolved.release_asset_hashes.clone(),
                             target: Some(declared.clone()),
                         };
-                        resolved.ready = new_entry.is_ready(&build_hash);
+                        let readiness = evaluate_build_readiness(
+                            &resolved,
+                            Some(&new_entry),
+                            Some(&rev),
+                            false,
+                        )?;
+                        resolved.ready = readiness.is_ready();
                         lockfile.upsert(new_entry);
                         lock_dirty = true;
                     }
