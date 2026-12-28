@@ -716,6 +716,12 @@ fn unicode_width_and_persisted_state_roundtrip() {
 
 #[test]
 fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_restart() {
+    let refresh_id = |effects: Vec<Effect>| {
+        effects.into_iter().find_map(|effect| match effect {
+            Effect::StartQuery(id, JobRequest::List) => Some(id),
+            _ => None,
+        }).expect("missing plugin list refresh")
+    };
     let existing = |rev: &str| {
         let mut item = sample_plugin("existing", true, true, false);
         item.locked_rev = Some(rev.into());
@@ -761,11 +767,8 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
             },
         }),
     });
-    let Effect::StartQuery(refresh_id, JobRequest::List) = refresh[0] else {
-        panic!("expected post-add refresh")
-    };
     let persisted = state.on_job_event(JobEvent::Finished {
-        job_id: refresh_id,
+        job_id: refresh_id(refresh),
         result: Ok(JobOutcome::List(vec![
             existing("1111111111111111"),
             sample_plugin("added", true, true, false),
@@ -901,11 +904,8 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
             post_commit: false,
         }),
     });
-    let Effect::StartQuery(fail_list, JobRequest::List) = fail_refresh[0] else {
-        panic!("expected list after failed build")
-    };
     restarted.on_job_event(JobEvent::Finished {
-        job_id: fail_list,
+        job_id: refresh_id(fail_refresh),
         result: Ok(JobOutcome::List(vec![
             existing("1111111111111111"),
             sample_plugin("added", true, true, false),
@@ -941,11 +941,8 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
         })),
     });
     let stale_list = restarted.handle_call("refresh", &serde_json::json!({}));
-    let Effect::StartQuery(stale_list_id, JobRequest::List) = stale_list[0] else {
-        panic!("expected refresh while review open")
-    };
     restarted.on_job_event(JobEvent::Finished {
-        job_id: stale_list_id,
+        job_id: refresh_id(stale_list),
         result: Ok(JobOutcome::List(vec![
             existing("1111111111111111"),
             sample_plugin("added", true, true, false),
@@ -968,11 +965,8 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
             reloaded: false,
         })),
     });
-    let Effect::StartQuery(done_list, JobRequest::List) = done_refresh[0] else {
-        panic!("expected list after successful build")
-    };
     restarted.on_job_event(JobEvent::Finished {
-        job_id: done_list,
+        job_id: refresh_id(done_refresh),
         result: Ok(JobOutcome::List(vec![
             existing("1111111111111111"),
             sample_plugin("added", false, true, false),
@@ -982,9 +976,26 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
     assert!(restarted.handle_key("w", None).is_empty());
     assert_eq!(restarted.status, "No new pending builds");
 
-    restarted.handle_key("U", None);
+    let preview = restarted.handle_key("U", None);
+    let [Effect::StartQuery(preview_id, JobRequest::PreviewUpdate { ids })] = preview.as_slice() else {
+        panic!("expected update preview")
+    };
+    assert!(ids.is_empty());
+    let plan = serde_json::from_value(serde_json::json!({
+        "ids": [], "plan_hash": "approved", "skipped": {},
+        "entries": [{
+            "id":"existing", "source":"github:example/existing", "target":"branch:main",
+            "old_head":"1111111111111111", "new_head":"2222222222222222", "resolved_version":"v2.0.0",
+            "old_lock":{"id":"existing", "source":"github:example/existing", "adapter":"raw", "rev":"1111111111111111", "tree_hash":"tree"},
+            "non_fast_forward":false, "commits":["feat: change"], "stat":"1 file changed"
+        }]
+    })).unwrap();
+    restarted.on_job_event(JobEvent::Finished {
+        job_id: *preview_id,
+        result: Ok(JobOutcome::UpdatePreview(plan)),
+    });
     let upd_eff = restarted.handle_key("y", None);
-    let Effect::StartWrite(upd_id, JobRequest::Update { .. }) = upd_eff[0] else {
+    let Effect::StartWrite(upd_id, JobRequest::ApplyUpdate { .. }) = upd_eff[0] else {
         panic!("expected update write")
     };
     let upd_refresh = restarted.on_job_event(JobEvent::Finished {
@@ -1004,11 +1015,8 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
             pending_builds: vec!["existing".into()],
         })),
     });
-    let Effect::StartQuery(upd_list, JobRequest::List) = upd_refresh[0] else {
-        panic!("expected list after update")
-    };
     restarted.on_job_event(JobEvent::Finished {
-        job_id: upd_list,
+        job_id: refresh_id(upd_refresh),
         result: Ok(JobOutcome::List(vec![
             existing("2222222222222222"),
             sample_plugin("added", false, true, false),
