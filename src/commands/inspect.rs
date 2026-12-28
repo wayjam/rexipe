@@ -166,8 +166,8 @@ pub fn detect_install_source(exe: &std::path::Path) -> String {
     } else if s.contains("/.cargo/bin/") {
         "cargo".to_string()
     } else if s.contains("/.local/bin/") {
-        "release_installer".to_string()
-    } else if s.contains("/homebrew/") || s.contains("/Cellar/rexipe") {
+        "user_local_bin".to_string()
+    } else if s.contains("/Cellar/rexipe/") {
         "homebrew".to_string()
     } else if s.contains("/target/debug/") || s.contains("/target/release/") {
         "source_checkout".to_string()

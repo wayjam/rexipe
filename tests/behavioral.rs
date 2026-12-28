@@ -2853,10 +2853,10 @@ fn install_source_detection_and_doctor_worker_binary_diagnostic() {
     );
     assert_eq!(
         detect_install_source(Path::new("/home/user/.local/bin/rexipe")),
-        "release_installer"
+        "user_local_bin"
     );
     assert_eq!(
-        detect_install_source(Path::new("/opt/homebrew/bin/rexipe")),
+        detect_install_source(Path::new("/opt/homebrew/Cellar/rexipe/0.1.0/bin/rexipe")),
         "homebrew"
     );
     assert_eq!(
