@@ -319,13 +319,12 @@ fn non_git_user_directory_is_preserved_and_never_overwritten_or_marked_installed
         .any(|i| i.contains("demo") && i.contains("not a valid git checkout")));
 
     let mut out_sink = RecordingSink::default();
-    let outdated = cmd_outdated_with_sink(&paths, &mut out_sink).unwrap();
-    assert_eq!(outdated.len(), 1);
-    assert!(outdated[0].latest_rev.is_none());
+    let outdated = cmd_outdated_with_sink(&paths, &mut out_sink).unwrap_err();
+    assert!(matches!(outdated, RexipeError::Git(GitError::InvalidCheckout { .. })));
     assert!(out_sink.events.iter().any(|e| matches!(
         e,
         ProgressEvent::StageDone { id, stage, detail }
-            if id == "demo" && stage == "check" && detail == "invalid checkout"
+            if id == "demo" && stage == "check" && detail.starts_with("failed:")
     )));
 
     let err = cmd_sync(&paths, false, true).unwrap_err();
@@ -736,6 +735,8 @@ fn manager_surfaces_per_plugin_phase_and_failure_from_existing_progress_events()
         adapter: Some("native".into()),
         installed: true,
         needs_build: false,
+        build_status: rexipe::build_state::BuildStatus::NotRequired,
+        missing_build_outputs: Vec::new(),
         build_cmd: None,
         blocks: Vec::new(),
         has_service: false,

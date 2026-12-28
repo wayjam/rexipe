@@ -117,8 +117,8 @@ impl JobDispatcher {
     }
 
     pub fn cancel_query(&self, job_id: JobId) {
-        let mut guard = self.queries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tracked) = guard.remove(&job_id) {
+        let guard = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tracked) = guard.get(&job_id) {
             if terminate_process_group(tracked.pid) {
                 tracked.cancel_signalled.store(true, Ordering::SeqCst);
             }
@@ -126,8 +126,8 @@ impl JobDispatcher {
     }
 
     pub fn cancel_all_queries(&self) {
-        let mut guard = self.queries.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, tracked) in guard.drain() {
+        let guard = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+        for tracked in guard.values() {
             if terminate_process_group(tracked.pid) {
                 tracked.cancel_signalled.store(true, Ordering::SeqCst);
             }

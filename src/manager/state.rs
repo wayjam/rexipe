@@ -1168,9 +1168,7 @@ impl ManagerState {
     fn handle_log_key(&mut self, key: &str) -> Vec<Effect> {
         let rows = self.log_body_rows();
         match key {
-            "w" if self.write_job.is_none()
-                && !self.lockfile_readonly
-                && self.retry_build.is_some() =>
+            "w" if self.write_job.is_none() && self.retry_build.is_some() =>
             {
                 self.mode = ViewMode::List;
                 self.start_query(self.retry_build.clone().unwrap())
@@ -1454,7 +1452,7 @@ impl ManagerState {
         }
         if matches!(
             key,
-            "U" | "e" | "u" | "t" | "b" | "w" | "p" | "x" | "a" | "B" | "R"
+            "U" | "e" | "u" | "t" | "p" | "x" | "a" | "R"
         ) && self.lockfile_readonly
         {
             return Some("Read-only lockfile");
@@ -1867,7 +1865,7 @@ impl ManagerState {
                     let needs_build = items.iter().filter(|p| p.needs_build).count();
                     self.plugins = items;
                     self.ensure_selection();
-                    if reported && !self.build_review.is_empty() && !self.lockfile_readonly {
+                    if reported && !self.build_review.is_empty() {
                         let count = self.build_review.len();
                         self.status = format!(
                             "{} · {count} pending build{}",
@@ -1897,7 +1895,7 @@ impl ManagerState {
                     effects
                 }
                 JobOutcome::Outdated(entries) => {
-                    let checked_count = entries.len();
+                    let checked_count = entries.iter().filter(|entry| entry.latest_rev.is_some()).count();
                     let outdated_count = entries.iter().filter(|e| e.outdated).count();
                     self.outdated.clear();
                     for entry in entries {
@@ -1960,6 +1958,9 @@ impl ManagerState {
                         lines.push(format!("Source: {}", item.source));
                         lines.push(format!("Cwd: {}", item.cwd.display()));
                         lines.push(format!("Data: {}", item.data_dir.display()));
+                        for output in &item.outputs {
+                            lines.push(format!("Output: {output}"));
+                        }
                         lines.push(format!("$ {}", item.cmd));
                     }
                     self.open_confirm(
@@ -2274,7 +2275,6 @@ impl ManagerState {
         if matches!(self.mode, ViewMode::Log)
             && self.retry_build.is_some()
             && self.write_job.is_none()
-            && !self.lockfile_readonly
         {
             hints.insert(0, KeyHint::new("w", "Review retry"));
         }
@@ -2757,6 +2757,22 @@ impl ManagerState {
             });
         }
         if let Some(cmd) = &item.build_cmd {
+            let status = match item.build_status {
+                crate::build_state::BuildStatus::NotRequired => None,
+                crate::build_state::BuildStatus::PendingBuild => Some(("Needs local build", Tone::Warn)),
+                crate::build_state::BuildStatus::BuiltUnverified => Some(("Built locally · no declared outputs", Tone::Muted)),
+                crate::build_state::BuildStatus::ArtifactsVerified => Some(("Local outputs present", Tone::Ok)),
+            };
+            if let Some((value, tone)) = status {
+                items.push(KvItem { key: "Build status".into(), value: value.into(), tone });
+            }
+            if !item.missing_build_outputs.is_empty() {
+                items.push(KvItem {
+                    key: "Missing outputs".into(),
+                    value: item.missing_build_outputs.join(", "),
+                    tone: Tone::Warn,
+                });
+            }
             items.push(KvItem {
                 key: "Build".into(),
                 value: cmd.clone(),

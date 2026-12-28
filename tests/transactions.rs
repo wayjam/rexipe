@@ -508,7 +508,10 @@ fn rollback_restores_default_target_and_rejects_corrupt_metadata() {
     cmd_sync(&paths, false, true).unwrap();
     cmd_sync(&paths, true, true).unwrap();
 
-    fs::write(paths.previous_rollback_path(), "schema = 99\n").unwrap();
-    let err = cmd_rollback(&paths, true).unwrap_err();
-    assert!(matches!(err, RexipeError::Drift(_)), "got {err:?}");
+    for malformed in ["", "schema = 1\n", "schema = 1\ntarget_edits = []\n", "schema = 99\n"] {
+        fs::write(paths.previous_rollback_path(), malformed).unwrap();
+        let err = cmd_rollback(&paths, true).unwrap_err();
+        assert!(matches!(err, RexipeError::Drift(_)), "got {err:?}");
+        assert_eq!(fs::read_to_string(&fragment).unwrap(), after_rollback);
+    }
 }

@@ -826,8 +826,11 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
             sample_plugin("added", true, true, false),
         ])),
     });
-    assert!(readonly.handle_key("w", None).is_empty());
-    assert_eq!(readonly.status, "Read-only lockfile");
+    assert!(matches!(
+        readonly.handle_key("w", None).as_slice(),
+        [Effect::StartQuery(_, JobRequest::BuildPlan { target_id: Some(target), force: false })]
+            if target == "added"
+    ));
 
     let mut restarted = ManagerState::new(false, false);
     let restart_init = restarted.init(
@@ -869,6 +872,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
                 source: "github:example/added".into(),
                 cwd: PathBuf::from("/tmp/store/added"),
                 data_dir: PathBuf::from("/tmp/data/added"),
+                outputs: Vec::new(),
                 requires_approval: true,
             }],
             skipped: Vec::new(),
@@ -907,6 +911,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
                 source: "github:example/added".into(),
                 cwd: PathBuf::from("/tmp/store/added"),
                 data_dir: PathBuf::from("/tmp/data/added"),
+                outputs: Vec::new(),
                 requires_approval: true,
             }],
             skipped: Vec::new(),
@@ -957,6 +962,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
                 source: "github:example/added".into(),
                 cwd: PathBuf::from("/tmp/store/added"),
                 data_dir: PathBuf::from("/tmp/data/added"),
+                outputs: Vec::new(),
                 requires_approval: true,
             }],
             skipped: Vec::new(),
@@ -1114,6 +1120,7 @@ fn list_reconciliation_does_not_overwrite_open_confirm_or_non_list_page() {
                 source: "github:example/beta".into(),
                 cwd: PathBuf::from("/tmp/store/beta"),
                 data_dir: PathBuf::from("/tmp/data/beta"),
+                outputs: Vec::new(),
                 requires_approval: true,
             }],
             skipped: Vec::new(),
