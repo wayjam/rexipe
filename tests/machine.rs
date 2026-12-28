@@ -70,7 +70,36 @@ fn rexume_checkout_and_daemon_have_independent_states() {
         assert!(unrelated["daemon"].is_null());
     };
     snapshot(false, "not_configured");
-    fs::create_dir_all(root.join("data/store/companion")).unwrap();
+    let checkout = root.join("data/store/companion");
+    fs::create_dir_all(&checkout).unwrap();
+    snapshot(false, "not_configured");
+    fs::write(checkout.join("init.lua"), "return {}").unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "initial",
+        ],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/Entwining/rexume.git",
+        ],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&checkout)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
     snapshot(true, "not_configured");
     let state_dir = root.join(".local/state/rexume");
     fs::create_dir_all(&state_dir).unwrap();

@@ -9,7 +9,10 @@ use super::transaction::{
 use crate::adapter::AdapterRegistry;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
-use crate::git::{compute_build_cmd_hash, compute_git_tree_hash, GitRunner};
+use crate::git::{
+    cleanup_stale_clone_staging_dirs, compute_build_cmd_hash, compute_git_tree_hash,
+    CheckoutStatus, GitRunner,
+};
 use crate::model::config::{TargetOs, UserPluginSpec};
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::LockedPlugin;
@@ -329,7 +332,7 @@ fn sync_dry_run(
                     }
                 }
 
-                if !repo_dir.exists() {
+                if GitRunner::checkout_status(&repo_dir) == CheckoutStatus::Missing {
                     let item = SyncPlanItem {
                         id: id.to_string(),
                         action: "clone".to_string(),
@@ -350,7 +353,7 @@ fn sync_dry_run(
                     return Ok(((), detail));
                 }
 
-                let head = GitRunner::rev_parse_head(&repo_dir)?;
+                let head = GitRunner::validate_checkout(&repo_dir)?;
                 let mut details = Vec::new();
                 let mut action = "up_to_date".to_string();
                 let mut target_changed = false;
@@ -527,6 +530,7 @@ fn sync_inner_with_sink(
         path: paths.store_dir(),
         source,
     })?;
+    cleanup_stale_clone_staging_dirs(&paths.store_dir(), None);
 
     let mut effective_specs: BTreeMap<PluginId, UserPluginSpec> = cfg.plugins.clone();
     let mut transitive_ids: BTreeSet<PluginId> = BTreeSet::new();
@@ -603,13 +607,13 @@ fn sync_inner_with_sink(
                 }
             }
 
-            if !repo_dir.exists() {
+            if GitRunner::checkout_status(&repo_dir) == CheckoutStatus::Missing {
                 let url = spec.source.clone_url().ok_or_else(|| {
                     RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
                 })?;
                 git_tasks.push((id.clone(), url, repo_dir, false));
             } else if let Some(entry) = locked_entry {
-                let head = GitRunner::rev_parse_head(&repo_dir)?;
+                let head = GitRunner::validate_checkout(&repo_dir)?;
                 if locked {
                     if head != entry.rev {
                         git_tasks.push((id.clone(), String::new(), repo_dir, true));
@@ -620,6 +624,7 @@ fn sync_inner_with_sink(
                     git_tasks.push((id.clone(), String::new(), repo_dir, true));
                 }
             } else {
+                GitRunner::validate_checkout(&repo_dir)?;
                 // New lock on an existing checkout: resolve against fresh remote refs.
                 git_tasks.push((id.clone(), String::new(), repo_dir, true));
             }

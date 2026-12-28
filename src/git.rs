@@ -1,9 +1,35 @@
 use crate::model::source::{validate_branch_name, VersionSpec, VersionTarget};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+pub const DEFAULT_GIT_NETWORK_TIMEOUT_SECS: u64 = 120;
+pub const GIT_NETWORK_TIMEOUT_ENV: &str = "REXIPE_GIT_TIMEOUT_SECS";
+pub const GIT_NETWORK_TIMEOUT_MS_ENV: &str = "REXIPE_GIT_TIMEOUT_MS";
+
+const CLONE_STAGE_INFIX: &str = ".rexipe-clone-";
+const CLONE_STAGE_SUFFIX: &str = ".tmp";
+const CLONE_MARKER_FILE: &str = ".rexipe-clone-staging";
+const CLONE_MARKER_MAGIC: &str = "rexipe-clone-staging-v1";
+const STAGE_CHECKOUT_DIR: &str = "checkout";
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const SIGTERM_GRACE: Duration = Duration::from_millis(300);
+
+static CLONE_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_GIT_PGIDS: LazyLock<Mutex<BTreeSet<u32>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+static SIGNAL_FORWARDER_INSTALLED: OnceLock<()> = OnceLock::new();
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -13,8 +39,24 @@ pub enum GitError {
     #[error("git command failed ({args}): {stderr}")]
     CommandFailed { args: String, stderr: String },
 
+    #[error("git {operation} timed out after {}ms ({args})", timeout.as_millis())]
+    TimedOut {
+        operation: String,
+        args: String,
+        timeout: Duration,
+    },
+
+    #[error("git {operation} cancelled ({args})")]
+    Cancelled { operation: String, args: String },
+
     #[error("checkout at {} has uncommitted or untracked changes", path.display())]
     DirtyWorkingTree { path: PathBuf },
+
+    #[error("existing path at {} is not a valid git checkout: {reason}", path.display())]
+    InvalidCheckout { path: PathBuf, reason: String },
+
+    #[error("refusing to overwrite existing path at {} while publishing cloned checkout", path.display())]
+    DestinationExists { path: PathBuf },
 
     #[error("no tag matching semver requirement '{req}' in {}", path.display())]
     NoMatchingTag { path: PathBuf, req: String },
@@ -24,6 +66,440 @@ pub enum GitError {
 
     #[error("invalid branch name '{branch}': {reason}")]
     InvalidBranch { branch: String, reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutStatus {
+    Missing,
+    Valid,
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffStatSummary {
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub files: Vec<String>,
+}
+
+pub fn git_network_timeout() -> Duration {
+    if let Ok(raw) = std::env::var(GIT_NETWORK_TIMEOUT_MS_ENV) {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms > 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var(GIT_NETWORK_TIMEOUT_ENV) {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            if secs > 0 {
+                return Duration::from_secs(secs);
+            }
+        }
+    }
+    Duration::from_secs(DEFAULT_GIT_NETWORK_TIMEOUT_SECS)
+}
+
+pub fn is_rexipe_clone_staging_name(name: &str) -> bool {
+    name.starts_with('.') && name.contains(CLONE_STAGE_INFIX) && name.ends_with(CLONE_STAGE_SUFFIX)
+}
+
+pub fn is_rexipe_clone_staging_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_rexipe_clone_staging_name(name) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    read_staging_marker(path).is_some()
+}
+
+fn read_staging_marker(stage_dir: &Path) -> Option<StagingMarker> {
+    let marker_path = stage_dir.join(CLONE_MARKER_FILE);
+    let meta = fs::symlink_metadata(&marker_path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&marker_path).ok()?;
+    let mut lines = raw.lines();
+    if lines.next()?.trim() != CLONE_MARKER_MAGIC {
+        return None;
+    }
+    let mut pid = None;
+    let mut target = None;
+    for line in lines {
+        if let Some(val) = line.strip_prefix("pid=") {
+            pid = val.trim().parse::<u32>().ok();
+        } else if let Some(val) = line.strip_prefix("target=") {
+            target = Some(val.trim().to_string());
+        }
+    }
+    Some(StagingMarker {
+        pid: pid?,
+        target: target?,
+    })
+}
+
+struct StagingMarker {
+    pid: u32,
+    target: String,
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let ret = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    ret == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Remove rexipe-owned clone staging directories whose marker proves ownership and whose
+/// owning process is no longer alive. Never touches non-staging entries or user files.
+pub fn cleanup_stale_clone_staging_dirs(store_dir: &Path, target_name: Option<&str>) -> usize {
+    let Ok(entries) = fs::read_dir(store_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_rexipe_clone_staging_dir(&path) {
+            continue;
+        }
+        let Some(marker) = read_staging_marker(&path) else {
+            continue;
+        };
+        if target_name.is_some_and(|target| marker.target != target) {
+            continue;
+        }
+        if !process_alive(marker.pid) && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn create_clone_staging_dir(dest: &Path) -> Result<PathBuf, GitError> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let target_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("plugin");
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CLONE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_name = format!(".{target_name}{CLONE_STAGE_INFIX}{pid}-{seq}{CLONE_STAGE_SUFFIX}");
+        let stage_dir = parent.join(stage_name);
+        match fs::create_dir(&stage_dir) {
+            Ok(()) => {
+                let marker = format!(
+                    "{CLONE_MARKER_MAGIC}\npid={pid}\ntarget={target_name}\n"
+                );
+                if let Err(err) = fs::write(stage_dir.join(CLONE_MARKER_FILE), marker) {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(GitError::Spawn(err));
+                }
+                return Ok(stage_dir);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(GitError::Spawn(e)),
+        }
+    }
+    Err(GitError::Spawn(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique clone staging directory",
+    )))
+}
+
+struct StagingGuard {
+    dir: PathBuf,
+    active: bool,
+}
+
+impl StagingGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, active: true }
+    }
+
+    fn cleanup(&mut self) {
+        if self.active {
+            let _ = fs::remove_dir_all(&self.dir);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cstring_path(path: &Path) -> Result<std::ffi::CString, GitError> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| GitError::Spawn(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL")))
+}
+
+#[cfg(target_os = "macos")]
+fn publish_dir_without_overwrite(staged_checkout: &Path, dest: &Path) -> Result<(), GitError> {
+    let src = cstring_path(staged_checkout)?;
+    let dst = cstring_path(dest)?;
+    // SAFETY: valid NUL-terminated paths; RENAME_EXCL atomically fails with EEXIST if `dest`
+    // already exists (including an empty directory).
+    let ret = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+    if ret == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST | libc::ENOTEMPTY) => Err(GitError::DestinationExists {
+            path: dest.to_path_buf(),
+        }),
+        _ => Err(GitError::Spawn(err)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_dir_without_overwrite(staged_checkout: &Path, dest: &Path) -> Result<(), GitError> {
+    let src = cstring_path(staged_checkout)?;
+    let dst = cstring_path(dest)?;
+    // SAFETY: valid NUL-terminated paths; RENAME_NOREPLACE atomically fails with EEXIST if
+    // `dest` already exists (including an empty directory).
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            libc::AT_FDCWD,
+            dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if ret == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST | libc::ENOTEMPTY) => Err(GitError::DestinationExists {
+            path: dest.to_path_buf(),
+        }),
+        _ => Err(GitError::Spawn(err)),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn publish_dir_without_overwrite(_staged_checkout: &Path, dest: &Path) -> Result<(), GitError> {
+    Err(GitError::Spawn(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "atomic no-overwrite publish unsupported on this platform for {}",
+            dest.display()
+        ),
+    )))
+}
+
+struct ActivePgidGuard {
+    pid: u32,
+}
+
+impl ActivePgidGuard {
+    fn register(pid: u32) -> Self {
+        if let Ok(mut guard) = ACTIVE_GIT_PGIDS.lock() {
+            guard.insert(pid);
+        }
+        Self { pid }
+    }
+}
+
+impl Drop for ActivePgidGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = ACTIVE_GIT_PGIDS.lock() {
+            guard.remove(&self.pid);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, sig: i32) {
+    // SAFETY: subprocess was spawned in its own process group via process_group(0).
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), sig);
+    }
+}
+
+#[cfg(unix)]
+fn forward_signal_to_active_git_groups(sig: i32) {
+    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+    let pgids: Vec<u32> = ACTIVE_GIT_PGIDS
+        .lock()
+        .map(|g| g.iter().copied().collect())
+        .unwrap_or_default();
+    for &pgid in &pgids {
+        signal_process_group(pgid, sig);
+    }
+    if pgids.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + SIGTERM_GRACE;
+    while Instant::now() < deadline && pgids.iter().any(|&pgid| group_has_live_members(pgid)) {
+        thread::sleep(PROCESS_POLL_INTERVAL);
+    }
+    for &pgid in &pgids {
+        signal_process_group(pgid, libc::SIGKILL);
+    }
+}
+
+/// Install a process-wide Unix signal handler that forwards SIGTERM/SIGINT/SIGHUP to
+/// every active timeout-bounded Git process group before re-raising the original signal
+/// with its default disposition so callers (including Manager query cancellation) still
+/// observe the original signal exit status.
+#[cfg(unix)]
+pub fn install_git_signal_forwarder() {
+    SIGNAL_FORWARDER_INSTALLED.get_or_init(|| {
+        let Ok(mut signals) = signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGHUP,
+        ]) else {
+            return;
+        };
+        thread::spawn(move || {
+            if let Some(sig) = signals.forever().next() {
+                forward_signal_to_active_git_groups(sig);
+                let _ = signal_hook::low_level::emulate_default_handler(sig);
+            }
+        });
+    });
+}
+
+#[cfg(not(unix))]
+pub fn install_git_signal_forwarder() {}
+
+#[cfg(unix)]
+fn child_exited_without_reap(pid: u32) -> io::Result<bool> {
+    // SAFETY: zeroed siginfo_t is valid for waitid; WEXITED|WNOWAIT|WNOHANG probes exit
+    // without reaping so the kernel cannot reuse `pid` as a PGID until we kill and reap.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let ret = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if ret != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: si_pid is non-zero iff the child transitioned to exited state.
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+#[cfg(unix)]
+fn group_has_live_members(pid: u32) -> bool {
+    // SAFETY: probing process group `-pid` while leader is un-reaped guarantees PGID stability.
+    unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
+}
+
+#[cfg(unix)]
+fn terminate_child_process_group(child: &mut Child) {
+    let pid = child.id();
+    // Leader stays un-reaped throughout so PGID `pid` cannot be recycled before descendants die.
+    signal_process_group(pid, libc::SIGTERM);
+    let deadline = Instant::now() + SIGTERM_GRACE;
+    while Instant::now() < deadline {
+        if !group_has_live_members(pid) {
+            break;
+        }
+        thread::sleep(PROCESS_POLL_INTERVAL);
+    }
+    // Always SIGKILL the process group while the leader is still un-reaped so any stubborn
+    // descendant (including one that ignores SIGTERM after the leader exited) is terminated.
+    signal_process_group(pid, libc::SIGKILL);
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminate_child_process_group(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn terminated_by_signal(status: &ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().is_some()
+}
+
+#[cfg(not(unix))]
+fn terminated_by_signal(_status: &ExitStatus) -> bool {
+    false
+}
+
+struct TempCaptureFile {
+    path: PathBuf,
+}
+
+impl TempCaptureFile {
+    fn create(label: &str) -> io::Result<(Self, File)> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("rexipe-git-{label}-{pid}-{seq}.log"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((Self { path }, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create temporary git capture file",
+        ))
+    }
+
+    fn read_bounded(&self) -> String {
+        let Ok(file) = File::open(&self.path) else {
+            return String::new();
+        };
+        let mut buf = Vec::new();
+        let _ = file.take(MAX_CAPTURE_BYTES as u64).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).trim().to_string()
+    }
+}
+
+impl Drop for TempCaptureFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 pub fn compute_build_cmd_hash(cmd: Option<&str>) -> String {
@@ -157,21 +633,208 @@ impl GitRunner {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
+    fn run_with_timeout(
+        cwd: Option<&Path>,
+        args: &[&str],
+        operation: &str,
+        timeout: Duration,
+    ) -> Result<String, GitError> {
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            return Err(GitError::Cancelled {
+                operation: operation.to_string(),
+                args: args.join(" "),
+            });
+        }
+        let (stderr_capture, stderr_file) = TempCaptureFile::create("stderr")?;
+
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file));
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.args(args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn()?;
+        let _pgid_guard = ActivePgidGuard::register(child.id());
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            terminate_child_process_group(&mut child);
+            return Err(GitError::Cancelled {
+                operation: operation.to_string(),
+                args: args.join(" "),
+            });
+        }
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                terminate_child_process_group(&mut child);
+                return Err(GitError::Cancelled {
+                    operation: operation.to_string(),
+                    args: args.join(" "),
+                });
+            }
+            #[cfg(unix)]
+            let exited = child_exited_without_reap(child.id())?;
+            #[cfg(not(unix))]
+            let exited = child.try_wait()?.is_some();
+
+            if exited {
+                #[cfg(unix)]
+                if group_has_live_members(child.id()) {
+                    // Sweep any lingering group descendants before reaping the leader PID.
+                    signal_process_group(child.id(), libc::SIGTERM);
+                    let grace = Instant::now() + Duration::from_millis(50);
+                    while Instant::now() < grace && group_has_live_members(child.id()) {
+                        thread::sleep(PROCESS_POLL_INTERVAL);
+                    }
+                    signal_process_group(child.id(), libc::SIGKILL);
+                }
+                break child.wait()?;
+            }
+            if Instant::now() >= deadline {
+                terminate_child_process_group(&mut child);
+                return Err(GitError::TimedOut {
+                    operation: operation.to_string(),
+                    args: args.join(" "),
+                    timeout,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(PROCESS_POLL_INTERVAL));
+        };
+
+        if !status.success() {
+            if terminated_by_signal(&status) || CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                return Err(GitError::Cancelled {
+                    operation: operation.to_string(),
+                    args: args.join(" "),
+                });
+            }
+            return Err(GitError::CommandFailed {
+                args: args.join(" "),
+                stderr: stderr_capture.read_bounded(),
+            });
+        }
+        Ok(String::new())
+    }
+
+    pub fn validate_checkout(repo: &Path) -> Result<String, GitError> {
+        let invalid = |reason: String| GitError::InvalidCheckout {
+            path: repo.to_path_buf(),
+            reason,
+        };
+        let meta = match fs::symlink_metadata(repo) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(invalid("directory does not exist".into()));
+            }
+            Err(err) => return Err(GitError::Spawn(err)),
+        };
+        if !meta.file_type().is_dir() {
+            return Err(invalid("path is not a directory".into()));
+        }
+        if !repo.join(".git").exists() {
+            return Err(invalid(
+                "missing .git directory (non-Git directory or incomplete clone)".into(),
+            ));
+        }
+        let out = Self::run(
+            Some(repo),
+            &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"],
+        )
+        .map_err(|err| invalid(format!("invalid git checkout or HEAD: {err}")))?;
+        let mut lines = out.lines();
+        let Some(top) = lines.next() else {
+            return Err(invalid("failed to resolve git toplevel".into()));
+        };
+        let Some(head) = lines.next() else {
+            return Err(invalid("HEAD does not resolve to a commit".into()));
+        };
+        let expected = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+        let actual = fs::canonicalize(Path::new(top)).unwrap_or_else(|_| PathBuf::from(top));
+        if expected != actual {
+            return Err(invalid(format!(
+                "git toplevel {} does not match checkout directory {}",
+                actual.display(),
+                expected.display()
+            )));
+        }
+        Ok(head.to_string())
+    }
+
+    pub fn origin_url(repo: &Path) -> Result<String, GitError> {
+        Self::run(Some(repo), &["remote", "get-url", "origin"])
+    }
+
+    pub fn checkout_status(repo: &Path) -> CheckoutStatus {
+        match fs::symlink_metadata(repo) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => CheckoutStatus::Missing,
+            Err(_) => CheckoutStatus::Invalid,
+            Ok(_) => {
+                if Self::validate_checkout(repo).is_ok() {
+                    CheckoutStatus::Valid
+                } else {
+                    CheckoutStatus::Invalid
+                }
+            }
+        }
+    }
+
     pub fn clone(url: &str, dest: &Path) -> Result<(), GitError> {
-        let dest_str = dest.to_string_lossy();
-        Self::run(
+        Self::clone_with_timeout(url, dest, git_network_timeout())
+    }
+
+    pub fn clone_with_timeout(url: &str, dest: &Path, timeout: Duration) -> Result<(), GitError> {
+        if dest.symlink_metadata().is_ok() {
+            return Err(GitError::DestinationExists {
+                path: dest.to_path_buf(),
+            });
+        }
+        if let (Some(parent), Some(target_name)) = (
+            dest.parent(),
+            dest.file_name().and_then(|n| n.to_str()),
+        ) {
+            cleanup_stale_clone_staging_dirs(parent, Some(target_name));
+        }
+
+        let stage_dir = create_clone_staging_dir(dest)?;
+        let mut guard = StagingGuard::new(stage_dir.clone());
+        let staged_checkout = stage_dir.join(STAGE_CHECKOUT_DIR);
+        let staged_str = staged_checkout.to_string_lossy().into_owned();
+
+        Self::run_with_timeout(
             None,
-            &["clone", "--filter=blob:none", "--quiet", url, &dest_str],
+            &["clone", "--filter=blob:none", "--quiet", url, &staged_str],
+            "clone",
+            timeout,
         )?;
+        Self::validate_checkout(&staged_checkout)?;
+        publish_dir_without_overwrite(&staged_checkout, dest)?;
+        guard.cleanup();
         Ok(())
     }
 
     pub fn fetch(repo: &Path) -> Result<(), GitError> {
+        Self::fetch_with_timeout(repo, git_network_timeout())
+    }
+
+    pub fn fetch_with_timeout(repo: &Path, timeout: Duration) -> Result<(), GitError> {
+        Self::validate_checkout(repo)?;
         // Prune deleted remote branches so a stale tracking ref never satisfies a
         // branch target after the branch has been removed upstream.
-        Self::run(
+        Self::run_with_timeout(
             Some(repo),
             &["fetch", "--prune", "--tags", "--quiet", "origin"],
+            "fetch",
+            timeout,
         )?;
         Ok(())
     }
@@ -335,4 +998,64 @@ impl GitRunner {
             })
             .unwrap_or_default()
     }
+
+    pub fn is_fast_forward(repo: &Path, from: &str, to: &str) -> Result<bool, GitError> {
+        if from.is_empty() || from == to {
+            return Ok(true);
+        }
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(repo)
+            .args(["merge-base", "--is-ancestor", from, to]);
+        let output = cmd.output()?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(GitError::CommandFailed {
+                args: format!("merge-base --is-ancestor {from} {to}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            }),
+        }
+    }
+
+    pub fn diff_stat_summary(
+        repo: &Path,
+        from: &str,
+        to: &str,
+    ) -> Result<DiffStatSummary, GitError> {
+        if from.is_empty() || from == to {
+            return Ok(DiffStatSummary {
+                files_changed: 0,
+                insertions: 0,
+                deletions: 0,
+                files: Vec::new(),
+            });
+        }
+        let out = Self::run(Some(repo), &["diff", "--numstat", from, to])?;
+        let mut files = Vec::new();
+        let mut insertions = 0usize;
+        let mut deletions = 0usize;
+        for line in out.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let Some(ins) = parts.next() else { continue };
+            let Some(del) = parts.next() else { continue };
+            let Some(path) = parts.next() else { continue };
+            if let Ok(n) = ins.trim().parse::<usize>() {
+                insertions += n;
+            }
+            if let Ok(n) = del.trim().parse::<usize>() {
+                deletions += n;
+            }
+            if !path.is_empty() {
+                files.push(path.to_string());
+            }
+        }
+        Ok(DiffStatSummary {
+            files_changed: files.len(),
+            insertions,
+            deletions,
+            files,
+        })
+    }
 }
+

@@ -366,6 +366,14 @@ pub enum Effect {
     Close,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPhase {
+    pub stage: String,
+    pub detail: Option<String>,
+    pub failed: bool,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunningJob {
     pub id: JobId,
@@ -586,6 +594,7 @@ pub struct ManagerState {
     pub status_tone: Tone,
     pub query_job: Option<RunningJob>,
     pub write_job: Option<RunningJob>,
+    pub plugin_phases: BTreeMap<String, PluginPhase>,
     pub log: LogBuffer,
     pub dirty: bool,
     next_job_id: JobId,
@@ -611,6 +620,7 @@ impl ManagerState {
             status_tone: Tone::Muted,
             query_job: None,
             write_job: None,
+            plugin_phases: BTreeMap::new(),
             log: LogBuffer::default(),
             dirty: true,
             next_job_id: 1,
@@ -720,6 +730,9 @@ impl ManagerState {
         if let Some(prev) = self.query_job.take() {
             effects.push(Effect::CancelQuery(prev.id));
         }
+        if !matches!(req, JobRequest::List) {
+            self.plugin_phases.clear();
+        }
         let job_id = self.alloc_job_id();
         self.log.push("cmd", &req.display_command(), Tone::Accent);
         self.query_job = Some(RunningJob {
@@ -740,6 +753,7 @@ impl ManagerState {
             self.dirty = true;
             return Vec::new();
         }
+        self.plugin_phases.clear();
         let job_id = self.alloc_job_id();
         if matches!(req, JobRequest::Build { .. }) {
             self.log.clear_for("Build log");
@@ -1632,12 +1646,32 @@ impl ManagerState {
                         if let Some(j) = self.write_job.as_mut().filter(|j| j.id == job_id) {
                             j.stage_hint = Some(format!("{stage} {id}"));
                         }
+                        self.plugin_phases.insert(
+                            id.clone(),
+                            PluginPhase {
+                                stage: stage.clone(),
+                                detail: None,
+                                failed: false,
+                                active: true,
+                            },
+                        );
                         self.log
                             .push("stage", &format!("[{id}] {stage}..."), Tone::Muted);
                     }
                     ProgressEvent::StageDone { id, stage, detail } => {
+                        let failed = detail.starts_with("failed:");
+                        self.plugin_phases.insert(
+                            id.clone(),
+                            PluginPhase {
+                                stage: stage.clone(),
+                                detail: Some(detail.clone()),
+                                failed,
+                                active: false,
+                            },
+                        );
+                        let tone = if failed { Tone::Danger } else { Tone::Ok };
                         self.log
-                            .push("stage", &format!("[{id}] {stage}: {detail}"), Tone::Ok);
+                            .push("stage", &format!("[{id}] {stage}: {detail}"), tone);
                     }
                     ProgressEvent::OutputLine { id, stream, line } => {
                         let base = if stream == "stderr" {
@@ -1671,6 +1705,11 @@ impl ManagerState {
         result: Result<JobOutcome, JobFailure>,
     ) -> Vec<Effect> {
         self.dirty = true;
+        if !matches!(request, JobRequest::List) {
+            for phase in self.plugin_phases.values_mut() {
+                phase.active = false;
+            }
+        }
         match result {
             Err(err) => {
                 self.status = if err == JobFailure::Cancelled {
@@ -1835,6 +1874,9 @@ impl ManagerState {
         result: Result<JobOutcome, JobFailure>,
     ) -> Vec<Effect> {
         self.dirty = true;
+        for phase in self.plugin_phases.values_mut() {
+            phase.active = false;
+        }
         match result {
             Err(err) => {
                 self.status = if matches!(
@@ -2248,6 +2290,14 @@ impl ManagerState {
     }
 
     fn plugin_status_badge(&self, item: &PluginListItem) -> (String, Tone) {
+        if let Some(phase) = self.plugin_phases.get(&item.id) {
+            if phase.active {
+                return (format!("{}...", phase.stage), Tone::Accent);
+            }
+            if phase.failed {
+                return (format!("{} failed", phase.stage), Tone::Danger);
+            }
+        }
         let mut tags = Vec::new();
         let mut tone = Tone::Ok;
         if !item.enabled {
@@ -2401,6 +2451,23 @@ impl ManagerState {
                 key: "Deps".into(),
                 value: item.deps.join(", "),
                 tone: Tone::Muted,
+            });
+        }
+
+        if let Some(phase) = self.plugin_phases.get(&item.id) {
+            let (value, tone) = if phase.active {
+                (format!("{}...", phase.stage), Tone::Accent)
+            } else if phase.failed {
+                let detail = phase.detail.as_deref().unwrap_or("failed");
+                (format!("{} ({detail})", phase.stage), Tone::Danger)
+            } else {
+                let detail = phase.detail.as_deref().unwrap_or("ok");
+                (format!("{}: {detail}", phase.stage), Tone::Ok)
+            };
+            items.push(KvItem {
+                key: "Phase".into(),
+                value,
+                tone,
             });
         }
 
