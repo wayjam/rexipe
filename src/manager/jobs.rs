@@ -3,6 +3,7 @@ use crate::commands::{
     RollbackReport, RuntimePaths, ServiceStatusItem, ServiceToggleReport, SyncReport, UpdateReport,
     VersionPlan,
 };
+use crate::manager::runtime;
 use crate::manager::state::{JobEvent, JobFailure, JobId, JobOutcome, JobRequest, VersionTarget};
 use crate::progress::ProgressEvent;
 use serde::Deserialize;
@@ -41,6 +42,74 @@ impl JobDispatcher {
 
     pub fn start_query(&self, job_id: JobId, req: JobRequest) {
         self.start_subprocess(job_id, req, true);
+    }
+
+    pub fn read_runtime(&self, job_id: JobId) {
+        let Some(probe) = runtime::start() else {
+            send_nonblocking(
+                &self.tx,
+                JobEvent::Runtime(job_id, runtime::Snapshot::Unknown),
+            );
+            return;
+        };
+        let mut child = probe.child;
+        let requested_endpoint = probe.requested_endpoint;
+        let pid = child.id();
+        let tracked = TrackedQuery {
+            pid,
+            cancel_signalled: Arc::new(AtomicBool::new(false)),
+        };
+        self.queries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(job_id, tracked);
+        let queries = Arc::clone(&self.queries);
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let (done, deadline) = std::sync::mpsc::channel();
+        #[cfg(unix)]
+        {
+            let queries = Arc::clone(&queries);
+            thread::spawn(move || {
+                if deadline
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .is_err()
+                {
+                    let guard = queries.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(query) = guard.get(&job_id) {
+                        // SAFETY: the child owns its group and is still unreaped under this lock.
+                        unsafe { libc::kill(-(query.pid as libc::pid_t), libc::SIGKILL) };
+                    }
+                }
+            });
+        }
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = child
+                .stdout
+                .take()
+                .unwrap()
+                .take(1024 * 1024)
+                .read_to_end(&mut bytes);
+            if bytes.len() == 1024 * 1024 {
+                terminate_process_group(pid);
+            }
+            #[cfg(unix)]
+            let _ = wait_until_exited_without_reap(pid);
+            queries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&job_id);
+            let status = child.wait();
+            let _ = done.send(());
+            let snapshot = if read.is_ok() && status.is_ok_and(|s| s.success()) {
+                runtime::decode(&paths, requested_endpoint.as_deref(), &bytes)
+                    .unwrap_or(runtime::Snapshot::Unknown)
+            } else {
+                runtime::Snapshot::Unknown
+            };
+            let _ = tx.send(JobEvent::Runtime(job_id, snapshot));
+        });
     }
 
     pub fn start_write(&self, job_id: JobId, req: JobRequest) {

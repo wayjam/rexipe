@@ -268,6 +268,7 @@ fn apply_effects(effects: Vec<Effect>, dispatcher: &JobDispatcher) -> bool {
     for effect in effects {
         match effect {
             Effect::StartQuery(id, req) => dispatcher.start_query(id, req),
+            Effect::ReadRuntime(id) => dispatcher.read_runtime(id),
             Effect::StartWrite(id, req) => dispatcher.start_write(id, req),
             Effect::CancelQuery(id) => dispatcher.cancel_query(id),
             Effect::PersistState(_) => {}
