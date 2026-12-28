@@ -37,13 +37,37 @@ pub struct BindingConflict {
     pub action: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+use crate::manager::inspection::TimingSource;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RuntimeInfo {
     pub state: LoadState,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default, alias = "bindingConflicts")]
     pub binding_conflicts: Vec<BindingConflict>,
+    #[serde(default)]
+    pub load_phase: Option<String>,
+    #[serde(default)]
+    pub load_ms: Option<f64>,
+    #[serde(default)]
+    pub timing_source: Option<TimingSource>,
+    #[serde(default)]
+    pub actions: Vec<String>,
+}
+
+impl RuntimeInfo {
+    pub fn new(state: LoadState) -> Self {
+        Self {
+            state,
+            error: None,
+            binding_conflicts: Vec::new(),
+            load_phase: None,
+            load_ms: None,
+            timing_source: None,
+            actions: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -54,7 +78,7 @@ pub struct ServerMeta {
     pub config_hash: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum Snapshot {
     #[default]
     Unknown,
@@ -227,7 +251,10 @@ mod tests {
                             "state": "failed",
                             "error": "boom",
                             "future_metric_ms": 12,
-                            "loadPhase": "setup",
+                            "load_phase": "setup",
+                            "load_ms": 42.5,
+                            "timing_source": "rex_monotonic",
+                            "actions": ["sample_act"],
                             "binding_conflicts": [{"key": "ctrl+a", "owner": "other"}]
                         }
                     }
@@ -248,6 +275,10 @@ mod tests {
         assert_eq!(plugins["sample"].state, LoadState::Failed);
         assert_eq!(plugins["sample"].error.as_deref(), Some("boom"));
         assert_eq!(plugins["sample"].binding_conflicts[0].key, "ctrl+a");
+        assert_eq!(plugins["sample"].load_phase.as_deref(), Some("setup"));
+        assert_eq!(plugins["sample"].load_ms, Some(42.5));
+        assert_eq!(plugins["sample"].timing_source, Some(TimingSource::RexMonotonic));
+        assert_eq!(plugins["sample"].actions, vec!["sample_act"]);
         assert_eq!(server.config_generation, Some(4));
         assert_eq!(server.endpoint.as_deref(), Some("unix:///tmp/one.sock"));
 

@@ -15,7 +15,10 @@ pub use build::{
     BuildPlanItem, BuildReport,
 };
 pub use daemon::{DaemonOwner, DaemonState, DaemonStatus};
-pub use inspect::{cmd_clean, cmd_doctor, cmd_list, CleanReport, DoctorReport, PluginListItem};
+pub use inspect::{
+    cmd_clean, cmd_doctor, cmd_list, detect_install_source, CleanReport, DoctorReport,
+    PluginListItem,
+};
 pub use mutate::{
     cmd_add, cmd_add_with_options, cmd_init, cmd_remove, cmd_remove_many, cmd_set_plugin_flag,
     InitLuaStatus, InitReport, PluginBoolField,

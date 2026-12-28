@@ -88,7 +88,8 @@ local function receive(self, worker, msg)
     fail(self, worker, msg.message or "Worker error")
   elseif not worker.ready then
     if msg.op ~= "ready" or msg.version ~= VERSION then
-      fail(self, worker, "Incompatible manager protocol. Update rexipe and sync.")
+      local detail = (msg.op == "ready" and msg.version) and ("block v" .. tostring(VERSION) .. ", worker v" .. tostring(msg.version)) or tostring(msg.op)
+      fail(self, worker, "Incompatible manager protocol (" .. detail .. "). Run 'rexipe sync' to update.")
     else
       worker.ready = true
     end

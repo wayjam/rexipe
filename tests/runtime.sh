@@ -801,3 +801,144 @@ assert(#kept == 1 and kept[1].action == "pane.balance" and kept[1].mode == nil)
 EOF
   run_script "$keys/check.lua"
 fi
+
+# === Case 8: Runtime observability (load_phase, load_ms, timing_source, attributable actions) ===
+obs="$sandbox/cases/observability"
+mkdir -p "$obs/slow" "$obs/fast" "$obs/fail_setup" "$obs/fail_require" "$obs/third_party"
+cat > "$obs/slow/init.lua" <<'EOF'
+return {
+  setup = function()
+    local acc = 0
+    for i = 1, 200000 do acc = acc + i end
+    if type(rex) == "table" and (type(rex.exec) == "table" or type(rex.exec) == "function") then
+      rex.exec{ "/bin/sleep", "0.04" }
+    end
+    if type(rex) == "table" and type(rex.action) == "function" then
+      rex.action{ name = "obs_slow_one", title = "Slow One", run = function() end }
+      rex.action{ name = "obs_slow_one", title = "Slow One Dup", run = function() end }
+      rex.action{ name = "obs_slow_two", title = "Slow Two", run = function() end }
+    end
+    return acc
+  end,
+}
+EOF
+cat > "$obs/fast/init.lua" <<'EOF'
+return {
+  setup = function()
+    if type(rex) == "table" and type(rex.action) == "function" then
+      rex.action{ name = "obs_fast_action", title = "Fast", run = function() end }
+    end
+  end,
+}
+EOF
+cat > "$obs/fail_setup/init.lua" <<'EOF'
+return {
+  setup = function()
+    if type(rex) == "table" and type(rex.action) == "function" then
+      rex.action{ name = "obs_before_boom", title = "Before Boom", run = function() end }
+    end
+    error("obs-setup-boom")
+  end,
+}
+EOF
+cat > "$obs/fail_require/init.lua" <<'EOF'
+error("obs-require-boom")
+EOF
+cat > "$obs/third_party/init.lua" <<'EOF'
+return {
+  setup = function()
+    if type(rex) == "table" and type(rex.action) == "function" then
+      local prev = rex.action
+      local custom = function(spec, ...)
+        _G.__obs_custom_calls = (_G.__obs_custom_calls or 0) + 1
+        return prev(spec, ...)
+      end
+      _G.__obs_custom_wrapper = custom
+      rex.action = custom
+      rex.action{ name = "obs_via_custom", title = "Via Custom", run = function() end }
+    end
+  end,
+}
+EOF
+cat > "$obs/manifest.lua" <<EOF
+return {
+  inactive = { disabled_plug = "disabled", pending_plug = "pending_build" },
+  plugins = {
+    { id = "slow", adapter = "raw", entry = "init", plugin_dir = "$obs/slow" },
+    { id = "fast", adapter = "raw", entry = "init", plugin_dir = "$obs/fast" },
+    { id = "fail-setup", adapter = "raw", entry = "init", plugin_dir = "$obs/fail_setup" },
+    { id = "fail-require", adapter = "raw", entry = "init", plugin_dir = "$obs/fail_require" },
+    { id = "blocked-dep", adapter = "raw", entry = "init", plugin_dir = "$obs/fast", dependencies = { "fail-setup" } },
+    { id = "third-party", adapter = "raw", entry = "init", plugin_dir = "$obs/third_party" },
+  },
+}
+EOF
+cat > "$obs/check.lua" <<EOF
+local pm = dofile("$sandbox/cases/diamond-missing-opt/data/loader.lua")
+local orig_action = type(rex) == "table" and rex.action or nil
+local ok = pm.load("$obs/manifest.lua")
+assert(ok == false, "manifest with failing plugins must return false in non-strict mode")
+local rp = require("rexipe")
+
+local slow = rp.info("slow")
+local fast = rp.info("fast")
+assert(slow.state == "loaded" and slow.load_phase == "loaded")
+assert(fast.state == "loaded" and fast.load_phase == "loaded")
+assert(type(slow.load_ms) == "number" and slow.load_ms >= 0)
+assert(type(fast.load_ms) == "number" and fast.load_ms >= 0)
+
+if "$mode" == "rex" then
+  assert(slow.timing_source == "rex_monotonic", "expected rex_monotonic, got " .. tostring(slow.timing_source))
+  assert(slow.load_ms >= 25, "expected slow setup >= 25ms, got " .. tostring(slow.load_ms))
+  assert(slow.load_ms > fast.load_ms, "slow setup must exceed fast setup")
+  assert(#slow.actions == 2 and slow.actions[1] == "obs_slow_one" and slow.actions[2] == "obs_slow_two")
+  assert(#fast.actions == 1 and fast.actions[1] == "obs_fast_action")
+  -- Mutating returned snapshot must not mutate loader state
+  slow.actions[1] = "mutated"
+  assert(rp.info("slow").actions[1] == "obs_slow_one")
+  -- Third-party wrapper installed during setup must be preserved, not clobbered
+  assert(rex.action == _G.__obs_custom_wrapper, "third-party rex.action wrapper must survive loader restore")
+  assert(_G.__obs_custom_calls == 1)
+  local tp = rp.info("third-party")
+  assert(#tp.actions == 1 and tp.actions[1] == "obs_via_custom")
+  -- Calling the surviving third-party wrapper after load must not attribute to third-party
+  rex.action{ name = "obs_post_load", title = "Post Load", run = function() end }
+  assert(#rp.info("third-party").actions == 1, "post-load call through third-party wrapper must not attribute to plugin")
+  -- Restore original rex.action before post-load checks
+  rex.action = orig_action
+else
+  assert(slow.timing_source == "lua_cpu", "expected lua_cpu outside Rex, got " .. tostring(slow.timing_source))
+  assert(#slow.actions == 0)
+end
+
+local fail_setup = rp.info("fail-setup")
+assert(fail_setup.state == "failed" and fail_setup.load_phase == "setup")
+assert(type(fail_setup.load_ms) == "number")
+
+local fail_req = rp.info("fail-require")
+assert(fail_req.state == "failed" and fail_req.load_phase == "require")
+assert(type(fail_req.load_ms) == "number")
+
+local blocked = rp.info("blocked-dep")
+assert(blocked.state == "blocked" and blocked.load_phase == "blocked")
+assert(blocked.load_ms == nil and blocked.timing_source == nil and #blocked.actions == 0)
+
+local inactive = rp.info("disabled_plug")
+assert(inactive.state == "disabled" and inactive.load_phase == "disabled")
+assert(inactive.load_ms == nil and inactive.timing_source == nil and #inactive.actions == 0)
+
+-- Verify wrapper does not survive a failing setup when no third-party wrapper replaced it
+if "$mode" == "rex" then
+  local fail_only = "$obs/fail_only_manifest.lua"
+  local f = assert(io.open(fail_only, "w"))
+  f:write('return { plugins = { { id = "fail-setup", adapter = "raw", entry = "init", plugin_dir = "$obs/fail_setup" } } }\n')
+  f:close()
+  local before = rex.action
+  local ok2 = pm.load(fail_only)
+  assert(ok2 == false)
+  assert(rex.action == before, "rex.action wrapper must be restored after failing setup")
+end
+
+pm.teardown()
+EOF
+run_script "$obs/check.lua"

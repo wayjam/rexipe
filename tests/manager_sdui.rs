@@ -2,6 +2,7 @@ use rexipe::commands::{
     BuildEntry, BuildPlan, BuildPlanItem, BuildReport, OutdatedEntry, PluginListItem, SyncReport,
     UpdateEntry, UpdateReport,
 };
+use rexipe::manager::inspection::{RuntimeObservability, TimingSource, UpdateCheckRecord};
 use rexipe::manager::runtime::{BindingConflict, LoadState, RuntimeInfo, ServerMeta, Snapshot};
 use rexipe::manager::state::{
     Effect, FilterKind, JobEvent, JobFailure, JobOutcome, JobRequest, ManagerState, PersistedState,
@@ -642,6 +643,10 @@ fn unicode_width_and_persisted_state_roundtrip() {
                         source: None,
                         action: Some("pane.balance".into()),
                     }],
+                    load_phase: Some("setup".into()),
+                    load_ms: Some(15.2),
+                    timing_source: Some(TimingSource::RexMonotonic),
+                    actions: vec!["boom_test".into()],
                 },
             )]),
             server: ServerMeta {
@@ -665,6 +670,15 @@ fn unicode_width_and_persisted_state_roundtrip() {
     assert!(lines
         .iter()
         .any(|l| l.contains("Conflict") && l.contains("ctrl+alt+g") && l.contains("other")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Load phase") && l.contains("setup")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Load time") && l.contains("15 ms (monotonic)")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Actions") && l.contains("boom_test")));
     assert!(lines
         .iter()
         .any(|l| l.contains("Rex config") && l.contains("generation 2")));
@@ -1098,4 +1112,132 @@ fn list_reconciliation_does_not_overwrite_open_confirm_or_non_list_page() {
         })),
     });
     assert!(matches!(state.render_view(), Node::Page { body, .. } if matches!(*body, Node::Confirm { .. })));
+}
+
+#[test]
+fn update_check_distinguishes_no_updates_outdated_and_failure_with_last_success() {
+    let mut state = ManagerState::new(false, false);
+    state.resize(120, 24);
+    state.plugins = vec![sample_plugin("alpha", false, true, false)];
+    state.selected_id = Some("alpha".into());
+
+    // Preloaded persisted record displays in footer before any new check
+    state.set_last_update_check(UpdateCheckRecord {
+        schema: 1,
+        checked_at_unix: 1_700_000_000,
+        outdated_count: 0,
+        checked_count: 1,
+    });
+    let Node::Page { footer, .. } = state.render_view() else {
+        panic!("missing page");
+    };
+    assert!(
+        footer.contains("Checked 11-14 22:13Z · No updates"),
+        "{footer}"
+    );
+
+    // Triggering outdated and receiving 0 outdated produces "No updates" + persist effect
+    let effects = state.handle_key("o", None);
+    let Effect::StartQuery(id_ok, JobRequest::Outdated) = effects[0] else {
+        panic!("expected outdated query");
+    };
+    let done_effects = state.on_job_event(JobEvent::Finished {
+        job_id: id_ok,
+        result: Ok(JobOutcome::Outdated(vec![OutdatedEntry {
+            id: "alpha".into(),
+            source: "github:example/alpha".into(),
+            current_version: Some("v1.2.3".into()),
+            current_rev: Some("abcdef1234567890".into()),
+            latest_version: Some("v1.2.3".into()),
+            latest_rev: Some("abcdef1234567890".into()),
+            outdated: false,
+            pinned: false,
+            dev: false,
+            transitive: false,
+            commits: Vec::new(),
+        }])),
+    });
+    assert!(matches!(
+        done_effects.as_slice(),
+        [Effect::PersistUpdateCheck(rec)] if rec.outdated_count == 0 && rec.checked_count == 1
+    ));
+    assert!(state.status.starts_with("No updates ("), "{}", state.status);
+    assert_eq!(state.status_tone, Tone::Ok);
+
+    // A subsequent failure does NOT report "No updates"; it shows error + preserves last success
+    let effects = state.handle_key("o", None);
+    let Effect::StartQuery(id_err, JobRequest::Outdated) = effects[0] else {
+        panic!("expected outdated query");
+    };
+    let fail_effects = state.on_job_event(JobEvent::Finished {
+        job_id: id_err,
+        result: Err(JobFailure::Command {
+            message: "network unreachable".into(),
+            rollback: None,
+            post_commit: false,
+        }),
+    });
+    assert!(fail_effects.is_empty());
+    assert!(state.status.contains("Update check failed"), "{}", state.status);
+    assert!(state.status.contains("network unreachable"), "{}", state.status);
+    assert!(state.status.contains("last ok "), "{}", state.status);
+    assert!(!state.status.contains("No updates"), "{}", state.status);
+    assert_eq!(state.status_tone, Tone::Danger);
+
+    let Node::Page { footer, .. } = state.render_view() else {
+        panic!("missing page");
+    };
+    assert!(footer.contains("Check failed · last ok "), "{footer}");
+}
+
+#[test]
+fn details_pane_renders_runtime_observability_fields() {
+    let mut state = ManagerState::new(false, false);
+    state.resize(120, 24);
+    state.plugins = vec![sample_plugin("alpha", false, true, false)];
+    state.selected_id = Some("alpha".into());
+    state.set_observability(std::collections::BTreeMap::from([(
+        "alpha".into(),
+        RuntimeObservability {
+            load_phase: Some("loaded".into()),
+            load_ms: Some(12.4),
+            timing_source: Some(TimingSource::RexMonotonic),
+            actions: vec!["alpha_open".into(), "alpha_toggle".into()],
+        },
+    )]));
+
+    let Node::Page { body, .. } = state.render_view() else {
+        panic!("missing page");
+    };
+    let Node::Split { right, .. } = *body else {
+        panic!("expected split");
+    };
+    let Node::KvList { lines, .. } = *right else {
+        panic!("expected details kv_list");
+    };
+    let rendered: Vec<String> = lines
+        .iter()
+        .map(|row| {
+            row.spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(
+        rendered.iter().any(|l| l.contains("Load phase") && l.contains("loaded")),
+        "{rendered:?}"
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|l| l.contains("Load time") && l.contains("12 ms (monotonic)")),
+        "{rendered:?}"
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|l| l.contains("Actions") && l.contains("alpha_open, alpha_toggle")),
+        "{rendered:?}"
+    );
 }

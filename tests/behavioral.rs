@@ -2741,3 +2741,156 @@ fn amber_subdir_context_and_same_name_tag_branch_migration_via_exact_commit() {
     let manifest_branch = fs::read_to_string(paths.manifest_path()).unwrap();
     assert!(manifest_branch.contains(&format!("commit = \"{branch_commit}\"")));
 }
+
+#[test]
+fn outdated_fetches_each_checkout_at_most_once_and_preserves_head() {
+    use rexipe::commands::cmd_outdated_with_sink;
+    use rexipe::progress::{ProgressEvent, ProgressSink};
+
+    struct CollectSink(Vec<ProgressEvent>);
+    impl ProgressSink for CollectSink {
+        fn emit(&mut self, event: ProgressEvent) {
+            self.0.push(event);
+        }
+    }
+
+    let work = TempDir::new().unwrap();
+    let up_a = work.path().join("up-a");
+    let up_b = work.path().join("up-b");
+    for repo in [&up_a, &up_b] {
+        fs::create_dir_all(repo).unwrap();
+        init_local_git_repo(repo);
+        fs::write(repo.join("init.lua"), "return { v = 1 }\n").unwrap();
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-m", "v1"]);
+    }
+
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\n[plugins.beta]\nsource = \"git:{}\"\n",
+            up_a.display(),
+            up_b.display(),
+        ),
+    )
+    .unwrap();
+
+    cmd_sync(&paths, false, true).unwrap();
+    let head_a = Command::new("git")
+        .current_dir(paths.store_dir().join("alpha"))
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap()
+        .stdout;
+    let head_b = Command::new("git")
+        .current_dir(paths.store_dir().join("beta"))
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap()
+        .stdout;
+
+    fs::write(up_a.join("init.lua"), "return { v = 2 }\n").unwrap();
+    run_git(&up_a, &["add", "."]);
+    run_git(&up_a, &["commit", "-m", "v2"]);
+
+    let mut sink = CollectSink(Vec::new());
+    let entries = cmd_outdated_with_sink(&paths, &mut sink).unwrap();
+    assert_eq!(entries.len(), 2);
+    let alpha_entry = entries.iter().find(|e| e.id == "alpha").unwrap();
+    let beta_entry = entries.iter().find(|e| e.id == "beta").unwrap();
+    assert!(alpha_entry.outdated);
+    assert!(!beta_entry.outdated);
+
+    for id in ["alpha", "beta"] {
+        let fetch_count = sink
+            .0
+            .iter()
+            .filter(|ev| matches!(ev, ProgressEvent::StageStart { id: ev_id, stage } if ev_id == id && stage == "fetch"))
+            .count();
+        assert_eq!(fetch_count, 1, "expected exactly 1 fetch for {id}");
+    }
+
+    assert_eq!(
+        Command::new("git")
+            .current_dir(paths.store_dir().join("alpha"))
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+        head_a,
+        "outdated must not move alpha HEAD"
+    );
+    assert_eq!(
+        Command::new("git")
+            .current_dir(paths.store_dir().join("beta"))
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+        head_b,
+        "outdated must not move beta HEAD"
+    );
+}
+
+#[test]
+fn install_source_detection_and_doctor_worker_binary_diagnostic() {
+    use rexipe::commands::detect_install_source;
+
+    assert_eq!(
+        detect_install_source(Path::new("/nix/store/abc-rexipe-0.1.0/bin/rexipe")),
+        "nix"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/home/user/.cargo/bin/rexipe")),
+        "cargo"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/home/user/.local/bin/rexipe")),
+        "release_installer"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/opt/homebrew/bin/rexipe")),
+        "homebrew"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/code/target/debug/rexipe")),
+        "source_checkout"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/usr/bin/rexipe")),
+        "custom"
+    );
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::write(&paths.config_path, "schema = 1\n").unwrap();
+
+    // With no manifest yet, doctor passes without worker binary issue
+    let doc1 = cmd_doctor(&paths).unwrap();
+    assert!(!doc1.issues.iter().any(|i| i.contains("manager worker")));
+
+    // When manifest points to a missing worker binary, doctor flags it specifically
+    fs::write(
+        paths.manifest_path(),
+        "return {\n  runtime = {\n    rexipe_bin = \"/no-such-path/rexipe\",\n  },\n  plugins = {},\n}\n",
+    )
+    .unwrap();
+    let doc2 = cmd_doctor(&paths).unwrap();
+    assert!(
+        doc2.issues.iter().any(|i| i.contains("manager worker binary missing at /no-such-path/rexipe")),
+        "{:?}",
+        doc2.issues
+    );
+}

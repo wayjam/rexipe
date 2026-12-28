@@ -838,7 +838,7 @@ mod tests {
     #[test]
     fn build_subcommand_args_covers_build_plan_set_service_and_separators() {
         let paths = sample_paths();
-        let prefix = vec![
+        let prefix = [
             "--config",
             "/tmp/plugins.toml",
             "--lockfile",
