@@ -72,7 +72,7 @@ local function send_viewport(self)
   local msg = { op = "resize", width = c.w, height = c.h }
   if not worker.initialized then
     msg.op, msg.version = "init", VERSION
-    msg.state = { filter = s.filter, query = s.query, selected = s.selected }
+    msg.state = { filter = s.filter, query = s.query, selected = s.selected, build_review = s.build_review }
     worker.initialized = true
     rex.after(5, function()
       if c.worker == worker and not c.view then fail(self, worker, "Worker startup timed out") end
@@ -96,6 +96,7 @@ local function receive(self, worker, msg)
     c.view = msg
   elseif msg.op == "state" and type(msg.state) == "table" then
     s.filter, s.query, s.selected = msg.state.filter, msg.state.query, msg.state.selected
+    s.build_review = msg.state.build_review
   elseif msg.op == "close" then
     stop_worker(self)
     self:close()
@@ -259,6 +260,7 @@ local manager = {
     for _, name in ipairs(filters) do if filter == name then s.filter = name end end
     if type(s.query) ~= "string" or #s.query > 4096 then s.query = "" end
     if type(s.selected) ~= "string" or #s.selected > 4096 then s.selected = nil end
+    if type(s.build_review) ~= "string" or #s.build_review > 4096 then s.build_review = nil end
     start_worker(self)
     self:redraw()
   end,

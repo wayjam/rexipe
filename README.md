@@ -104,7 +104,7 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 | `rexipe outdated` | Fetch remote repositories in parallel and report available updates without modifying disk |
 | `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, download updated release assets, skip `pin = true` plugins, preserve transitive dependencies |
 | `rexipe rollback [--no-reload]` | Restore the previous `manifest.lua`, `plugins.lock`, and locked Git checkouts |
-| `rexipe build [id] [--force] [--plan] [--yes --expect-plan HASH]` | Preview commands with `--plan` or execute the approved plan. Interactive use also accepts `--yes` alone. |
+| `rexipe build [id,...] [--force] [--plan] [--yes --expect-plan HASH]` | Preview commands with `--plan` or execute the approved plan. Interactive use also accepts `--yes` alone. |
 | `rexipe add <source> [--id <id>] [--version <ver> \| --branch <name>] [--build <cmd>]` | Add a declaration to `plugins.toml`, preserving comments, and sync. A failed sync restores the original declaration file. |
 | `rexipe remove <id>...` | Transactionally remove one or more plugins from `plugins.toml` or their included fragment files and `plugins.lock`, sync, and disable installed service units if present |
 | `rexipe enable\|disable\|pin\|unpin <id>` | Transactionally toggle `enabled` or `pin` in `plugins.toml` (or its fragment) and sync |
@@ -116,6 +116,8 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.
 
 Use `--json` for a snapshot or `--json-events` for [NDJSON v1](docs/SPEC.md#7-machine-interface-v1). Run `rexipe build --plan --json`, review every command, and pass the returned `plan_hash` to `rexipe build --yes --expect-plan HASH`. Repeat the target and `--force` selection from the preview. If the plan changes, review a fresh preview.
+
+To review a subset, run `rexipe build alpha,beta --plan --json`. After you check both commands, run `rexipe build alpha,beta --yes --expect-plan HASH` with the returned hash. The order of IDs and duplicate IDs do not change the plan.
 
 ## Adapters
 
@@ -207,10 +209,15 @@ At 100 columns or wider, the right pane shows details for the selected plugin. P
 | `Space`, `x` | Mark plugins, then review removal of all marked plugins, including hidden matches. With no marks, remove the selected plugin. |
 | `s`, `u`, `U` | Sync, update selected, update all unpinned plugins |
 | `t` | Preview and change the selected plugin's version target |
+| `w` | Review pending builds from the latest Add, Sync, Update, or version target change |
 | `b`, `B` | Review the selected build (force a rebuild if current) or all pending builds |
 | `v`, `E`, `D` | Inspect services, enable or disable the selected plugin's service |
 | `C`, `R` | Review unused checkout deletion, restore the previous generation |
 | `l`, `c` | View recent activity, cancel a query |
+
+When **Review pending builds** appears, press `w` to inspect the new builds. A plugin already awaiting approval appears again if its source, revision, or command changed since the previous list. Press `n` to leave the builds pending. Press `w` again to return to the review or `B` to see all pending builds. No build runs until you confirm.
+
+If a command fails, check the plugin, command, and output in **Build log**. Press `w` there to review a fresh plan for the same selection. A retry can repeat earlier steps. Build scripts can leave changes on disk even when a build fails.
 
 After you approve a build, **Build log** opens and follows new output. Each line identifies the plugin and output stream. Use `j` or `k` to pause and scroll, `Space` to toggle following, `g` to go to the oldest retained entry and `G` to follow the latest output. `Esc` returns to the list without stopping the build. Press `l` to reopen the log.
 

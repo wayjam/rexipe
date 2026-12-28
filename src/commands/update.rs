@@ -35,6 +35,8 @@ pub struct UpdateEntry {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UpdateReport {
+    #[serde(default)]
+    pub pending_builds: Vec<String>,
     pub updated: Vec<UpdateEntry>,
     pub skipped_pinned: Vec<String>,
     pub reloaded: bool,
@@ -405,6 +407,7 @@ pub(super) fn update(
     }
 
     let lock_text = lockfile.to_toml_string().map_err(RexipeError::Runtime)?;
+    let pending_builds = super::build::pending_builds(&resolved_plugins);
     let skipped_ids = skipped_plugin_ids(&cfg, current_os);
     let reloaded = commit_generation_and_reload(
         backup,
@@ -417,6 +420,7 @@ pub(super) fn update(
     )?;
 
     Ok(UpdateReport {
+        pending_builds,
         updated,
         skipped_pinned,
         reloaded,

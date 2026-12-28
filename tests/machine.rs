@@ -109,16 +109,35 @@ fn approval_rejects_changed_second_command_before_running_first() {
             .success());
     }
     let config = |cmd: &str| {
-        fs::write(root.join("plugins.toml"), format!("schema=1\n[plugins.a]\nsource='git:{repo}'\nbuild='touch first'\n[plugins.b]\nsource='git:{repo}'\nbuild='{cmd}'\n", repo=repo.display())).unwrap()
+        fs::write(root.join("plugins.toml"), format!("schema=1\n[plugins.a]\nsource='git:{repo}'\nbuild='touch first'\n[plugins.b]\nsource='git:{repo}'\nbuild='{cmd}'\n[plugins.c]\nsource='git:{repo}'\nbuild='touch unrelated'\n", repo=repo.display())).unwrap()
     };
     config("echo initial");
     let sync = events(root, &["sync", "--no-reload"], 0);
     assert!(sync
         .iter()
         .any(|e| e["event"] == "stage_done" && e["stage"] == "clone"));
+    assert_eq!(
+        sync.last().unwrap()["result"]["pending_builds"],
+        serde_json::json!(["a", "b", "c"])
+    );
     for args in [&["outdated"][..], &["update", "--no-reload"]] {
         assert!(events(root, args, 0).iter().any(|e| e["stage"] == "fetch"));
     }
+    let subset = events(root, &["build", "--plan", "b"], 0).pop().unwrap();
+    assert_eq!(subset["result"]["entries"][0]["id"], "b");
+    assert_eq!(subset["result"]["skipped"], serde_json::json!([]));
+    for invalid in ["a,", "a,,b", "a,undeclared"] {
+        events(root, &["build", "--plan", invalid], 3);
+    }
+    let grouped = || events(root, &["build", "--plan", "b,a,b"], 0).pop().unwrap();
+    let approve_group = |preview: &Value, status| {
+        let hash = preview["result"]["plan_hash"].as_str().unwrap();
+        events(
+            root,
+            &["build", "a,b", "--yes", "--expect-plan", hash, "--no-reload"],
+            status,
+        )
+    };
     let plan = || {
         events(root, &["build", "--plan"], 0).pop().unwrap()["result"]["plan_hash"]
             .as_str()
@@ -133,11 +152,21 @@ fn approval_rejects_changed_second_command_before_running_first() {
         )
     };
     let old = plan();
+    let old_group = grouped();
+    assert_eq!(old_group["result"]["target"], "a,b");
     config("echo changed; echo warning >&2");
+    let stale_group = approve_group(&old_group, 3);
+    assert_eq!(stale_group.last().unwrap()["error"]["code"], "plan_changed");
     let stale = approve(&old, 3);
     assert_eq!(stale.last().unwrap()["error"]["code"], "plan_changed");
     assert!(!root.join("data/store/a/first").exists());
-    let built = approve(&plan(), 0);
+    let built = approve_group(&grouped(), 0);
+    let result = &built.last().unwrap()["result"];
+    assert_eq!(result["built"].as_array().unwrap().len(), 2);
+    assert_eq!(result["skipped"], serde_json::json!([]));
+    assert!(!root.join("data/store/c/unrelated").exists());
+    approve(&plan(), 0);
+    assert!(root.join("data/store/c/unrelated").is_file());
     assert!(root.join("data/store/a/first").is_file());
     assert!(built
         .iter()
