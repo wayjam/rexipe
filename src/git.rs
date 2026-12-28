@@ -770,6 +770,22 @@ impl GitRunner {
         Ok(head.to_string())
     }
 
+    pub(crate) fn checkout_missing(repo: &Path) -> bool {
+        repo.symlink_metadata()
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    }
+
+    pub(crate) fn has_checkout_layout(repo: &Path) -> bool {
+        if !repo.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return false;
+        }
+        let git_dir = repo.join(".git");
+        if git_dir.is_file() {
+            return Self::validate_checkout(repo).is_ok();
+        }
+        git_dir.join("objects").is_dir() && git_dir.join("HEAD").is_file()
+    }
+
     pub fn origin_url(repo: &Path) -> Result<String, GitError> {
         Self::run(Some(repo), &["remote", "get-url", "origin"])
     }

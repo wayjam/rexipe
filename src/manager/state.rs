@@ -382,6 +382,7 @@ pub enum Effect {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginPhase {
+    job_id: JobId,
     pub stage: String,
     pub detail: Option<String>,
     pub failed: bool,
@@ -1710,6 +1711,7 @@ impl ManagerState {
                         self.plugin_phases.insert(
                             id.clone(),
                             PluginPhase {
+                                job_id,
                                 stage: stage.clone(),
                                 detail: None,
                                 failed: false,
@@ -1724,6 +1726,7 @@ impl ManagerState {
                         self.plugin_phases.insert(
                             id.clone(),
                             PluginPhase {
+                                job_id,
                                 stage: stage.clone(),
                                 detail: Some(detail.clone()),
                                 failed,
@@ -1749,15 +1752,27 @@ impl ManagerState {
             JobEvent::Finished { job_id, result } => {
                 if self.query_job.as_ref().is_some_and(|j| j.id == job_id) {
                     let job = self.query_job.take().unwrap();
+                    self.finish_phases(job_id, matches!(&result, Err(JobFailure::Cancelled)));
                     return self.finish_query(job.request, result);
                 }
                 if self.write_job.as_ref().is_some_and(|j| j.id == job_id) {
                     let job = self.write_job.take().unwrap();
+                    self.finish_phases(job_id, false);
                     return self.finish_write(job.request, result);
                 }
                 Vec::new()
             }
         }
+    }
+
+    fn finish_phases(&mut self, job_id: JobId, cancelled: bool) {
+        self.plugin_phases.retain(|_, phase| {
+            if phase.job_id != job_id {
+                return true;
+            }
+            phase.active = false;
+            !cancelled
+        });
     }
 
     fn reconcile_build_review(&mut self, items: &[PluginListItem]) {
@@ -1794,11 +1809,6 @@ impl ManagerState {
         result: Result<JobOutcome, JobFailure>,
     ) -> Vec<Effect> {
         self.dirty = true;
-        if !matches!(request, JobRequest::List) {
-            for phase in self.plugin_phases.values_mut() {
-                phase.active = false;
-            }
-        }
         match result {
             Err(err) => {
                 self.status = if err == JobFailure::Cancelled {
@@ -2021,9 +2031,6 @@ impl ManagerState {
         result: Result<JobOutcome, JobFailure>,
     ) -> Vec<Effect> {
         self.dirty = true;
-        for phase in self.plugin_phases.values_mut() {
-            phase.active = false;
-        }
         match result {
             Err(err) => {
                 self.status = if matches!(

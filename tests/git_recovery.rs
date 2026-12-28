@@ -378,7 +378,7 @@ fn git_network_timeout_kills_stubborn_descendant_and_retries_cleanly() {
             "sync",
             "--no-reload",
         ])
-        .env(GIT_NETWORK_TIMEOUT_MS_ENV, "500")
+        .env(GIT_NETWORK_TIMEOUT_MS_ENV, "1500")
         .env("GIT_SSH_COMMAND", &blocking_ssh)
         .output()
         .unwrap();
@@ -386,6 +386,7 @@ fn git_network_timeout_kills_stubborn_descendant_and_retries_cleanly() {
 
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(elapsed < Duration::from_secs(5), "timeout took {elapsed:?}");
+    assert!(pid_file.exists(), "Git timed out before transport startup: {out:?}");
 
     let leader_pid = wait_for_pid_file(&pid_file, Duration::from_secs(1));
     let stubborn_pid = wait_for_pid_file(&stubborn_file, Duration::from_secs(1));
@@ -454,7 +455,7 @@ fn git_network_timeout_kills_stubborn_descendant_and_retries_cleanly() {
             "--json-events",
             "outdated",
         ])
-        .env(GIT_NETWORK_TIMEOUT_MS_ENV, "500")
+        .env(GIT_NETWORK_TIMEOUT_MS_ENV, "1500")
         .env("GIT_SSH_COMMAND", &fetch_blocking)
         .output()
         .unwrap();

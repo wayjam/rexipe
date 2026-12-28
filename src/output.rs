@@ -76,6 +76,7 @@ fn error_code(err: &RexipeError) -> &'static str {
         RexipeError::Source(_) => "source",
         RexipeError::Deps(_) => "dependencies",
         RexipeError::Adapter(_) => "adapter",
+        RexipeError::Git(rexipe::git::GitError::Cancelled { .. }) => "git_cancelled",
         RexipeError::Git(_) => "git",
         RexipeError::Io { .. } => "io",
         RexipeError::Runtime(_) => "runtime",

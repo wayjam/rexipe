@@ -194,7 +194,7 @@ pub(super) fn update(
             }
             let is_target = filter_id.as_ref().is_none_or(|t| t == id);
             let repo_dir = paths.store_dir().join(id.as_str());
-            if GitRunner::checkout_status(&repo_dir) == CheckoutStatus::Missing {
+            if GitRunner::checkout_missing(&repo_dir) {
                 let url = spec.source.clone_url().ok_or_else(|| {
                     RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
                 })?;

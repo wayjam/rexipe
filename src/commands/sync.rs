@@ -11,7 +11,7 @@ use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::{
     cleanup_stale_clone_staging_dirs, compute_build_cmd_hash, compute_git_tree_hash,
-    CheckoutStatus, GitRunner,
+    GitRunner,
 };
 use crate::model::config::{TargetOs, UserPluginSpec};
 use crate::model::ir::ResolvedPlugin;
@@ -334,7 +334,7 @@ fn sync_dry_run(
                     }
                 }
 
-                if GitRunner::checkout_status(&repo_dir) == CheckoutStatus::Missing {
+                if GitRunner::checkout_missing(&repo_dir) {
                     let item = SyncPlanItem {
                         id: id.to_string(),
                         action: "clone".to_string(),
@@ -610,7 +610,7 @@ fn sync_inner_with_sink(
                 }
             }
 
-            if GitRunner::checkout_status(&repo_dir) == CheckoutStatus::Missing {
+            if GitRunner::checkout_missing(&repo_dir) {
                 let url = spec.source.clone_url().ok_or_else(|| {
                     RexipeError::Runtime(format!("missing clone url for plugin '{id}'"))
                 })?;

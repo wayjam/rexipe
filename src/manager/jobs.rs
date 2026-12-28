@@ -520,6 +520,10 @@ impl StreamState {
             }
         }
 
+        if !req.is_write() && err.code == "git_cancelled" {
+            return Err(JobFailure::Cancelled);
+        }
+
         if matches!(req, JobRequest::Doctor) && err.code == "doctor_failed" {
             if let Some(result_val) = finished.result {
                 return decode_outcome(req, result_val).map_err(JobFailure::Unknown);

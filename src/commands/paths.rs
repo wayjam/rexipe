@@ -338,9 +338,6 @@ pub(super) fn resolve_effective_plugin_root(
     Ok((resolve_plugin_root(paths, id, spec), false))
 }
 
-/// Check whether an installed plugin root is usable.
-/// For Git-backed non-dev plugins, the checkout at `<store>/<id>` must be a valid Git
-/// checkout (and any configured subdir must exist inside it).
 pub(super) fn plugin_checkout_installed(
     paths: &RuntimePaths,
     id: &PluginId,
@@ -352,7 +349,7 @@ pub(super) fn plugin_checkout_installed(
         return effective_root.is_dir();
     }
     let repo_dir = paths.store_dir().join(id.as_str());
-    crate::git::GitRunner::validate_checkout(&repo_dir).is_ok() && effective_root.is_dir()
+    effective_root.is_dir() && crate::git::GitRunner::has_checkout_layout(&repo_dir)
 }
 
 pub(super) fn check_plugin_rex_api(
