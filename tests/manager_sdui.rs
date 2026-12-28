@@ -30,6 +30,12 @@ fn sample_plugin(id: &str, needs_build: bool, enabled: bool, pin: bool) -> Plugi
         adapter: Some("native".into()),
         installed: true,
         needs_build,
+        build_status: if needs_build {
+            rexipe::build_state::BuildStatus::PendingBuild
+        } else {
+            rexipe::build_state::BuildStatus::NotRequired
+        },
+        missing_build_outputs: Vec::new(),
         build_cmd: needs_build.then(|| "sh build.sh".into()),
         blocks: vec![format!("com.example.{id}")],
         has_service: false,
@@ -368,6 +374,7 @@ fn build_log_follow_pause_new_counter_and_ansi_parsing() {
                 source: "git:/tmp/raw".into(),
                 cwd: PathBuf::from("/tmp/store/beta"),
                 data_dir: PathBuf::from("/tmp/data/beta"),
+                outputs: Vec::new(),
                 requires_approval: true,
             }],
             skipped: Vec::new(),
@@ -451,6 +458,7 @@ fn approval_requires_contiguous_wrapped_pages_and_resets_on_resize() {
                 source: "github:example/example".into(),
                 cwd: "/tmp/plugin".into(),
                 data_dir: "/tmp/data".into(),
+                outputs: Vec::new(),
                 requires_approval: true,
             }],
         })),

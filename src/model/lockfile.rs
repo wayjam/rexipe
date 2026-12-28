@@ -22,6 +22,8 @@ pub struct LockedPlugin {
     pub tree_hash: String,
     #[serde(default)]
     pub build_cmd_hash: String,
+    /// Legacy advisory field retained for lockfile v1 compatibility with older readers.
+    /// Local readiness is determined solely by `<data_dir>/data/<id>/build-receipt.toml`.
     #[serde(default)]
     pub built_rev: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -29,19 +31,6 @@ pub struct LockedPlugin {
     /// Declared target used to resolve this lock entry. `None` only for legacy locks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<VersionTarget>,
-}
-
-impl LockedPlugin {
-    pub fn needs_build(&self, current_build_cmd_hash: &str) -> bool {
-        if current_build_cmd_hash.is_empty() {
-            return false;
-        }
-        self.built_rev != self.rev || self.build_cmd_hash != current_build_cmd_hash
-    }
-
-    pub fn is_ready(&self, current_build_cmd_hash: &str) -> bool {
-        !self.needs_build(current_build_cmd_hash)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

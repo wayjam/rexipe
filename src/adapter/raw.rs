@@ -1,5 +1,5 @@
 use crate::adapter::{
-    effective_build_cmd, merge_deps, module_prefix_from_entry, plugin_context_name,
+    effective_build_cmd, effective_build_outputs, merge_deps, module_prefix_from_entry, plugin_context_name,
     resolve_config_file, AdapterError, PluginAdapter,
 };
 use crate::model::config::UserPluginSpec;
@@ -52,6 +52,16 @@ impl PluginAdapter for RawLuaAdapter {
         };
 
         let prefix = module_prefix_from_entry(&entry);
+        let build_cmd = effective_build_cmd(spec, None);
+        let build_outputs = effective_build_outputs(
+            id,
+            AdapterKind::Raw,
+            spec,
+            root,
+            data_dir,
+            build_cmd.is_some(),
+            &[],
+        )?;
 
         Ok(ResolvedPlugin {
             id: id.clone(),
@@ -73,7 +83,8 @@ impl PluginAdapter for RawLuaAdapter {
             release_asset: None,
             release_asset_hashes: std::collections::BTreeMap::new(),
             transitive_deps: std::collections::BTreeMap::new(),
-            build_cmd: effective_build_cmd(spec, None),
+            build_cmd,
+            build_outputs,
             required_bins: Vec::new(),
             deps: merge_deps(&spec.deps, &[]),
             optional: Vec::new(),

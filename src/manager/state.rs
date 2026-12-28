@@ -3261,6 +3261,8 @@ mod tests {
             adapter: Some("native".into()),
             installed: true,
             needs_build: false,
+            build_status: crate::build_state::BuildStatus::NotRequired,
+            missing_build_outputs: Vec::new(),
             build_cmd: None,
             blocks: Vec::new(),
             has_service: false,

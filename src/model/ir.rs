@@ -1,3 +1,4 @@
+use crate::build_state::ResolvedBuildOutput;
 use crate::model::plugin_manifest::{DependencySpec, ServiceKind};
 use crate::model::source::PluginId;
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,7 @@ pub struct ResolvedPlugin {
     pub release_asset_hashes: BTreeMap<String, String>,
     pub transitive_deps: BTreeMap<PluginId, DependencySpec>,
     pub build_cmd: Option<String>,
+    pub build_outputs: Vec<ResolvedBuildOutput>,
     pub required_bins: Vec<String>,
     pub deps: Vec<PluginId>,
     pub optional: Vec<PluginId>,

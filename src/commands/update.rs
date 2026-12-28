@@ -8,6 +8,7 @@ use super::transaction::{
     GenerationBackup,
 };
 use crate::adapter::AdapterRegistry;
+use crate::build_state::evaluate_build_readiness;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::{
@@ -299,7 +300,13 @@ pub(super) fn update(
                         resolved.checkout_dir = repo_dir.clone();
                         if let Some(entry) = &locked_entry {
                             resolved.commit = Some(entry.rev.clone());
-                            resolved.ready = entry.is_ready(&build_hash);
+                            let readiness = evaluate_build_readiness(
+                                &resolved,
+                                Some(entry),
+                                Some(&entry.rev),
+                                false,
+                            )?;
+                            resolved.ready = readiness.is_ready();
                             detail = format!(
                                 "rev {} tree {}",
                                 short_rev(&entry.rev),
@@ -326,7 +333,13 @@ pub(super) fn update(
                                 release_assets: resolved.release_asset_hashes.clone(),
                                 target: Some(spec.target()),
                             };
-                            resolved.ready = new_entry.is_ready(&build_hash);
+                            let readiness = evaluate_build_readiness(
+                                &resolved,
+                                Some(&new_entry),
+                                Some(&rev),
+                                false,
+                            )?;
+                            resolved.ready = readiness.is_ready();
                             lockfile.upsert(new_entry);
                             detail =
                                 format!("rev {} tree {}", short_rev(&rev), short_rev(&tree_hash));
@@ -357,7 +370,11 @@ pub(super) fn update(
                     let resolved_version = with_stage(sink, id.as_str(), "checkout", || {
                         let (target_ref, resolved_version) = match approved {
                             Some(target) => (target.rev.clone(), target.resolved_version.clone()),
-                            None => GitRunner::resolve_target(&repo_dir, &spec.target())?,
+                            None => {
+                                let (reference, version) =
+                                    GitRunner::resolve_target(&repo_dir, &spec.target())?;
+                                (GitRunner::rev_parse(&repo_dir, &reference)?, version)
+                            }
                         };
                         backup.checkout(&repo_dir, &target_ref)?;
                         Ok((
@@ -384,15 +401,6 @@ pub(super) fn update(
 
                         let built_rev = if build_hash.is_empty() {
                             new_rev.clone()
-                        } else if let Some(prev) = &old_entry {
-                            if prev.rev == new_rev
-                                && prev.build_cmd_hash == build_hash
-                                && prev.built_rev == new_rev
-                            {
-                                new_rev.clone()
-                            } else {
-                                String::new()
-                            }
                         } else {
                             String::new()
                         };
@@ -411,7 +419,13 @@ pub(super) fn update(
                             target: Some(spec.target()),
                         };
 
-                        let needs_build = new_entry.needs_build(&build_hash);
+                        let readiness = evaluate_build_readiness(
+                            &resolved,
+                            Some(&new_entry),
+                            Some(&new_rev),
+                            false,
+                        )?;
+                        let needs_build = readiness.needs_build();
                         resolved.ready = !needs_build;
                         let commits = GitRunner::commit_summary(&repo_dir, &old_rev, &new_rev);
                         let changed = old_rev != new_rev;
@@ -588,7 +602,13 @@ pub fn cmd_outdated_with_sink(
                     .flatten()
             });
 
-            if status != CheckoutStatus::Valid {
+            if status == CheckoutStatus::Invalid {
+                return Err(crate::git::GitError::InvalidCheckout {
+                    path: repo_dir,
+                    reason: "run rexipe doctor before checking updates".into(),
+                }.into());
+            }
+            if status == CheckoutStatus::Missing {
                 let entry = OutdatedEntry {
                     id: id.to_string(),
                     source: spec.source.canonical_string(),
@@ -602,12 +622,7 @@ pub fn cmd_outdated_with_sink(
                     transitive: *is_transitive,
                     commits: Vec::new(),
                 };
-                let detail = if status == CheckoutStatus::Missing {
-                    "checkout missing".to_string()
-                } else {
-                    "invalid checkout".to_string()
-                };
-                return Ok((entry, detail));
+                return Ok((entry, "checkout missing".into()));
             }
 
             let (target_ref, latest_version) =

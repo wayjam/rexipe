@@ -3,6 +3,7 @@ use super::paths::{
     read_optional, resolve_effective_plugin_root, RuntimePaths,
 };
 use crate::adapter::AdapterRegistry;
+use crate::build_state::{evaluate_build_readiness, manifest_ready_plugin_ids};
 use crate::config_edit::TargetDeclarationUndo;
 use crate::deps::sort_resolved_plugins;
 use crate::error::{RexipeError, RollbackOutcome, RollbackStatus, RolledBackError};
@@ -42,15 +43,9 @@ fn restore_file(path: &Path, text: Option<&str>) -> Result<(), RexipeError> {
 
 pub const PREVIOUS_GENERATION_SCHEMA_VERSION: u32 = 1;
 
-fn default_previous_schema() -> u32 {
-    PREVIOUS_GENERATION_SCHEMA_VERSION
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviousGenerationMeta {
-    #[serde(default = "default_previous_schema")]
     pub schema: u32,
-    #[serde(default)]
     pub target_edits: Vec<TargetDeclarationUndo>,
 }
 
@@ -69,6 +64,9 @@ impl PreviousGenerationMeta {
                 "unsupported rollback metadata schema version {}, expected {}",
                 meta.schema, PREVIOUS_GENERATION_SCHEMA_VERSION
             ));
+        }
+        if meta.target_edits.is_empty() {
+            return Err("rollback metadata is missing declaration edits".into());
         }
         Ok(meta)
     }
@@ -363,8 +361,8 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
         )));
     }
     let mut checkout_targets = Vec::new();
-    if let Some(lock) = lock {
-        for entry in lock.plugin {
+    if let Some(lock) = &lock {
+        for entry in &lock.plugin {
             if entry.source.is_local() {
                 continue;
             }
@@ -372,7 +370,7 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
             if GitRunner::rev_parse_head(&repo)? == entry.rev {
                 continue;
             }
-            checkout_targets.push((entry.id.to_string(), repo, entry.rev));
+            checkout_targets.push((entry.id.to_string(), repo, &entry.rev));
         }
     }
     GenerationBackup::run(|backup| {
@@ -383,11 +381,44 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
         }
         let mut checkouts_restored = Vec::new();
         for (id, repo, rev) in checkout_targets {
-            if GitRunner::rev_parse(&repo, &rev).is_err() {
+            if GitRunner::rev_parse(&repo, rev).is_err() {
                 GitRunner::fetch(&repo)?;
             }
-            backup.checkout(&repo, &rev)?;
+            backup.checkout(&repo, rev)?;
             checkouts_restored.push(id);
+        }
+        let ready_ids = manifest_ready_plugin_ids(&prev_manifest);
+        if !ready_ids.is_empty() {
+            let cfg = load_user_config(&paths.config_path)?;
+            let current_os = TargetOs::current();
+            let active_specs =
+                collect_active_specs(paths, &cfg, current_os, Discovery::BestEffort)?;
+            let registry = AdapterRegistry::default();
+            let config_dir = paths.config_dir();
+            for (id, (spec, _)) in &active_specs {
+                if !ready_ids.contains(id) || !spec.enabled || !spec.applies_to_os(current_os) {
+                    continue;
+                }
+                let (root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
+                let is_local = is_dev || spec.source.is_local();
+                if is_local || !root.is_dir() {
+                    continue;
+                }
+                let resolved =
+                    registry.resolve(id, spec, &root, &paths.plugin_data_dir(id), &config_dir)?;
+                let locked_entry = lock.as_ref().and_then(|l| l.find(id));
+                let head = GitRunner::rev_parse_head(&paths.store_dir().join(id.as_str())).ok();
+                let readiness =
+                    evaluate_build_readiness(&resolved, locked_entry, head.as_deref(), false)?;
+                if readiness.needs_build() {
+                    let detail = readiness
+                        .reason
+                        .unwrap_or_else(|| "local build receipt does not match restored commit".into());
+                    return Err(RexipeError::Drift(format!(
+                        "cannot roll back plugin '{id}' into ready state ({detail}); rollback cannot undo build side effects; run 'rexipe sync' and 'rexipe build {id} --yes'"
+                    )));
+                }
+            }
         }
         if restore_lock {
             backup.replace(paths.lockfile_path.clone(), prev_lock.as_deref(), None)?;
@@ -555,6 +586,7 @@ fn transitive_dep_to_user_spec(
         main: None,
         config: None,
         build: None,
+        build_outputs: None,
         deps: Vec::new(),
         opts: toml::Value::Table(toml::map::Map::new()),
     }

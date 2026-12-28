@@ -1,5 +1,6 @@
+use crate::build_state::validate_build_output_specs;
 use crate::model::source::{PluginId, PluginSource, VersionSpec};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -23,6 +24,9 @@ pub enum PluginManifestError {
 
     #[error("plugin name cannot be empty")]
     EmptyName,
+
+    #[error("invalid build output declaration: {0}")]
+    InvalidBuildOutput(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -51,9 +55,88 @@ pub struct OptionalSection {
     pub plugins: Vec<PluginId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildOutputKind {
+    #[default]
+    File,
+    Dir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BuildOutputSpec {
+    pub path: String,
+    #[serde(default)]
+    pub kind: BuildOutputKind,
+}
+
+impl BuildOutputSpec {
+    pub fn file(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            kind: BuildOutputKind::File,
+        }
+    }
+
+    pub fn dir(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            kind: BuildOutputKind::Dir,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BuildOutputSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TableSpec {
+            path: String,
+            #[serde(default)]
+            kind: Option<BuildOutputKind>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawSpec {
+            Path(String),
+            Table(TableSpec),
+        }
+
+        match RawSpec::deserialize(deserializer)? {
+            RawSpec::Path(path) => {
+                let kind = if path.trim().ends_with('/') {
+                    BuildOutputKind::Dir
+                } else {
+                    BuildOutputKind::File
+                };
+                Ok(Self { path, kind })
+            }
+            RawSpec::Table(table) => {
+                let kind = table.kind.unwrap_or_else(|| {
+                    if table.path.trim().ends_with('/') {
+                        BuildOutputKind::Dir
+                    } else {
+                        BuildOutputKind::File
+                    }
+                });
+                Ok(Self {
+                    path: table.path,
+                    kind,
+                })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BuildSection {
     pub cmd: Option<String>,
+    #[serde(default)]
+    pub outputs: Vec<BuildOutputSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +250,8 @@ impl NativePluginManifest {
         if manifest.name.trim().is_empty() {
             return Err(PluginManifestError::EmptyName);
         }
+        validate_build_output_specs(&manifest.build.outputs, "build.outputs")
+            .map_err(PluginManifestError::InvalidBuildOutput)?;
         Ok(manifest)
     }
 }

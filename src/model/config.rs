@@ -1,4 +1,6 @@
+use crate::build_state::validate_build_output_specs;
 use crate::model::ir::AdapterKind;
+use crate::model::plugin_manifest::BuildOutputSpec;
 use crate::model::source::{
     expand_tilde, validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
 };
@@ -121,6 +123,8 @@ pub struct UserPluginSpec {
     #[serde(default)]
     pub build: Option<String>,
     #[serde(default)]
+    pub build_outputs: Option<Vec<BuildOutputSpec>>,
+    #[serde(default)]
     pub deps: Vec<PluginId>,
     #[serde(default = "default_opts")]
     pub opts: toml::Value,
@@ -143,6 +147,9 @@ impl UserPluginSpec {
         }
         if let Some(branch) = &self.branch {
             validate_branch_name(branch).map_err(|err| err.to_string())?;
+        }
+        if let Some(outputs) = &self.build_outputs {
+            validate_build_output_specs(outputs, "build_outputs")?;
         }
         Ok(())
     }
