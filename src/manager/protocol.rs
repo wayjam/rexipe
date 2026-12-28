@@ -285,6 +285,7 @@ pub fn run_stdio(paths: &RuntimePaths) -> io::Result<()> {
             for effect in effects.drain(..) {
                 match effect {
                     Effect::StartQuery(id, req) => dispatcher.start_query(id, req),
+                    Effect::ReadRuntime(id) => dispatcher.read_runtime(id),
                     Effect::StartWrite(id, req) => dispatcher.start_write(id, req),
                     Effect::CancelQuery(id) => dispatcher.cancel_query(id),
                     Effect::PersistState(p) => pending = Some(p),

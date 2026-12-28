@@ -5,6 +5,7 @@ use crate::commands::{
 use crate::manager::inspection::{
     current_unix_timestamp, RuntimeObservability, UpdateCheckRecord, UpdateCheckState,
 };
+use crate::manager::runtime::{LoadState, RuntimeInfo, ServerMeta, Snapshot};
 use crate::manager::view::{
     display_width, pad_cells, parse_ansi_spans, truncate_cells, wrap_spans, wrap_text, EmptyState,
     KeyHint, KvItem, LogLine, Node, SplitFocus, StyledSpan, TableRow, Tone,
@@ -350,6 +351,7 @@ impl JobFailure {
 
 #[derive(Debug)]
 pub enum JobEvent {
+    Runtime(JobId, Snapshot),
     Progress {
         job_id: JobId,
         event: ProgressEvent,
@@ -362,6 +364,7 @@ pub enum JobEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    ReadRuntime(JobId),
     StartQuery(JobId, JobRequest),
     StartWrite(JobId, JobRequest),
     CancelQuery(JobId),
@@ -577,6 +580,8 @@ pub struct ManagerState {
     pub config_readonly: bool,
     pub lockfile_readonly: bool,
     pub plugins: Vec<PluginListItem>,
+    runtime: Snapshot,
+    runtime_job: Option<JobId>,
     pub outdated: BTreeMap<String, OutdatedEntry>,
     pub update_check: UpdateCheckState,
     pub observability: BTreeMap<String, RuntimeObservability>,
@@ -604,6 +609,8 @@ impl ManagerState {
             config_readonly,
             lockfile_readonly,
             plugins: Vec::new(),
+            runtime: Snapshot::Unknown,
+            runtime_job: None,
             outdated: BTreeMap::new(),
             update_check: UpdateCheckState::Never,
             observability: BTreeMap::new(),
@@ -739,6 +746,12 @@ impl ManagerState {
 
     fn start_query(&mut self, req: JobRequest) -> Vec<Effect> {
         let mut effects = Vec::new();
+        if req == JobRequest::List {
+            self.runtime = Snapshot::Unknown;
+            if let Some(id) = self.runtime_job.take() {
+                effects.push(Effect::CancelQuery(id));
+            }
+        }
         if let Some(prev) = self.query_job.take() {
             effects.push(Effect::CancelQuery(prev.id));
         }
@@ -1640,6 +1653,15 @@ impl ManagerState {
 
     pub fn on_job_event(&mut self, event: JobEvent) -> Vec<Effect> {
         match event {
+            JobEvent::Runtime(id, snapshot) => {
+                if self.runtime_job == Some(id) {
+                    self.runtime_job = None;
+                    self.runtime = snapshot;
+                    self.dirty |= matches!(self.mode, ViewMode::List | ViewMode::Details { .. })
+                        || matches!(&self.mode, ViewMode::Prompt(p) if p.kind == PromptKind::Search);
+                }
+                Vec::new()
+            }
             JobEvent::Progress { job_id, event } => {
                 let is_query = self.query_job.as_ref().is_some_and(|j| j.id == job_id);
                 let is_write = self.write_job.as_ref().is_some_and(|j| j.id == job_id);
@@ -1735,7 +1757,13 @@ impl ManagerState {
                             self.status_tone = Tone::Ok;
                         }
                     }
-                    vec![Effect::PersistState(self.persisted_state())]
+                    let mut effects = vec![Effect::PersistState(self.persisted_state())];
+                    if !self.plugins.is_empty() {
+                        let id = self.alloc_job_id();
+                        self.runtime_job = Some(id);
+                        effects.push(Effect::ReadRuntime(id));
+                    }
+                    effects
                 }
                 JobOutcome::Outdated(entries) => {
                     let checked_count = entries.len();
@@ -2185,14 +2213,27 @@ impl ManagerState {
             .saturating_sub(height / 2)
             .min(visible.len().saturating_sub(height));
         let show_daemon = width >= 43 && self.plugins.iter().any(|p| p.daemon.is_some());
-        let show_version = width >= if show_daemon { 56 } else { 43 };
-        let status_width = if width >= 36 { 17 } else { 9 };
+        let show_runtime = width >= if show_daemon { 49 } else { 37 };
+        let show_version = width >= if show_daemon { 68 } else { 56 };
+        let status_width = if width < 36 {
+            9
+        } else if show_runtime && !show_version {
+            13
+        } else {
+            17
+        };
         let name_width = width.saturating_sub(
-            7 + status_width + usize::from(show_daemon) * 12 + usize::from(show_version) * 11,
+            7 + status_width
+                + usize::from(show_daemon) * 12
+                + usize::from(show_version) * 11
+                + usize::from(show_runtime) * 15,
         );
         let mut columns = vec![("PLUGIN", name_width), ("STATUS", status_width)];
         if show_daemon {
             columns.push(("DAEMON", 11));
+        }
+        if show_runtime {
+            columns.push(("RUNTIME", 14));
         }
         if show_version {
             columns.push(("VERSION", 10));
@@ -2223,6 +2264,10 @@ impl ManagerState {
                             .as_ref()
                             .map_or(("-", Tone::Muted), |d| daemon_badge(d.state)),
                     );
+                }
+                if show_runtime {
+                    let (label, tone, _) = self.runtime_status(p);
+                    cells.push((label, tone));
                 }
                 if show_version {
                     cells.push((version, Tone::Muted));
@@ -2321,6 +2366,44 @@ impl ManagerState {
         }
     }
 
+    fn runtime_status(&self, item: &PluginListItem) -> (&'static str, Tone, Option<&RuntimeInfo>) {
+        if self.runtime_job.is_some() {
+            return ("Checking…", Tone::Muted, None);
+        }
+        let plugins = match &self.runtime {
+            Snapshot::Unknown => return ("Unknown", Tone::Muted, None),
+            Snapshot::PendingReload { .. } => return ("Pending reload", Tone::Warn, None),
+            Snapshot::Current { plugins, .. } => plugins,
+        };
+        let Some(info) = plugins.get(&item.id) else {
+            if item.needs_build {
+                return ("Needs build", Tone::Warn, None);
+            }
+            if !item.enabled {
+                return ("Disabled", Tone::Muted, None);
+            }
+            return ("Not loaded", Tone::Muted, None);
+        };
+        let (label, tone) = match info.state {
+            LoadState::Registered => ("Pending", Tone::Muted),
+            LoadState::Loading => ("Loading", Tone::Accent),
+            LoadState::Loaded => ("Loaded", Tone::Ok),
+            LoadState::Failed => ("Failed", Tone::Danger),
+            LoadState::Blocked => ("Blocked", Tone::Warn),
+            LoadState::Disabled => ("Disabled", Tone::Muted),
+            LoadState::PendingBuild => ("Needs build", Tone::Warn),
+            LoadState::Unknown => ("Unknown", Tone::Muted),
+        };
+        (label, tone, Some(info))
+    }
+
+    fn runtime_server(&self) -> Option<&ServerMeta> {
+        match &self.runtime {
+            Snapshot::Unknown => None,
+            Snapshot::PendingReload { server } | Snapshot::Current { server, .. } => Some(server),
+        }
+    }
+
     fn render_details(&self, scroll: usize, width: u16) -> Node {
         let Some(item) = self.selected_plugin() else {
             return self.kv_view(
@@ -2333,6 +2416,7 @@ impl ManagerState {
         };
 
         let (status_text, status_tone) = self.plugin_status_badge(item);
+        let (runtime, runtime_tone, info) = self.runtime_status(item);
         let mut items = vec![
             KvItem {
                 key: "Status".into(),
@@ -2354,6 +2438,11 @@ impl ManagerState {
                 },
             },
             KvItem {
+                key: "Runtime".into(),
+                value: runtime.into(),
+                tone: runtime_tone,
+            },
+            KvItem {
                 key: "Daemon".into(),
                 value: item.daemon.as_ref().map_or_else(
                     || "not declared".into(),
@@ -2373,6 +2462,42 @@ impl ManagerState {
                     .as_ref()
                     .map_or(Tone::Muted, |d| daemon_badge(d.state).1),
             },
+        ];
+        if let Some(info) = info {
+            if let Some(error) = &info.error {
+                items.push(KvItem {
+                    key: "Error".into(),
+                    value: error.clone(),
+                    tone: Tone::Danger,
+                });
+            }
+            for conflict in &info.binding_conflicts {
+                let owner = conflict
+                    .owner
+                    .as_deref()
+                    .or(conflict.source.as_deref())
+                    .unwrap_or("config");
+                let mut value = format!("{} already bound by {owner}", conflict.key);
+                if let Some(action) = &conflict.action {
+                    value.push_str(&format!(" ({action})"));
+                }
+                items.push(KvItem {
+                    key: "Conflict".into(),
+                    value,
+                    tone: Tone::Warn,
+                });
+            }
+        }
+        if let Some(server) = self.runtime_server() {
+            if let Some(gen) = server.config_generation {
+                items.push(KvItem {
+                    key: "Rex config".into(),
+                    value: format!("generation {gen}"),
+                    tone: Tone::Muted,
+                });
+            }
+        }
+        items.extend([
             KvItem {
                 key: "Source".into(),
                 value: item.source.clone(),
@@ -2383,7 +2508,7 @@ impl ManagerState {
                 value: item.plugin_dir.display().to_string(),
                 tone: Tone::Muted,
             },
-        ];
+        ]);
         if let Some(branch) = &item.branch {
             items.push(KvItem {
                 key: "Target".into(),
@@ -2438,6 +2563,14 @@ impl ManagerState {
             });
         }
         if let Some(obs) = self.observability.get(&item.id) {
+            items.extend(obs.detail_items());
+        } else if let Some(info) = info {
+            let obs = RuntimeObservability {
+                load_phase: info.load_phase.clone(),
+                load_ms: info.load_ms,
+                timing_source: info.timing_source,
+                actions: info.actions.clone(),
+            };
             items.extend(obs.detail_items());
         }
 
