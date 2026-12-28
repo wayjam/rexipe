@@ -483,6 +483,51 @@ function M.load(manifest_path, load_opts)
   end
 
   local meta = manifest.runtime
+  if meta and manifest.generation and rex and type(rex.action) == "function" then
+    rex.action{
+      name = "rexipe_runtime",
+      title = "Plugins: Runtime Report",
+      description = "Read the current loader report with rex do rexipe_runtime --json",
+      category = "Plugins",
+      run = function()
+        if package.loaded.rexipe ~= api then return nil end
+        local plugins = {}
+        for id in pairs(runtime.records) do
+          local info = api.info(id)
+          if #info.binding_conflicts == 0 then info.binding_conflicts = nil end
+          plugins[id] = info
+        end
+        local status_ok, status = pcall(function()
+          return type(rex.call) == "function" and rex.call("server.status", {}) or nil
+        end)
+        local server_status = status_ok and type(status) == "table" and status or nil
+        local config = server_status and type(server_status.config) == "table" and server_status.config or nil
+        local primary_endpoint
+        if server_status and type(server_status.listeners) == "table" then
+          for _, listener in ipairs(server_status.listeners) do
+            if type(listener) == "table" and listener.primary and type(listener.endpoint) == "string" then
+              primary_endpoint = listener.endpoint
+              break
+            end
+          end
+          if not primary_endpoint and type(server_status.listeners[1]) == "table" then
+            primary_endpoint = server_status.listeners[1].endpoint
+          end
+        end
+        return {
+          generation = manifest.generation,
+          plugins = plugins,
+          config_path = meta.config_path,
+          lockfile_path = meta.lockfile_path,
+          data_dir = meta.data_dir,
+          rex_endpoint = primary_endpoint or os.getenv("REX_SERVER"),
+          rex_instance_id = server_status and server_status.instance_id or nil,
+          rex_config_generation = config and config.generation or nil,
+          rex_config_hash = config and config.hash or nil,
+        }
+      end,
+    }
+  end
   if meta and meta.lua_blocks and rex and rex.plugin then
     local ok, err = pcall(declare_module, "com.rexipe", meta.data_dir .. "/rexipe_manager.lua", {
       rexipe_bin = meta.rexipe_bin, rex_bin = meta.rex_bin, config_path = meta.config_path,

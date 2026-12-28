@@ -1,4 +1,5 @@
 use rexipe::commands::{BuildPlan, BuildPlanItem, OutdatedEntry, PluginListItem};
+use rexipe::manager::runtime::{BindingConflict, LoadState, RuntimeInfo, ServerMeta, Snapshot};
 use rexipe::manager::state::{
     Effect, FilterKind, JobEvent, JobFailure, JobOutcome, JobRequest, ManagerState, PersistedState,
     Viewport,
@@ -407,9 +408,28 @@ fn readonly_sync_and_daemon_columns_keep_distinct_meanings() {
     let Node::Table { headers, rows, .. } = *left else {
         panic!("missing table")
     };
-    assert!(headers.contains("DAEMON"));
+    assert!(headers.contains("DAEMON") && headers.contains("RUNTIME"));
     assert_eq!(rows[0].cells[1].text.trim(), "installed");
     assert_eq!(rows[0].cells[2].text.trim(), "running");
+    assert_eq!(rows[0].cells[3].text.trim(), "Checking…");
+    let Effect::ReadRuntime(rt_id) = state
+        .on_job_event(JobEvent::Runtime(2, Snapshot::Unknown))
+        .pop()
+        .unwrap_or(Effect::ReadRuntime(2))
+    else {
+        panic!("unexpected effect")
+    };
+    let _ = rt_id;
+    let Node::Page { body, .. } = state.render_view() else {
+        panic!("missing page")
+    };
+    let Node::Split { left, .. } = *body else {
+        panic!("missing wide layout")
+    };
+    let Node::Table { rows, .. } = *left else {
+        panic!("missing table")
+    };
+    assert_eq!(rows[0].cells[3].text.trim(), "Unknown");
     let Node::KvList { lines, .. } = *right else {
         panic!("missing details")
     };
@@ -444,6 +464,113 @@ fn unicode_width_and_persisted_state_roundtrip() {
     assert_eq!(state.filter, FilterKind::Pinned);
     assert_eq!(state.query, "beta");
     assert_eq!(state.selected_id.as_deref(), Some("beta"));
+
+    // Async runtime arrives independently and separates checkout, runtime, and daemon states.
+    let mut rt_state = ManagerState::new(false, false);
+    let init = rt_state.init(
+        Viewport {
+            width: 120,
+            height: 24,
+        },
+        None,
+    );
+    let Effect::StartQuery(list_id, JobRequest::List) = init[0] else {
+        panic!("expected initial List query")
+    };
+    let after_list = rt_state.on_job_event(JobEvent::Finished {
+        job_id: list_id,
+        result: Ok(JobOutcome::List(vec![
+            sample_plugin("alpha", false, true, false),
+            sample_plugin("beta", true, true, false),
+        ])),
+    });
+    let runtime_id = match after_list.as_slice() {
+        [Effect::PersistState(_), Effect::ReadRuntime(id)] => *id,
+        other => panic!("expected runtime query after list, got {other:?}"),
+    };
+    assert!(rt_state.query_job.is_none());
+    let detail_lines = |state: &ManagerState| -> Vec<String> {
+        let Node::Page { body, .. } = state.render_view() else {
+            panic!("missing page")
+        };
+        let Node::Split { right, .. } = *body else {
+            panic!("missing split")
+        };
+        let Node::KvList { lines, .. } = *right else {
+            panic!("missing details")
+        };
+        lines
+            .into_iter()
+            .map(|line| line.spans.into_iter().map(|s| s.text).collect())
+            .collect()
+    };
+    assert!(detail_lines(&rt_state)
+        .iter()
+        .any(|l| l.contains("Runtime") && l.contains("Checking…")));
+
+    rt_state.on_job_event(JobEvent::Runtime(
+        runtime_id,
+        Snapshot::Current {
+            plugins: std::collections::BTreeMap::from([(
+                "alpha".into(),
+                RuntimeInfo {
+                    state: LoadState::Failed,
+                    error: Some("setup boom".into()),
+                    binding_conflicts: vec![BindingConflict {
+                        key: "ctrl+alt+g".into(),
+                        existing_key: Some("ctrl+alt+g".into()),
+                        mode: None,
+                        owner: Some("other".into()),
+                        source: None,
+                        action: Some("pane.balance".into()),
+                    }],
+                },
+            )]),
+            server: ServerMeta {
+                endpoint: Some("unix:///tmp/test.sock".into()),
+                instance_id: Some("inst-1".into()),
+                config_generation: Some(2),
+                config_hash: Some("hash-1".into()),
+            },
+        },
+    ));
+    let lines = detail_lines(&rt_state);
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Status") && l.contains("installed")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Runtime") && l.contains("Failed")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Error") && l.contains("setup boom")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Conflict") && l.contains("ctrl+alt+g") && l.contains("other")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Rex config") && l.contains("generation 2")));
+
+    rt_state.handle_key("j", None);
+    assert!(detail_lines(&rt_state)
+        .iter()
+        .any(|l| l.contains("Runtime") && l.contains("Needs build")));
+
+    // Stale runtime completions after refresh are ignored.
+    let refresh = rt_state.handle_key("r", None);
+    assert!(matches!(
+        refresh.as_slice(),
+        [Effect::StartQuery(_, JobRequest::List)]
+    ));
+    rt_state.on_job_event(JobEvent::Runtime(
+        runtime_id,
+        Snapshot::PendingReload {
+            server: ServerMeta::default(),
+        },
+    ));
+    assert!(detail_lines(&rt_state)
+        .iter()
+        .any(|l| l.contains("Runtime") && l.contains("Unknown")));
 
     // Verify OutdatedEntry integration
     state.outdated.insert(

@@ -212,9 +212,9 @@ pub(super) fn commit_generation_and_reload(
         ui_actions: cfg.settings.ui_actions,
         strict: cfg.settings.strict,
     };
-    let manifest_lua = render_generation(&sorted, Some(&meta), skipped_ids);
     let previous_lock = paths.previous_lockfile_path();
-    if let Some(text) = new_lock_text {
+    let current_lock;
+    let lock = if let Some(text) = new_lock_text {
         if is_config_readonly(&paths.lockfile_path) {
             return Err(RexipeError::Config(format!(
                 "{} is read-only or a symlink",
@@ -222,10 +222,13 @@ pub(super) fn commit_generation_and_reload(
             )));
         }
         backup.replace(paths.lockfile_path.clone(), Some(text), Some(previous_lock))?;
+        text
     } else {
-        let current_lock = read_optional(&paths.lockfile_path)?;
+        current_lock = read_optional(&paths.lockfile_path)?;
         backup.replace(previous_lock, current_lock.as_deref(), None)?;
-    }
+        current_lock.as_deref().unwrap_or_default()
+    };
+    let manifest_lua = render_generation(&sorted, Some(&meta), skipped_ids, Some((cfg, lock)));
     backup.replace(
         paths.manifest_path(),
         Some(&manifest_lua),
