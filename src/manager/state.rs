@@ -2648,6 +2648,30 @@ impl ManagerState {
                     Tone::Danger
                 },
             },
+        ];
+        if let Some(source) = &report.install_source {
+            let label = match source.as_str() {
+                "nix" => "Nix (nixpkgs / flake)",
+                "cargo" => "Cargo (~/.cargo/bin)",
+                "release_installer" => "Release installer (~/.local/bin)",
+                "homebrew" => "Homebrew",
+                "source_checkout" => "Source checkout (target)",
+                _ => source.as_str(),
+            };
+            items.push(KvItem {
+                key: "Install source".into(),
+                value: label.to_string(),
+                tone: Tone::Default,
+            });
+        }
+        if let Some(exe) = &report.exe_path {
+            items.push(KvItem {
+                key: "CLI binary".into(),
+                value: exe.display().to_string(),
+                tone: Tone::Muted,
+            });
+        }
+        items.extend([
             KvItem {
                 key: "Lockfile".into(),
                 value: if report.lockfile_exists {
@@ -2689,7 +2713,7 @@ impl ManagerState {
                     Tone::Danger
                 },
             },
-        ];
+        ]);
         let mut extra_lines = Vec::new();
         if report.issues.is_empty() && report.missing_bins.is_empty() {
             items.push(KvItem {

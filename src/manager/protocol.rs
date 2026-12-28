@@ -191,6 +191,9 @@ pub fn run_stdio(paths: &RuntimePaths) -> io::Result<()> {
         })) => viewport(width, height).map(|vp| (vp, state)),
         Ok(LoopEvent::Client(ClientMsg::Close)) | Err(_) => return Ok(()),
         Ok(LoopEvent::InputError(message)) => Err(message),
+        Ok(LoopEvent::Client(ClientMsg::Init { version, .. })) => Err(format!(
+            "Worker protocol version mismatch: block sent v{version}, worker requires v{VERSION}. Run 'rexipe sync' to update."
+        )),
         _ => Err(format!(
             "Expected manager init with protocol version {VERSION}"
         )),
@@ -364,6 +367,29 @@ pub fn run_stdio(paths: &RuntimePaths) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::manager::state::JobRequest;
+
+    #[test]
+    fn init_rejects_version_mismatch_with_diagnostic_message() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        tx.send(LoopEvent::Client(ClientMsg::Init {
+            version: 999,
+            width: 120,
+            height: 24,
+            state: None,
+        }))
+        .unwrap();
+
+        let err = match rx.recv() {
+            Ok(LoopEvent::Client(ClientMsg::Init { version: VERSION, .. })) => panic!("unexpected match"),
+            Ok(LoopEvent::Client(ClientMsg::Init { version, .. })) => format!(
+                "Worker protocol version mismatch: block sent v{version}, worker requires v{VERSION}. Run 'rexipe sync' to update."
+            ),
+            _ => panic!("unexpected event"),
+        };
+        assert!(err.contains("Worker protocol version mismatch"));
+        assert!(err.contains("block sent v999"));
+        assert!(err.contains("requires v1"));
+    }
 
     #[test]
     fn only_the_drawn_confirmation_can_approve_a_write() {

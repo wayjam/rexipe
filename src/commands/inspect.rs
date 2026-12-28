@@ -127,6 +127,51 @@ pub struct DoctorReport {
     pub rex_api_revision: Option<u32>,
     pub missing_bins: Vec<String>,
     pub issues: Vec<String>,
+    #[serde(default)]
+    pub install_source: Option<String>,
+    #[serde(default)]
+    pub exe_path: Option<PathBuf>,
+}
+
+fn parse_manifest_rexipe_bin(manifest_path: &std::path::Path) -> Option<PathBuf> {
+    let content = fs::read_to_string(manifest_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("rexipe_bin = ") {
+            let unquoted = rest.trim_matches(|c| c == ',' || c == '"' || c == '\'');
+            if !unquoted.is_empty() {
+                return Some(PathBuf::from(unquoted));
+            }
+        }
+    }
+    None
+}
+
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+pub fn detect_install_source(exe: &std::path::Path) -> String {
+    let s = exe.to_string_lossy();
+    if s.contains("/nix/store/") || s.contains("/nix/var/nix/profiles/") {
+        "nix".to_string()
+    } else if s.contains("/.cargo/bin/") {
+        "cargo".to_string()
+    } else if s.contains("/.local/bin/") {
+        "release_installer".to_string()
+    } else if s.contains("/homebrew/") || s.contains("/Cellar/rexipe") {
+        "homebrew".to_string()
+    } else if s.contains("/target/debug/") || s.contains("/target/release/") {
+        "source_checkout".to_string()
+    } else {
+        "custom".to_string()
+    }
 }
 
 pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
@@ -140,6 +185,25 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
     } else {
         None
     };
+    let current_exe = std::env::current_exe().ok();
+    let install_source = current_exe.as_deref().map(detect_install_source);
+
+    if let Some(manifest_bin) = parse_manifest_rexipe_bin(&paths.manifest_path()) {
+        if !manifest_bin.is_file() {
+            issues.push(format!(
+                "manager worker binary missing at {}; run 'rexipe sync'",
+                manifest_bin.display()
+            ));
+        } else if let Some(cur) = &current_exe {
+            if !same_file(&manifest_bin, cur) {
+                issues.push(format!(
+                    "manager worker binary mismatch: manifest has {}, current CLI is {}; run 'rexipe sync'",
+                    manifest_bin.display(),
+                    cur.display()
+                ));
+            }
+        }
+    }
 
     if !config_exists {
         issues.push(format!("missing config: {}", paths.config_path.display()));
@@ -274,6 +338,8 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
         rex_api_revision,
         missing_bins: missing_bins.into_iter().collect(),
         issues,
+        install_source,
+        exe_path: current_exe,
     })
 }
 

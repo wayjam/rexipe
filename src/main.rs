@@ -527,6 +527,9 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
                     report.rex_available,
                     report.issues.len()
                 );
+                if let Some(source) = &report.install_source {
+                    println!("install_source={source}");
+                }
                 for issue in &report.issues {
                     eprintln!("  issue: {issue}");
                 }

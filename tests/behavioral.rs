@@ -2591,3 +2591,59 @@ fn outdated_fetches_each_checkout_at_most_once_and_preserves_head() {
         "outdated must not move beta HEAD"
     );
 }
+
+#[test]
+fn install_source_detection_and_doctor_worker_binary_diagnostic() {
+    use rexipe::commands::detect_install_source;
+
+    assert_eq!(
+        detect_install_source(Path::new("/nix/store/abc-rexipe-0.1.0/bin/rexipe")),
+        "nix"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/home/user/.cargo/bin/rexipe")),
+        "cargo"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/home/user/.local/bin/rexipe")),
+        "release_installer"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/opt/homebrew/bin/rexipe")),
+        "homebrew"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/code/target/debug/rexipe")),
+        "source_checkout"
+    );
+    assert_eq!(
+        detect_install_source(Path::new("/usr/bin/rexipe")),
+        "custom"
+    );
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::write(&paths.config_path, "schema = 1\n").unwrap();
+
+    // With no manifest yet, doctor passes without worker binary issue
+    let doc1 = cmd_doctor(&paths).unwrap();
+    assert!(!doc1.issues.iter().any(|i| i.contains("manager worker")));
+
+    // When manifest points to a missing worker binary, doctor flags it specifically
+    fs::write(
+        paths.manifest_path(),
+        "return {\n  runtime = {\n    rexipe_bin = \"/no-such-path/rexipe\",\n  },\n  plugins = {},\n}\n",
+    )
+    .unwrap();
+    let doc2 = cmd_doctor(&paths).unwrap();
+    assert!(
+        doc2.issues.iter().any(|i| i.contains("manager worker binary missing at /no-such-path/rexipe")),
+        "{:?}",
+        doc2.issues
+    );
+}
