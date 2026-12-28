@@ -96,6 +96,10 @@ impl RuntimePaths {
     pub fn previous_lockfile_path(&self) -> PathBuf {
         self.previous_dir().join("plugins.lock")
     }
+
+    pub fn previous_rollback_path(&self) -> PathBuf {
+        self.previous_dir().join("rollback.toml")
+    }
 }
 
 fn default_config_path() -> PathBuf {

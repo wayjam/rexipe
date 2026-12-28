@@ -4,7 +4,7 @@ use super::paths::{
 };
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
 use super::update::{update, UpdateReport};
-use crate::config_edit::set_plugin_target_in_toml;
+use crate::config_edit::{set_and_verify_plugin_target, TargetDeclarationUndo};
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::GitRunner;
@@ -170,7 +170,7 @@ pub fn preview_version(
 fn revalidate(
     paths: &RuntimePaths,
     plan: &VersionPlan,
-) -> Result<(PluginId, VersionTarget), RexipeError> {
+) -> Result<TargetDeclarationUndo, RexipeError> {
     let plugin = PluginId::new(plan.id.as_str())?;
     let new_target: VersionTarget = plan
         .new_target
@@ -178,6 +178,7 @@ fn revalidate(
         .map_err(|err: crate::model::source::SourceError| RexipeError::Config(err.to_string()))?;
     let cfg = load_user_config(&paths.config_path)?;
     let spec = eligible_spec(paths, &cfg, &plugin)?;
+    let old_target = spec.target();
     let declaration = find_plugin_declaration_file(&paths.config_path, &plugin)?;
     if declaration != plan.declaration {
         return Err(RexipeError::Drift(
@@ -243,7 +244,13 @@ fn revalidate(
             "plugin checkout changed; review again".to_string(),
         ));
     }
-    Ok((plugin, new_target))
+    Ok(TargetDeclarationUndo {
+        id: plugin,
+        declaration,
+        source: spec.source.clone(),
+        before: old_target,
+        expected_after: new_target,
+    })
 }
 
 pub fn apply_version(
@@ -253,24 +260,19 @@ pub fn apply_version(
     sink: &mut dyn ProgressSink,
 ) -> Result<UpdateReport, RexipeError> {
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    let (plugin, new_target) = revalidate(paths, plan)?;
-    let raw = fs::read_to_string(&plan.declaration).map_err(|source| RexipeError::Io {
-        path: plan.declaration.clone(),
+    let undo = revalidate(paths, plan)?;
+    let raw = fs::read_to_string(&undo.declaration).map_err(|source| RexipeError::Io {
+        path: undo.declaration.clone(),
         source,
     })?;
-    let updated = set_plugin_target_in_toml(&raw, &plugin, &new_target)?;
-    let parsed = UserConfig::parse_toml(&updated).map_err(RexipeError::Config)?;
-    let parsed_spec = parsed.plugins.get(&plugin).ok_or_else(|| {
-        RexipeError::Config(format!("plugin '{plugin}' missing after declaration edit"))
-    })?;
-    if parsed_spec.target() != new_target {
-        return Err(RexipeError::Config(format!(
-            "failed to set target for plugin '{plugin}'"
-        )));
-    }
+    let is_fragment = undo.declaration != paths.config_path;
+    let updated = set_and_verify_plugin_target(&raw, &undo.id, &undo.expected_after, is_fragment)?;
 
     GenerationBackup::run(|backup| {
-        backup.replace(plan.declaration.clone(), Some(&updated), None)?;
+        backup.replace(undo.declaration.clone(), Some(&updated), None)?;
+        if undo.before != undo.expected_after {
+            backup.record_target_edit(undo);
+        }
         update(
             paths,
             Some(plan.id.as_str()),

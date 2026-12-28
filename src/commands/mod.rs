@@ -25,7 +25,7 @@ pub use service::{
     ServiceStatusItem, ServiceToggleReport,
 };
 pub use sync::{cmd_sync, cmd_sync_with_options, cmd_sync_with_sink, SyncPlanItem, SyncReport};
-pub use transaction::{cmd_rollback, RollbackReport};
+pub use transaction::{cmd_rollback, PreviousGenerationMeta, RollbackReport};
 pub use update::{
     cmd_outdated, cmd_outdated_with_sink, cmd_update, cmd_update_with_sink, OutdatedEntry,
     UpdateEntry, UpdateReport,

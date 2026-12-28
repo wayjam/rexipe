@@ -2,6 +2,7 @@ use crate::error::RexipeError;
 use crate::model::source::{
     validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
 };
+use std::path::{Path, PathBuf};
 use toml_edit::{value, DocumentMut, Item, Table};
 
 pub fn add_plugin_to_toml(
@@ -145,6 +146,85 @@ pub fn set_plugin_target_in_toml(
         _ => {}
     }
     Ok(doc.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TargetDeclarationUndo {
+    pub id: PluginId,
+    pub declaration: PathBuf,
+    pub source: PluginSource,
+    pub before: VersionTarget,
+    pub expected_after: VersionTarget,
+}
+
+impl TargetDeclarationUndo {
+    pub fn validate_and_render(
+        &self,
+        raw: &str,
+        actual_declaration: &Path,
+        is_fragment: bool,
+    ) -> Result<String, RexipeError> {
+        if actual_declaration != self.declaration {
+            return Err(RexipeError::Drift(format!(
+                "cannot restore target for plugin '{}': declaration moved from {} to {}",
+                self.id,
+                self.declaration.display(),
+                actual_declaration.display()
+            )));
+        }
+        let spec = parse_declaration_spec(raw, &self.id, is_fragment)?;
+        if spec.source != self.source {
+            return Err(RexipeError::Drift(format!(
+                "cannot restore target for plugin '{}': source changed from '{}' to '{}'",
+                self.id, self.source, spec.source
+            )));
+        }
+        let current = spec.target();
+        if current != self.expected_after {
+            return Err(RexipeError::Drift(format!(
+                "cannot restore target for plugin '{}': declaration target was edited from '{}' to '{}'",
+                self.id, self.expected_after, current
+            )));
+        }
+        set_and_verify_plugin_target(raw, &self.id, &self.before, is_fragment)
+    }
+}
+
+pub fn set_and_verify_plugin_target(
+    raw: &str,
+    id: &PluginId,
+    target: &VersionTarget,
+    is_fragment: bool,
+) -> Result<String, RexipeError> {
+    let updated = set_plugin_target_in_toml(raw, id, target)?;
+    let parsed = parse_declaration_spec(&updated, id, is_fragment)?;
+    if parsed.target() != *target {
+        return Err(RexipeError::Config(format!(
+            "failed to set target for plugin '{id}'"
+        )));
+    }
+    Ok(updated)
+}
+
+fn parse_declaration_spec(
+    raw: &str,
+    id: &PluginId,
+    is_fragment: bool,
+) -> Result<crate::model::config::UserPluginSpec, RexipeError> {
+    let mut plugins = if is_fragment {
+        crate::model::config::PluginFragment::parse_toml(raw)
+            .map_err(RexipeError::Config)?
+            .plugins
+    } else {
+        crate::model::config::UserConfig::parse_toml(raw)
+            .map_err(RexipeError::Config)?
+            .plugins
+    };
+    plugins.remove(id).ok_or_else(|| {
+        RexipeError::Drift(format!(
+            "cannot restore target for plugin '{id}': declaration entry is missing"
+        ))
+    })
 }
 
 pub fn remove_plugin_from_toml(raw: &str, id: &PluginId) -> Result<String, RexipeError> {

@@ -3,6 +3,7 @@ use super::paths::{
     resolve_effective_plugin_root, RuntimePaths,
 };
 use crate::adapter::AdapterRegistry;
+use crate::config_edit::TargetDeclarationUndo;
 use crate::deps::sort_resolved_plugins;
 use crate::error::{RexipeError, RollbackOutcome, RollbackStatus, RolledBackError};
 use crate::fs_util::{write_file_atomic, ProcessLock};
@@ -39,10 +40,49 @@ fn restore_file(path: &Path, text: Option<&str>) -> Result<(), RexipeError> {
     }
 }
 
+pub const PREVIOUS_GENERATION_SCHEMA_VERSION: u32 = 1;
+
+fn default_previous_schema() -> u32 {
+    PREVIOUS_GENERATION_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousGenerationMeta {
+    #[serde(default = "default_previous_schema")]
+    pub schema: u32,
+    #[serde(default)]
+    pub target_edits: Vec<TargetDeclarationUndo>,
+}
+
+impl PreviousGenerationMeta {
+    pub fn new(target_edits: Vec<TargetDeclarationUndo>) -> Self {
+        Self {
+            schema: PREVIOUS_GENERATION_SCHEMA_VERSION,
+            target_edits,
+        }
+    }
+
+    pub fn parse_toml(raw: &str) -> Result<Self, String> {
+        let meta: Self = toml::from_str(raw).map_err(|e| e.to_string())?;
+        if meta.schema != PREVIOUS_GENERATION_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported rollback metadata schema version {}, expected {}",
+                meta.schema, PREVIOUS_GENERATION_SCHEMA_VERSION
+            ));
+        }
+        Ok(meta)
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct GenerationBackup {
     files: Vec<(PathBuf, Option<String>)>,
     checkouts: Vec<(PathBuf, String)>,
+    target_edits: Vec<TargetDeclarationUndo>,
 }
 
 impl GenerationBackup {
@@ -60,6 +100,10 @@ impl GenerationBackup {
             GitRunner::checkout(repo, target)?;
         }
         Ok(())
+    }
+
+    pub(super) fn record_target_edit(&mut self, undo: TargetDeclarationUndo) {
+        self.target_edits.push(undo);
     }
 
     pub(super) fn replace(
@@ -187,6 +231,20 @@ pub(super) fn commit_generation_and_reload(
         Some(&manifest_lua),
         Some(paths.previous_manifest_path()),
     )?;
+    let rollback_meta_text = if backup.target_edits.is_empty() {
+        None
+    } else {
+        Some(
+            PreviousGenerationMeta::new(backup.target_edits.clone())
+                .to_toml_string()
+                .map_err(RexipeError::Runtime)?,
+        )
+    };
+    backup.replace(
+        paths.previous_rollback_path(),
+        rollback_meta_text.as_deref(),
+        None,
+    )?;
     backup.replace(paths.loader_path(), Some(LOADER_LUA), None)?;
     backup.replace(paths.ui_path(), Some(UI_LUA), None)?;
     backup.replace(
@@ -205,8 +263,67 @@ pub(super) fn commit_generation_and_reload(
 pub struct RollbackReport {
     pub manifest_restored: bool,
     pub lockfile_restored: bool,
+    #[serde(default)]
+    pub declarations_restored: Vec<PathBuf>,
     pub checkouts_restored: Vec<String>,
     pub reloaded: bool,
+}
+
+fn prepare_declaration_restores(
+    config_path: &Path,
+    edits: &[TargetDeclarationUndo],
+) -> Result<Vec<(PathBuf, String)>, RexipeError> {
+    if edits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut staged: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut ordered_paths: Vec<PathBuf> = Vec::new();
+    for edit in edits.iter().rev() {
+        let actual_declaration = match find_plugin_declaration_file(config_path, &edit.id) {
+            Ok(path) => path,
+            Err(RexipeError::Config(msg)) => {
+                return Err(RexipeError::Drift(format!(
+                    "cannot restore target for plugin '{}': {msg}",
+                    edit.id
+                )));
+            }
+            Err(err) => return Err(err),
+        };
+        if actual_declaration != edit.declaration {
+            return Err(RexipeError::Drift(format!(
+                "cannot restore target for plugin '{}': declaration moved from {} to {}",
+                edit.id,
+                edit.declaration.display(),
+                actual_declaration.display()
+            )));
+        }
+        if is_config_readonly(&actual_declaration) {
+            return Err(RexipeError::Config(format!(
+                "cannot restore target for plugin '{}': {} is read-only or a symlink",
+                edit.id,
+                actual_declaration.display()
+            )));
+        }
+        let raw = if let Some(existing) = staged.get(&actual_declaration) {
+            existing.clone()
+        } else {
+            ordered_paths.push(actual_declaration.clone());
+            fs::read_to_string(&actual_declaration).map_err(|source| RexipeError::Io {
+                path: actual_declaration.clone(),
+                source,
+            })?
+        };
+        let is_fragment = actual_declaration != config_path;
+        let updated = edit.validate_and_render(&raw, &actual_declaration, is_fragment)?;
+        staged.insert(actual_declaration, updated);
+    }
+    let mut writes = Vec::with_capacity(ordered_paths.len());
+    for path in ordered_paths {
+        if let Some(updated) = staged.remove(&path) {
+            writes.push((path, updated));
+        }
+    }
+    Ok(writes)
 }
 
 pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackReport, RexipeError> {
@@ -224,7 +341,17 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
         .map(Lockfile::parse_toml)
         .transpose()
         .map_err(RexipeError::Drift)?;
+    let prev_meta_path = paths.previous_rollback_path();
+    let prev_meta = read_optional(&prev_meta_path)?
+        .as_deref()
+        .map(PreviousGenerationMeta::parse_toml)
+        .transpose()
+        .map_err(RexipeError::Drift)?;
     let auto_reload = !no_reload && load_user_config(&paths.config_path)?.settings.auto_reload;
+    let declaration_writes = match &prev_meta {
+        Some(meta) => prepare_declaration_restores(&paths.config_path, &meta.target_edits)?,
+        None => Vec::new(),
+    };
     let restore_lock = prev_lock.is_some() && read_optional(&paths.lockfile_path)? != prev_lock;
     if restore_lock && is_config_readonly(&paths.lockfile_path) {
         return Err(RexipeError::Config(format!(
@@ -232,32 +359,45 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
             paths.lockfile_path.display()
         )));
     }
-    GenerationBackup::run(|backup| {
-        let mut checkouts_restored = Vec::new();
-        if let Some(lock) = lock {
-            for entry in lock.plugin {
-                if entry.source.is_local() {
-                    continue;
-                }
-                let repo = paths.store_dir().join(entry.id.as_str());
-                if GitRunner::rev_parse_head(&repo)? == entry.rev {
-                    continue;
-                }
-                if GitRunner::rev_parse(&repo, &entry.rev).is_err() {
-                    GitRunner::fetch(&repo)?;
-                }
-                backup.checkout(&repo, &entry.rev)?;
-                checkouts_restored.push(entry.id.to_string());
+    let mut checkout_targets = Vec::new();
+    if let Some(lock) = lock {
+        for entry in lock.plugin {
+            if entry.source.is_local() {
+                continue;
             }
+            let repo = paths.store_dir().join(entry.id.as_str());
+            if GitRunner::rev_parse_head(&repo)? == entry.rev {
+                continue;
+            }
+            checkout_targets.push((entry.id.to_string(), repo, entry.rev));
+        }
+    }
+    GenerationBackup::run(|backup| {
+        let mut declarations_restored = Vec::new();
+        for (path, updated) in declaration_writes {
+            backup.replace(path.clone(), Some(&updated), None)?;
+            declarations_restored.push(path);
+        }
+        let mut checkouts_restored = Vec::new();
+        for (id, repo, rev) in checkout_targets {
+            if GitRunner::rev_parse(&repo, &rev).is_err() {
+                GitRunner::fetch(&repo)?;
+            }
+            backup.checkout(&repo, &rev)?;
+            checkouts_restored.push(id);
         }
         if restore_lock {
             backup.replace(paths.lockfile_path.clone(), prev_lock.as_deref(), None)?;
         }
         backup.replace(paths.manifest_path(), Some(&prev_manifest), None)?;
+        if prev_meta.is_some() {
+            backup.replace(prev_meta_path.clone(), None, None)?;
+        }
         let reloaded = auto_reload && reload_rex_if_present()?;
         Ok(RollbackReport {
             manifest_restored: true,
             lockfile_restored: restore_lock,
+            declarations_restored,
             checkouts_restored,
             reloaded,
         })
