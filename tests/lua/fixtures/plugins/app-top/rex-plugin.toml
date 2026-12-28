@@ -1,0 +1,10 @@
+schema = 1
+name = "app-top"
+version = "1.0.0"
+
+[lua]
+entry = "src/app_top/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["branch-left", "branch-right"]

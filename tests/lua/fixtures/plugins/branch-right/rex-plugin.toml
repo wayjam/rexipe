@@ -1,0 +1,13 @@
+schema = 1
+name = "branch-right"
+version = "0.3.0"
+
+[lua]
+entry = "src/branch_right/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["lib-core"]
+
+[optional]
+plugins = ["opt-extra"]

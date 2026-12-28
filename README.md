@@ -214,15 +214,11 @@ Author contract:
 - Registry states are `"registered"`, `"loading"`, `"loaded"`, `"failed"`, `"blocked"`, `"disabled"`, and `"pending_build"`. `pm.teardown()` unloads plugins in reverse load order and clears the registry.
 - Keep each plugin's first dot-separated Lua module component unique (excluding `raw` root `init.lua`). `loader.lua` rejects namespace collisions before running any plugin `setup`.
 
-Run the isolated library and consumer demo against a compiled `rexipe` binary and `rex config check` without touching your user Rex config:
-
-```sh
-sh examples/runtime/demo.sh ./target/release/rexipe
-```
+Try [the example plugins](examples/README.md) with a temporary Rex configuration.
 
 Declare your own shortcuts before loading rexipe. During setup, rexipe skips plugin bindings that would replace an existing config binding in the same mode, logs a warning and records the conflict in `require("rexipe").info(id).binding_conflicts`. Rex exposes only bindings already declared in the configuration. Client defaults and later declarations are outside this check.
 
-See [the runtime example](examples/runtime/) for a library plugin (`rex-utils`), its `rex_utils.format` submodule, and a consumer (`rex-dashboard`). The [Runtime API v1 specification](docs/SPEC.md) describes the full contract.
+The [Runtime API v1 specification](docs/SPEC.md) describes the full contract.
 
 ## Rex Command Palette Triggers
 

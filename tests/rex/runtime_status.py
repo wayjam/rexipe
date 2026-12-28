@@ -1,4 +1,4 @@
-"""Run with python3 tests/rex_runtime.py target/debug/rexipe on Rex API 69."""
+"""Run with python3 tests/rex/runtime_status.py target/debug/rexipe on Rex API 69."""
 
 from contextlib import contextmanager
 import json
@@ -18,8 +18,8 @@ def server(root, name):
         return subprocess.check_output(['rex', '-S', endpoint, '--autostart=false', *args],
                                        cwd=root, env=env, text=True, timeout=8)
 
-    rex('server', 'start', '--config', root / 'init.lua', '--state-dir', root / name)
     try:
+        rex('server', 'start', '--config', root / 'init.lua', '--state-dir', root / name)
         assert json.loads(rex('whoami', '--json'))['endpoint'] == endpoint
         session = json.loads(rex('new', name, '--json'))['session_id']
         manager = json.loads(rex('do', '-s', session, 'rexipe_open', '--json'))['block_ids'][0]

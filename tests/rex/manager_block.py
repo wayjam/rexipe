@@ -1,4 +1,4 @@
-"""Run with python3 tests/rex_block.py target/debug/rexipe on Rex API 69."""
+"""Run with python3 tests/rex/manager_block.py target/debug/rexipe on Rex API 69."""
 
 import fcntl
 import json
@@ -15,8 +15,9 @@ def exercise(root, binary):
     data = root / 'data'
     init = root / 'init.lua'
     server = f'unix://{root}/sock'
-    env = {k: v for k, v in os.environ.items() if not k.startswith('REX_')}
-    env.update(REX_SERVER=server, REX_CONFIG=str(init))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('REX_', 'REXIPE_'))}
+    env.update(REX_SERVER=server, REX_CONFIG=str(init), HOME=str(root),
+               XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'xdg-data'))
 
     def run(*args):
         return subprocess.check_output(args, env=env, cwd=root, text=True, timeout=12)
@@ -174,9 +175,9 @@ echo done-building
     cfg.write_text(config)
     sync('--no-reload')
     init.write_text(f'assert(dofile("{data}/loader.lua").load(nil, {{strict=true}}))\n')
-    run('rex', 'config', 'check', init)
-    start()
+    run('rex', '--autostart=false', 'config', 'check', init)
     try:
+        start()
         session = json.loads(rex('new', 'Lifecycle', '--json'))
         sid = session['session_id']
         initial = json.loads(rex('session', 'inspect', sid, '--json'))

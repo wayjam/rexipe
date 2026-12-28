@@ -1,0 +1,7 @@
+schema = 1
+name = "bad-dep"
+version = "0.1.0"
+
+[lua]
+entry = "src/bad_dep/init.lua"
+paths = ["src"]

@@ -1,0 +1,7 @@
+schema = 1
+name = "collide-b"
+version = "0.1.0"
+
+[lua]
+entry = "src/shared_mod/init.lua"
+paths = ["src"]

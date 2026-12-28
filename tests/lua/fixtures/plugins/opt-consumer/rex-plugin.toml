@@ -1,0 +1,10 @@
+schema = 1
+name = "opt-consumer"
+version = "0.1.0"
+
+[lua]
+entry = "src/opt_consumer/init.lua"
+paths = ["src"]
+
+[optional]
+plugins = ["bad-dep"]

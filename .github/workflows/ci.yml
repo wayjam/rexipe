@@ -29,18 +29,38 @@ jobs:
             Linux) target=x86_64-unknown-linux-musl ;;
             macOS) target=aarch64-apple-darwin ;;
           esac
-          sh tests/install.sh target/debug/rexipe "$(target/debug/rexipe --version | cut -d' ' -f2)" "$target"
+          sh tests/release/installer.sh target/debug/rexipe "$(target/debug/rexipe --version | cut -d' ' -f2)" "$target"
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           determinate: false
       - name: Run Lua runtime integration checks
         run: |
-          nix shell nixpkgs#lua5_1 -c sh tests/runtime.sh "$PWD/target/debug/rexipe" lua
+          nix shell nixpkgs#lua5_1 -c sh tests/lua/runtime.sh "$PWD/target/debug/rexipe" lua
       - run: nix flake check --no-update-lock-file
+
+  rex-compatibility:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked
+      - name: Install Rex 1.1.0-preview.4
+        working-directory: ${{ runner.temp }}
+        run: |
+          url=https://blob.superlogical.com/download/rex/preview/7d21151e83b8e4add3ca8c690a676058c9d47a90/rex-darwin-arm64.zip
+          curl --fail --silent --show-error --location --retry 3 "$url" -o rex.zip
+          printf '%s  rex.zip\n' d03d35c9a4f5c390a045e8e47f149b46d44baf1bacae6a1b0db926e8a0dbebfd | shasum -a 256 -c -
+          unzip -q rex.zip -d rex-preview
+          printf '%s\n' "$PWD/rex-preview" >> "$GITHUB_PATH"
+      - name: Check Rex compatibility
+        run: sh tests/rex/check.sh target/debug/rexipe
 
   binary:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: check
+    needs: [check, rex-compatibility]
     strategy:
       matrix:
         include:
@@ -65,7 +85,7 @@ jobs:
         run: |
           exe="target/$TARGET/release/rexipe"
           test "$("$exe" --version)" = "rexipe ${GITHUB_REF_NAME#v}"
-          sh tests/install.sh "$exe" "${GITHUB_REF_NAME#v}" "$TARGET"
+          sh tests/release/installer.sh "$exe" "${GITHUB_REF_NAME#v}" "$TARGET"
           mkdir dist
           cp "$exe" "dist/rexipe-$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

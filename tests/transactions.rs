@@ -1,11 +1,15 @@
+mod support;
+
 use rexipe::commands::{
-    apply_version, cmd_init, cmd_remove_many, cmd_rollback, cmd_sync, cmd_update, preview_version,
-    RuntimePaths,
+    apply_version, cmd_add, cmd_init, cmd_remove, cmd_remove_many, cmd_rollback, cmd_sync,
+    cmd_update, load_user_config, preview_version, RuntimePaths,
 };
 use rexipe::error::{RexipeError, RollbackStatus};
 use rexipe::git::GitRunner;
+use rexipe::model::source::PluginId;
 use rexipe::progress::NoopSink;
 use std::{fs, path::Path, process::Command};
+use support::init_local_git_repo;
 use tempfile::TempDir;
 
 fn paths(root: &Path) -> RuntimePaths {
@@ -115,7 +119,14 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-fn init_version_fixture() -> (TempDir, TempDir, RuntimePaths, std::path::PathBuf, String, String) {
+fn init_version_fixture() -> (
+    TempDir,
+    TempDir,
+    RuntimePaths,
+    std::path::PathBuf,
+    String,
+    String,
+) {
     let upstream = TempDir::new().unwrap();
     run_git(upstream.path(), &["init", "-b", "main"]);
     run_git(upstream.path(), &["config", "user.name", "rexipe-test"]);
@@ -209,10 +220,7 @@ fn version_rollback_restores_included_target_and_survives_sync_and_locked_sync()
     assert!(second.declarations_restored.is_empty());
     assert!(!second.lockfile_restored);
     assert!(second.checkouts_restored.is_empty());
-    assert_eq!(
-        fs::read_to_string(&fragment).unwrap(),
-        restored_fragment
-    );
+    assert_eq!(fs::read_to_string(&fragment).unwrap(), restored_fragment);
 
     cmd_sync(&paths, false, true).unwrap();
     assert_eq!(
@@ -510,10 +518,497 @@ fn rollback_restores_default_target_and_rejects_corrupt_metadata() {
     cmd_sync(&paths, false, true).unwrap();
     cmd_sync(&paths, true, true).unwrap();
 
-    for malformed in ["", "schema = 1\n", "schema = 1\ntarget_edits = []\n", "schema = 99\n"] {
+    for malformed in [
+        "",
+        "schema = 1\n",
+        "schema = 1\ntarget_edits = []\n",
+        "schema = 99\n",
+    ] {
         fs::write(paths.previous_rollback_path(), malformed).unwrap();
         let err = cmd_rollback(&paths, true).unwrap_err();
         assert!(matches!(err, RexipeError::Drift(_)), "got {err:?}");
         assert_eq!(fs::read_to_string(&fragment).unwrap(), after_rollback);
     }
+}
+
+#[test]
+fn sync_locked_never_writes_config_or_lockfile_on_missing_lock() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("plugins.toml");
+    let lock_path = tmp.path().join("plugins.lock");
+    let data_dir = tmp.path().join("data");
+
+    fs::write(
+        &cfg_path,
+        "schema = 1\n[plugins.remote]\nsource = \"github:alice/remote\"\n",
+    )
+    .unwrap();
+
+    let paths = RuntimePaths {
+        config_path: cfg_path,
+        lockfile_path: lock_path.clone(),
+        data_dir,
+    };
+
+    let err = cmd_sync(&paths, true, true).unwrap_err();
+    assert!(matches!(err, RexipeError::Drift(_)));
+    assert_eq!(err.exit_code(), 3);
+    assert!(!lock_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn version_apply_revalidates_and_restores_included_declaration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    let entry = upstream.path().join("init.lua");
+    fs::write(&entry, "return {}\n").unwrap();
+    run_git(upstream.path(), &["add", "init.lua"]);
+    run_git(upstream.path(), &["commit", "-m", "initial"]);
+    run_git(upstream.path(), &["tag", "v1.2.0"]);
+    run_git(upstream.path(), &["switch", "-c", "upgrade"]);
+    fs::write(&entry, "return { updated = true }\n").unwrap();
+    run_git(upstream.path(), &["commit", "-am", "upgrade"]);
+    run_git(upstream.path(), &["switch", "main"]);
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    let fragment = work.path().join("sample.toml");
+    fs::write(
+        &paths.config_path,
+        "schema = 1\ninclude = [\"sample.toml\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &fragment,
+        format!(
+            "[plugins.sample]\nsource = \"git:{}\"\nversion = \"^1.2\" # keep this comment\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    let head =
+        || rexipe::git::GitRunner::rev_parse_head(&paths.store_dir().join("sample")).unwrap();
+    let snapshot = || {
+        (
+            fs::read(&fragment).unwrap(),
+            fs::read(&paths.lockfile_path).unwrap(),
+            fs::read(paths.manifest_path()).unwrap(),
+            head(),
+        )
+    };
+    let before = snapshot();
+    let rex = work.path().join("rex");
+    let write_rex = |exit: u8| {
+        fs::write(
+            &rex,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  version) echo 'api: revision 69';;\n  'config check') exit {exit};;\nesac\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&rex, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_rex(0);
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+            .arg("--config")
+            .arg(&paths.config_path)
+            .arg("--data-dir")
+            .arg(&paths.data_dir)
+            .arg("--json-events")
+            .args(args)
+            .env("REXIPE_REX_BIN", &rex)
+            .env_remove("REX_SERVER")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let event: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(event["event"], "finished");
+        assert_eq!(event["ok"], output.status.success(), "{text}");
+        event
+    };
+    let preview = || {
+        let event = cli(&["version-preview", "sample", "--branch", "upgrade"]);
+        assert_eq!(event["ok"], true, "{event}");
+        let declaration = Path::new(event["result"]["declaration"].as_str().unwrap());
+        assert_eq!(
+            declaration.canonicalize().unwrap(),
+            fragment.canonicalize().unwrap()
+        );
+        event["result"].to_string()
+    };
+    let plan = preview();
+    assert_eq!(snapshot(), before);
+    run_git(upstream.path(), &["switch", "upgrade"]);
+    fs::write(&entry, "return { updated = 'again' }\n").unwrap();
+    run_git(upstream.path(), &["commit", "-am", "move upgrade"]);
+    let wanted = rexipe::git::GitRunner::rev_parse_head(upstream.path()).unwrap();
+    run_git(upstream.path(), &["switch", "main"]);
+    let stale = cli(&["version-apply", "--plan", &plan]);
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_eq!(snapshot(), before);
+
+    let plan = preview();
+    write_rex(1);
+    let failed = cli(&["version-apply", "--plan", &plan]);
+    assert_eq!(failed["rollback"]["status"], "restored", "{failed}");
+    assert_eq!(snapshot(), before);
+    write_rex(0);
+    let applied = cli(&["version-apply", "--plan", &plan]);
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(head(), wanted);
+    let declaration = fs::read_to_string(&fragment).unwrap();
+    assert!(declaration.contains("branch = \"upgrade\" # keep this comment"));
+    assert!(!declaration.contains("version ="));
+}
+
+#[test]
+fn transactional_sync_auto_rolls_back_on_failed_rex_config_check() {
+    let work = TempDir::new().unwrap();
+    let plugin_dir = work.path().join("demo");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(plugin_dir.join("init.lua"), "return {}\n").unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let data_dir = work.path().join("data");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: data_dir.clone(),
+    };
+
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nopts = {{ v = 1 }}\n",
+            plugin_dir.display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    let good_manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(good_manifest.contains("v = 1,"));
+
+    let bin_dir = work.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_rex = bin_dir.join("rex");
+    fs::write(
+        &fake_rex,
+        "#!/bin/sh\nif [ \"$1\" = \"config\" ] && [ \"$2\" = \"check\" ]; then\n  echo \"boom\" >&2\n  exit 1\nfi\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&fake_rex).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_rex, perms).unwrap();
+    }
+
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nopts = {{ v = 2 }}\n",
+            plugin_dir.display()
+        ),
+    )
+    .unwrap();
+    let new_path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+        .env("PATH", new_path)
+        .args([
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "--lockfile",
+            &lock_path.to_string_lossy(),
+            "--data-dir",
+            &data_dir.to_string_lossy(),
+            "sync",
+        ])
+        .output()
+        .expect("rexipe binary must run");
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("rolled back"), "stderr was: {stderr}");
+
+    assert_eq!(
+        fs::read_to_string(paths.manifest_path()).unwrap(),
+        good_manifest
+    );
+}
+
+#[test]
+fn manual_rollback_restores_manifest_lockfile_and_git_checkout() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::write(upstream.path().join("init.lua"), "return { v = 1 }\n").unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "v1"]);
+    let rev_v1 = String::from_utf8(
+        Command::new("git")
+            .current_dir(upstream.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let work = TempDir::new().unwrap();
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+
+    cmd_sync(&paths, false, true).unwrap();
+    let manifest_v1 = fs::read_to_string(paths.manifest_path()).unwrap();
+    let lock_v1 = fs::read_to_string(&lock_path).unwrap();
+
+    fs::write(upstream.path().join("init.lua"), "return { v = 2 }\n").unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "v2"]);
+    cmd_update(&paths, None, true).unwrap();
+    let lock_v2 = fs::read_to_string(&lock_path).unwrap();
+    assert_ne!(lock_v1, lock_v2);
+
+    let report = cmd_rollback(&paths, true).unwrap();
+    assert!(report.manifest_restored);
+    assert!(report.lockfile_restored);
+    assert_eq!(report.checkouts_restored, vec!["app"]);
+    assert_eq!(
+        fs::read_to_string(paths.manifest_path()).unwrap(),
+        manifest_v1
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_v1);
+
+    let head = String::from_utf8(
+        Command::new("git")
+            .current_dir(paths.store_dir().join("app"))
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_eq!(head, rev_v1);
+
+    cmd_update(&paths, None, true).unwrap();
+    cmd_sync(&paths, true, true).unwrap();
+    cmd_rollback(&paths, true).unwrap();
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_v2);
+    assert_eq!(
+        fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(),
+        "return { v = 2 }\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_update_restores_checkout_and_reports_incomplete_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &paths.config_path,
+        format!(
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    let publish = |lua: &str| {
+        fs::write(upstream.path().join("init.lua"), lua).unwrap();
+        run_git(upstream.path(), &["add", "."]);
+        run_git(upstream.path(), &["commit", "-m", "change"]);
+    };
+    publish("return {}");
+    cmd_sync(&paths, false, true).unwrap();
+    let lock = fs::read(&paths.lockfile_path).unwrap();
+    let manifest = fs::read(paths.manifest_path()).unwrap();
+    publish("error('bad plugin')");
+    let rex = work.path().join("rex");
+    fs::write(
+        &rex,
+        r#"#!/bin/sh
+if [ "$1 $2" = 'config check' ]; then
+    if [ "$BLOCK" = yes ]; then mv data/manifest.lua new.lua && mkdir data/manifest.lua; fi
+    echo rejected >&2
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&rex, fs::Permissions::from_mode(0o755)).unwrap();
+    for block in ["no", "yes"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+            .current_dir(work.path())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    work.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("BLOCK", block)
+            .arg("--config")
+            .arg(&paths.config_path)
+            .arg("--lockfile")
+            .arg(&paths.lockfile_path)
+            .arg("--data-dir")
+            .arg(&paths.data_dir)
+            .arg("update")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && err.contains("rejected"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(),
+            "return {}"
+        );
+        assert_eq!(fs::read(&paths.lockfile_path).unwrap(), lock);
+        if block == "yes" {
+            assert!(
+                err.contains("manifest") && !err.contains("rolled back"),
+                "{err}"
+            );
+        } else {
+            assert_eq!(fs::read(paths.manifest_path()).unwrap(), manifest);
+        }
+    }
+    fs::remove_dir(paths.manifest_path()).unwrap();
+    fs::write(paths.manifest_path(), manifest).unwrap();
+    fs::write(upstream.path().join("rex-plugin.toml"), "[broken").unwrap();
+    publish("return {broken=true}");
+    assert!(cmd_update(&paths, None, true).is_err());
+    assert_eq!(
+        fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(),
+        "return {}"
+    );
+}
+
+#[test]
+fn add_and_remove_roll_back_config_edits_on_sync_failure() {
+    let work = TempDir::new().unwrap();
+    let good_dir = work.path().join("good");
+    fs::create_dir_all(&good_dir).unwrap();
+    fs::write(good_dir.join("init.lua"), "return {}\n").unwrap();
+
+    let cfg_path = work.path().join("plugins.toml");
+    let lock_path = work.path().join("plugins.lock");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: lock_path.clone(),
+        data_dir: work.path().join("data"),
+    };
+    let initial_cfg = format!(
+        "schema = 1\n[plugins.good]\nsource = \"path:{}\"\n",
+        good_dir.display()
+    );
+    fs::write(&cfg_path, &initial_cfg).unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+
+    // Failing add (missing path directory) must restore plugins.toml unchanged.
+    let missing_dir = work.path().join("does-not-exist");
+    let add_err = cmd_add(
+        &paths,
+        &format!("path:{}", missing_dir.display()),
+        Some("bad"),
+        None,
+        None,
+        true,
+    )
+    .unwrap_err();
+    assert!(add_err.to_string().contains("rolled back"), "{add_err}");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial_cfg);
+
+    // Failing remove (remaining plugin depends on removed plugin) must restore plugins.toml.
+    let dependent_dir = work.path().join("dep-app");
+    fs::create_dir_all(&dependent_dir).unwrap();
+    fs::write(dependent_dir.join("init.lua"), "return {}\n").unwrap();
+    let paired_cfg = format!(
+        "schema = 1\n[plugins.good]\nsource = \"path:{}\"\n[plugins.dep-app]\nsource = \"path:{}\"\ndeps = [\"good\"]\n",
+        good_dir.display(),
+        dependent_dir.display()
+    );
+    fs::write(&cfg_path, &paired_cfg).unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+
+    let rem_err = cmd_remove(&paths, "good", true).unwrap_err();
+    assert!(rem_err.to_string().contains("rolled back"), "{rem_err}");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), paired_cfg);
+}
+
+#[test]
+fn remove_many_removes_multiple_plugins_in_one_transaction() {
+    let work = TempDir::new().unwrap();
+    let a_dir = work.path().join("alpha");
+    let b_dir = work.path().join("beta");
+    let c_dir = work.path().join("gamma");
+    for d in [&a_dir, &b_dir, &c_dir] {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("init.lua"), "return {}\n").unwrap();
+    }
+
+    let cfg_path = work.path().join("plugins.toml");
+    let paths = RuntimePaths {
+        config_path: cfg_path.clone(),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema = 1\n[plugins.alpha]\nsource = \"path:{}\"\n[plugins.beta]\nsource = \"path:{}\"\n[plugins.gamma]\nsource = \"path:{}\"\n",
+            a_dir.display(),
+            b_dir.display(),
+            c_dir.display()
+        ),
+    )
+    .unwrap();
+
+    cmd_sync(&paths, false, true).unwrap();
+    let report =
+        cmd_remove_many(&paths, &["alpha".to_string(), "gamma".to_string()], true).unwrap();
+    assert_eq!(report.synced, vec!["beta"]);
+    let cfg = load_user_config(&cfg_path).unwrap();
+    let remaining: Vec<&str> = cfg.plugins.keys().map(PluginId::as_str).collect();
+    assert_eq!(remaining, vec!["beta"]);
 }

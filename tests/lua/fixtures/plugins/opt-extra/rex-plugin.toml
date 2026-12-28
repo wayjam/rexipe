@@ -1,0 +1,7 @@
+schema = 1
+name = "opt-extra"
+version = "0.5.0"
+
+[lua]
+entry = "src/opt_extra/init.lua"
+paths = ["src"]

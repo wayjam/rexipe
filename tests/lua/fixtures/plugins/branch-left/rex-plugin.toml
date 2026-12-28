@@ -1,0 +1,10 @@
+schema = 1
+name = "branch-left"
+version = "0.2.0"
+
+[lua]
+entry = "src/branch_left/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["lib-core"]

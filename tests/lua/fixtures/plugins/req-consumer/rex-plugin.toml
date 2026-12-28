@@ -1,0 +1,10 @@
+schema = 1
+name = "req-consumer"
+version = "0.1.0"
+
+[lua]
+entry = "src/req_consumer/init.lua"
+paths = ["src"]
+
+[requires]
+plugins = ["bad-dep"]

@@ -1,7 +1,9 @@
 schema = 1
 
 [settings]
-auto_reload = true
+auto_reload = false
+ui_actions = false
+strict = true
 
 [plugins.hello-rex]
 source = "path:./examples/hello-rex"

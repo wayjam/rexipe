@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-bin=${1:?usage: sh tests/runtime.sh /absolute/path/to/rexipe [rex|lua]}
+bin=${1:?usage: sh tests/lua/runtime.sh /path/to/rexipe [rex|lua]}
 mode=${2:-rex}
 case "$mode" in
   rex|lua) ;;
@@ -21,7 +21,7 @@ mkdir -p "$sandbox/plugins" "$sandbox/hooks" "$sandbox/cases"
 run_script() {
   script=$1
   if [ "$mode" = "rex" ]; then
-    rex config check "$script" >/dev/null
+    rex --autostart=false config check "$script" >/dev/null
   else
     lua "$script"
   fi
@@ -31,7 +31,7 @@ run_script() {
 run_script_expect_fail() {
   script=$1
   if [ "$mode" = "rex" ]; then
-    if rex config check "$script" >/dev/null 2>&1; then
+    if rex --autostart=false config check "$script" >/dev/null 2>&1; then
       echo "expected rex config check to fail for $script" >&2
       exit 1
     fi
@@ -55,305 +55,8 @@ sync_case() {
     sync --no-reload >/dev/null
 }
 
-# --- Shared plugin fixtures ---
-
-# 1. Core library with nested submodule, version, setup count, and teardown tracking.
-mkdir -p "$sandbox/plugins/lib-core/src/lib_core"
-cat > "$sandbox/plugins/lib-core/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "lib-core"
-version = "1.2.3"
-
-[lua]
-entry = "src/lib_core/init.lua"
-paths = ["src"]
-EOF
-cat > "$sandbox/plugins/lib-core/src/lib_core/init.lua" <<'EOF'
-local M = {}
-
-function M.setup(ctx, opts)
-  _G.__rt_core_setups = (_G.__rt_core_setups or 0) + 1
-  local rp = require("rexipe")
-  assert(rp == ctx.rexipe, "require('rexipe') must equal ctx.rexipe")
-  assert(rp.api_version == 1, "api_version must be 1")
-  M.tag = opts.tag or "core"
-  M.ctx = ctx
-end
-
-function M.teardown(ctx)
-  _G.__rt_teardowns = _G.__rt_teardowns or {}
-  table.insert(_G.__rt_teardowns, ctx.id)
-end
-
-function M.greet(name)
-  return M.tag .. ":" .. name
-end
-
-return M
-EOF
-cat > "$sandbox/plugins/lib-core/src/lib_core/fmt.lua" <<'EOF'
-local M = { rev = 1 }
-
-function M.wrap(s)
-  return "[" .. tostring(M.rev) .. ":" .. tostring(s) .. "]"
-end
-
-return M
-EOF
-
-# 2. Diamond left branch: depends on lib-core, calls nested submodule + rexipe API.
-mkdir -p "$sandbox/plugins/branch-left/src/branch_left"
-cat > "$sandbox/plugins/branch-left/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "branch-left"
-version = "0.2.0"
-
-[lua]
-entry = "src/branch_left/init.lua"
-paths = ["src"]
-
-[requires]
-plugins = ["lib-core"]
-EOF
-cat > "$sandbox/plugins/branch-left/src/branch_left/init.lua" <<'EOF'
-local M = {}
-
-function M.setup(ctx, _opts)
-  local core = require("lib_core")
-  local fmt = require("lib_core.fmt")
-  local via_api = ctx.rexipe.require("lib-core")
-  assert(via_api == core, "rexipe.require('lib-core') must return same module table")
-  M.value = fmt.wrap(core.greet("left"))
-end
-
-function M.teardown(ctx)
-  _G.__rt_teardowns = _G.__rt_teardowns or {}
-  table.insert(_G.__rt_teardowns, ctx.id)
-end
-
-return M
-EOF
-
-# 3. Diamond right branch: depends on lib-core, optional opt-extra (missing or present).
-mkdir -p "$sandbox/plugins/branch-right/src/branch_right"
-cat > "$sandbox/plugins/branch-right/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "branch-right"
-version = "0.3.0"
-
-[lua]
-entry = "src/branch_right/init.lua"
-paths = ["src"]
-
-[requires]
-plugins = ["lib-core"]
-
-[optional]
-plugins = ["opt-extra"]
-EOF
-cat > "$sandbox/plugins/branch-right/src/branch_right/init.lua" <<'EOF'
-local M = {}
-
-function M.setup(ctx, _opts)
-  local rp = require("rexipe")
-  local core = rp.require("lib-core")
-  local extra = rp.get("opt-extra")
-  M.had_extra = rp.is_loaded("opt-extra")
-  M.value = core.greet(extra and extra.badge() or "no-extra")
-end
-
-function M.teardown(ctx)
-  _G.__rt_teardowns = _G.__rt_teardowns or {}
-  table.insert(_G.__rt_teardowns, ctx.id)
-end
-
-return M
-EOF
-
-# 4. Diamond top plugin: depends on branch-left and branch-right.
-mkdir -p "$sandbox/plugins/app-top/src/app_top"
-cat > "$sandbox/plugins/app-top/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "app-top"
-version = "1.0.0"
-
-[lua]
-entry = "src/app_top/init.lua"
-paths = ["src"]
-
-[requires]
-plugins = ["branch-left", "branch-right"]
-EOF
-cat > "$sandbox/plugins/app-top/src/app_top/init.lua" <<'EOF'
-local M = {}
-
-function M.setup(ctx, _opts)
-  local left = ctx.rexipe.require("branch-left")
-  local right = ctx.rexipe.require("branch-right")
-  M.summary = left.value .. "|" .. right.value
-end
-
-function M.teardown(ctx)
-  _G.__rt_teardowns = _G.__rt_teardowns or {}
-  table.insert(_G.__rt_teardowns, ctx.id)
-end
-
-return M
-EOF
-
-# 5. Optional plugin (present in some cases, absent in others).
-mkdir -p "$sandbox/plugins/opt-extra/src/opt_extra"
-cat > "$sandbox/plugins/opt-extra/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "opt-extra"
-version = "0.5.0"
-
-[lua]
-entry = "src/opt_extra/init.lua"
-paths = ["src"]
-EOF
-cat > "$sandbox/plugins/opt-extra/src/opt_extra/init.lua" <<'EOF'
-local M = {}
-
-function M.setup(_ctx, _opts)
-  M.ready = true
-end
-
-function M.badge()
-  assert(M.ready, "opt-extra must run setup before branch-right")
-  return "with-extra"
-end
-
-return M
-EOF
-
-# 6. Pair of raw root init.lua plugins (no global "init" collision).
-mkdir -p "$sandbox/plugins/raw-one" "$sandbox/plugins/raw-two"
-cat > "$sandbox/plugins/raw-one/init.lua" <<'EOF'
-local M = { kind = "raw-one" }
-function M.setup(opts)
-  M.label = (opts and opts.label) or "one"
-end
-return M
-EOF
-cat > "$sandbox/plugins/raw-two/init.lua" <<'EOF'
-local M = { kind = "raw-two" }
-function M.setup(opts)
-  M.label = (opts and opts.label) or "two"
-end
-return M
-EOF
-
-# 7. Config hook for app-top.
-cat > "$sandbox/hooks/app_top_hook.lua" <<'EOF'
-return function(ctx, opts, mod)
-  local rp = require("rexipe")
-  assert(rp == ctx.rexipe, "config hook ctx.rexipe mismatch")
-  assert(rp.get("lib-core") ~= nil, "config hook can inspect loaded deps")
-  mod.hook_ran = (opts.note or "") .. ":" .. ctx.id
-end
-EOF
-
-# 8. Failing provider + required consumer + optional consumer.
-mkdir -p "$sandbox/plugins/bad-dep/src/bad_dep"
-cat > "$sandbox/plugins/bad-dep/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "bad-dep"
-version = "0.1.0"
-
-[lua]
-entry = "src/bad_dep/init.lua"
-paths = ["src"]
-EOF
-cat > "$sandbox/plugins/bad-dep/src/bad_dep/init.lua" <<'EOF'
-local M = {}
-function M.setup()
-  error("boom-in-setup")
-end
-return M
-EOF
-
-mkdir -p "$sandbox/plugins/req-consumer/src/req_consumer"
-cat > "$sandbox/plugins/req-consumer/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "req-consumer"
-version = "0.1.0"
-
-[lua]
-entry = "src/req_consumer/init.lua"
-paths = ["src"]
-
-[requires]
-plugins = ["bad-dep"]
-EOF
-cat > "$sandbox/plugins/req-consumer/src/req_consumer/init.lua" <<'EOF'
-local M = {}
-function M.setup()
-  _G.__rt_req_consumer_ran = true
-end
-return M
-EOF
-
-mkdir -p "$sandbox/plugins/opt-consumer/src/opt_consumer"
-cat > "$sandbox/plugins/opt-consumer/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "opt-consumer"
-version = "0.1.0"
-
-[lua]
-entry = "src/opt_consumer/init.lua"
-paths = ["src"]
-
-[optional]
-plugins = ["bad-dep"]
-EOF
-cat > "$sandbox/plugins/opt-consumer/src/opt_consumer/init.lua" <<'EOF'
-local M = {}
-function M.setup(ctx)
-  local st, err = ctx.rexipe.status("bad-dep")
-  M.dep_state = st
-  M.dep_err = err
-  M.dep_mod = ctx.rexipe.get("bad-dep")
-  M.fallback = (M.dep_mod == nil)
-end
-return M
-EOF
-
-# 9. Colliding native plugins sharing the same module prefix `shared_mod`.
-mkdir -p "$sandbox/plugins/collide-a/src/shared_mod" "$sandbox/plugins/collide-b/src/shared_mod"
-cat > "$sandbox/plugins/collide-a/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "collide-a"
-version = "0.1.0"
-
-[lua]
-entry = "src/shared_mod/init.lua"
-paths = ["src"]
-EOF
-cat > "$sandbox/plugins/collide-a/src/shared_mod/init.lua" <<'EOF'
-local M = {}
-function M.setup()
-  _G.__rt_collision_setup_ran = true
-end
-return M
-EOF
-
-cat > "$sandbox/plugins/collide-b/rex-plugin.toml" <<'EOF'
-schema = 1
-name = "collide-b"
-version = "0.1.0"
-
-[lua]
-entry = "src/shared_mod/init.lua"
-paths = ["src"]
-EOF
-cat > "$sandbox/plugins/collide-b/src/shared_mod/init.lua" <<'EOF'
-local M = {}
-function M.setup()
-  _G.__rt_collision_setup_ran = true
-end
-return M
-EOF
+fixtures=$(CDPATH='' cd -- "$(dirname -- "$0")/fixtures" && pwd)
+cp -R "$fixtures/." "$sandbox/"
 
 # === Case 1: Diamond single setup, nested modules, raw init pair, config hook, missing optional, disabled state ===
 mkdir -p "$sandbox/cases/diamond-missing-opt"
@@ -942,3 +645,4 @@ end
 pm.teardown()
 EOF
 run_script "$obs/check.lua"
+printf 'PASS Lua loader (%s mode)\n' "$mode"
