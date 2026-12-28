@@ -142,3 +142,18 @@ pub(crate) fn merge_deps(user_deps: &[PluginId], manifest_deps: &[PluginId]) -> 
     }
     merged
 }
+
+pub(crate) fn plugin_context_name(id: &PluginId, spec: &UserPluginSpec) -> String {
+    match &spec.source {
+        crate::model::source::PluginSource::GitHub {
+            owner,
+            repo,
+            subdir,
+        } => match subdir {
+            Some(sub) => format!("{owner}/{repo}@{sub}"),
+            None => format!("{owner}/{repo}"),
+        },
+        crate::model::source::PluginSource::Git { .. }
+        | crate::model::source::PluginSource::Path { .. } => id.as_str().to_string(),
+    }
+}

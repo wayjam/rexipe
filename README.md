@@ -122,11 +122,59 @@ Use `--json` for a snapshot or `--json-events` for [NDJSON v1](docs/SPEC.md#7-ma
 `rexipe` normalizes external plugin ecosystems into one internal representation via an ordered adapter chain:
 
 1. `native` reads `rex-plugin.toml` and calls `M.setup(ctx, opts)` plus optional `M.teardown(ctx)`. It also supports `[[blocks]]` (Rex 1.1+ `rex.block_type` Lua blocks and `rex.plugin` binary blocks), opt-in `[service]` / `[events]`, `[release.assets."<os>-<arch>"]` (SHA-256 verified prebuilt binaries under `$BIN_DIR/`), and transitive `[dependencies.<id>]`.
-2. `amber` detects `rex/lua/<mod>/init.lua` or `lua/<mod>/init.lua` and calls `M.setup(opts, ctx)`.
+2. `amber` resolves the Lua module tree in Amber order: `rex/lua/`, then `lua/`, then `rex/` for single-file `rex/<main>.lua` plugins (never falling back from `rex/lua/` to `lua/`). It calls `M.setup(opts, ctx)` with `ctx.name`, `ctx.dir`, `ctx.module_dir`, `ctx.commit`, and `ctx.data_dir`.
 3. `raw` loads root `init.lua` or a configured `main` module.
 4. `script` manages buildable or `bin/` repositories with no Lua module entry.
 
 Config files support splitting via `include = ["plugins.d/*.toml"]`, and `config` hooks receive `(ctx, opts, mod)` with `ctx.bin_dir` and `ctx.rexipe` available.
+
+### Migrating from Amber
+
+Translate each `amber.setup({ plugins = { ... } })` entry into a `[plugins.<id>]` table in `~/.config/rex/plugins.toml`.
+
+| Amber field | rexipe field | Notes |
+| :--- | :--- | :--- |
+| `"owner/repo"` | `source = "github:owner/repo"` | Choose a lowercase `[a-z0-9._-]` plugin `<id>` |
+| `subdir = "panes/picker"` | `source = "github:owner/repo@panes/picker"` | Set `main` when the module name differs from the directory name; `ctx.dir` points to the checkout root and `ctx.module_dir` points to the subdirectory |
+| `path = "/abs/path"` | `source = "path:/abs/path"` | Local plugins are never locked or built |
+| `main = "foo"` | `main = "foo"` | Supports dotted modules and single-file `rex/<main>.lua` plugins |
+| `opts = { ... }` | `opts = { ... }` | Passed as the first argument to `M.setup(opts, ctx)` |
+| `enabled = false` | `enabled = false` | Same behavior |
+| `build = "cmd"` | `build = "cmd"` | Runs only after approval via `rexipe build --yes` |
+| `version = "^1.2.0"` | `version = "^1.2.0"` | SemVer range matches tags |
+
+Example declaration migration:
+
+```lua
+-- Before (Amber in init.lua)
+amber.setup({
+  plugins = {
+    { "arrokh/rex-annotation", opts = { key = "ctrl+h>r" } },
+    { "me/mono-rex", subdir = "panes/roadmap", main = "agent-roadmap", version = "^1.2.0" },
+  },
+})
+```
+
+```toml
+# After (rexipe in plugins.toml)
+schema = 1
+
+[plugins.rex-annotation]
+source = "github:arrokh/rex-annotation"
+version = "<40-char commit from amber-lock.json>"
+opts = { key = "ctrl+h>r" }
+
+[plugins.agent-roadmap]
+source = "github:me/mono-rex@panes/roadmap"
+main = "agent-roadmap"
+version = "^1.2.0"
+```
+
+When migrating an existing `amber-lock.json`, check repositories that share a tag name and a branch name:
+- In Amber, `version = "release"` resolves the tag before a remote branch.
+- In rexipe, `version = "release"` resolves `origin/release` before a tag. Use `branch = "release"` to track only `origin/release`.
+- To keep the exact commit from `amber-lock.json`, set `version = "<40-char commit>"` and run `rexipe sync`. Verify the checkout commit with `git -C <data_dir>/store/<id> rev-parse HEAD`. Then switch to `version = "^x.y.z"`, `version = "vX.Y.Z"`, or `branch = "<name>"` if you want updates.
+- Replace the `amber.setup(...)` call in `~/.config/rex/init.lua` with rexipe's `loader.lua` block and run `rex config check && rex config reload`.
 
 ## Plugin runtime API v1
 

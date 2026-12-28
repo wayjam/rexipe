@@ -45,14 +45,17 @@ fn dummy_spec(source: &str, adapter: AdapterPreference) -> UserPluginSpec {
 fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
     ResolvedPlugin {
         id: PluginId::new(id).unwrap(),
+        name: id.to_string(),
         adapter: AdapterKind::Raw,
         lua_paths: vec![PathBuf::from(format!("/tmp/{id}"))],
         entry: Some(id.to_string()),
         module_prefixes: vec![id.to_string()],
         opts: toml::Value::Table(toml::map::Map::new()),
         config_file: None,
+        checkout_dir: PathBuf::from(format!("/tmp/{id}")),
         plugin_dir: PathBuf::from(format!("/tmp/{id}")),
         data_dir: PathBuf::from(format!("/tmp/data/{id}")),
+        commit: None,
         event_script: None,
         rex_api: None,
         blocks: Vec::new(),
@@ -2493,4 +2496,248 @@ fn remove_many_removes_multiple_plugins_in_one_transaction() {
     let cfg = load_user_config(&cfg_path).unwrap();
     let remaining: Vec<&str> = cfg.plugins.keys().map(PluginId::as_str).collect();
     assert_eq!(remaining, vec!["beta"]);
+}
+
+#[test]
+fn amber_module_tree_fallback_and_calibration() {
+    let registry = AdapterRegistry::default();
+    let data = TempDir::new().unwrap();
+    let cfg_dir = TempDir::new().unwrap();
+
+    // 1. rex/lua wins over lua and never falls back to lua/ when rex/lua exists.
+    let rex_lua_dir = TempDir::new().unwrap();
+    fs::create_dir_all(rex_lua_dir.path().join("rex/lua")).unwrap();
+    fs::create_dir_all(rex_lua_dir.path().join("lua/only-in-lua")).unwrap();
+    fs::write(
+        rex_lua_dir.path().join("lua/only-in-lua/init.lua"),
+        "return {}",
+    )
+    .unwrap();
+    // rex/lua exists but is empty: Amber must NOT fall back to lua/.
+    let mut explicit_amber = dummy_spec("github:alice/only-in-lua", AdapterPreference::Amber);
+    explicit_amber.main = Some("only-in-lua".to_string());
+    assert!(matches!(
+        registry.resolve(
+            &PluginId::new("only-in-lua").unwrap(),
+            &explicit_amber,
+            rex_lua_dir.path(),
+            data.path(),
+            cfg_dir.path(),
+        ),
+        Err(AdapterError::ResolutionFailed {
+            adapter: AdapterKind::Amber,
+            ..
+        })
+    ));
+
+    // When rex/lua has a module, auto-detection picks rex/lua.
+    fs::write(rex_lua_dir.path().join("rex/lua/only-in-lua.lua"), "return {}").unwrap();
+    let res = registry
+        .resolve(
+            &PluginId::new("only-in-lua").unwrap(),
+            &dummy_spec("github:alice/only-in-lua", AdapterPreference::Auto),
+            rex_lua_dir.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(res.adapter, AdapterKind::Amber);
+    assert_eq!(res.lua_paths, vec![rex_lua_dir.path().join("rex/lua")]);
+    assert_eq!(res.entry.as_deref(), Some("only-in-lua"));
+    assert_eq!(res.name, "alice/only-in-lua");
+
+    // 2. lua/ takes precedence over rex/ (like arrokh/rex-annotation).
+    let lua_and_rex = TempDir::new().unwrap();
+    fs::create_dir_all(lua_and_rex.path().join("lua/rex-annotation")).unwrap();
+    fs::create_dir_all(lua_and_rex.path().join("rex")).unwrap();
+    fs::write(
+        lua_and_rex.path().join("lua/rex-annotation/init.lua"),
+        "return {}",
+    )
+    .unwrap();
+    fs::write(lua_and_rex.path().join("rex/annotate.lua"), "return {}").unwrap();
+    let res = registry
+        .resolve(
+            &PluginId::new("rex-annotation").unwrap(),
+            &dummy_spec("github:arrokh/rex-annotation", AdapterPreference::Auto),
+            lua_and_rex.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(res.adapter, AdapterKind::Amber);
+    assert_eq!(res.lua_paths, vec![lua_and_rex.path().join("lua")]);
+    assert_eq!(res.entry.as_deref(), Some("rex-annotation"));
+    assert_eq!(res.name, "arrokh/rex-annotation");
+
+    // 3. Single-file rex/<main>.lua fallback when neither rex/lua nor lua exists.
+    let single_rex = TempDir::new().unwrap();
+    fs::create_dir_all(single_rex.path().join("rex")).unwrap();
+    fs::write(single_rex.path().join("rex/my_single.lua"), "return {}").unwrap();
+    let mut spec = dummy_spec("github:alice/my_single.rex", AdapterPreference::Auto);
+    let res = registry
+        .resolve(
+            &PluginId::new("custom-id").unwrap(),
+            &spec,
+            single_rex.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(res.adapter, AdapterKind::Amber);
+    assert_eq!(res.lua_paths, vec![single_rex.path().join("rex")]);
+    assert_eq!(res.entry.as_deref(), Some("my_single"));
+    assert_eq!(res.name, "alice/my_single.rex");
+
+    // Dotted main module under rex/ also detects and resolves.
+    let dotted_rex = TempDir::new().unwrap();
+    fs::create_dir_all(dotted_rex.path().join("rex/pkg")).unwrap();
+    fs::write(dotted_rex.path().join("rex/pkg/tool.lua"), "return {}").unwrap();
+    spec.main = Some("pkg.tool".to_string());
+    let res = registry
+        .resolve(
+            &PluginId::new("tool").unwrap(),
+            &spec,
+            dotted_rex.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(res.adapter, AdapterKind::Amber);
+    assert_eq!(res.entry.as_deref(), Some("pkg.tool"));
+    assert_eq!(res.module_prefixes, vec!["pkg"]);
+
+    // 4. Calibration: a repo with root init.lua and non-Lua files under rex/ must resolve as Raw, not Amber.
+    let raw_with_rex_assets = TempDir::new().unwrap();
+    fs::write(raw_with_rex_assets.path().join("init.lua"), "return {}").unwrap();
+    fs::create_dir_all(raw_with_rex_assets.path().join("rex")).unwrap();
+    fs::write(raw_with_rex_assets.path().join("rex/README.md"), "docs").unwrap();
+    let res = registry
+        .resolve(
+            &PluginId::new("raw-assets").unwrap(),
+            &dummy_spec("github:alice/raw-assets", AdapterPreference::Auto),
+            raw_with_rex_assets.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(res.adapter, AdapterKind::Raw);
+    assert_eq!(res.entry.as_deref(), Some("init"));
+
+    // 5. Calibration: a repo with rex-plugin.toml and rex/foo.lua still resolves as Native first.
+    let native_with_rex = TempDir::new().unwrap();
+    fs::create_dir_all(native_with_rex.path().join("rex")).unwrap();
+    fs::write(native_with_rex.path().join("rex/foo.lua"), "return {}").unwrap();
+    fs::write(
+        native_with_rex.path().join("rex-plugin.toml"),
+        "schema = 1\nname = \"native-first\"\n[lua]\nentry = \"rex/foo.lua\"\npaths = [\"rex\"]\n",
+    )
+    .unwrap();
+    let res = registry
+        .resolve(
+            &PluginId::new("native-first").unwrap(),
+            &dummy_spec("github:alice/native-first", AdapterPreference::Auto),
+            native_with_rex.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(res.adapter, AdapterKind::Native);
+}
+
+#[test]
+fn amber_subdir_context_and_same_name_tag_branch_migration_via_exact_commit() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+
+    // Monorepo layout: subdir plugin using single-file rex/<main>.lua
+    fs::create_dir_all(upstream.path().join("panes/roadmap/rex")).unwrap();
+    fs::write(
+        upstream.path().join("panes/roadmap/rex/agent_roadmap.lua"),
+        "local M = {}\nfunction M.setup(opts, ctx)\n  M.tag = 'v1'\n  M.opts = opts\n  M.ctx = ctx\nend\nreturn M\n",
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "initial tag commit"]);
+    let tag_commit = rexipe::git::GitRunner::rev_parse_head(upstream.path()).unwrap();
+    run_git(upstream.path(), &["tag", "release"]);
+
+    // Create a branch with the SAME name ("release") pointing to a newer commit.
+    run_git(upstream.path(), &["switch", "-c", "release"]);
+    fs::write(
+        upstream.path().join("panes/roadmap/rex/agent_roadmap.lua"),
+        "local M = {}\nfunction M.setup(opts, ctx)\n  M.tag = 'branch'\n  M.opts = opts\n  M.ctx = ctx\nend\nreturn M\n",
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "branch release commit"]);
+    let branch_commit = rexipe::git::GitRunner::rev_parse_head(upstream.path()).unwrap();
+    assert_ne!(tag_commit, branch_commit);
+    run_git(upstream.path(), &["switch", "main"]);
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+
+    // 1. Migrating from Amber when tag and branch share the name "release":
+    // pinning the exact locked commit from amber-lock.json checks out the exact tag commit.
+    fs::write(
+        &paths.config_path,
+        format!(
+            "schema = 1\n[settings]\nauto_reload = false\nui_actions = false\n[plugins.roadmap]\nsource = \"git:{}@panes/roadmap\"\nversion = \"{tag_commit}\"\nmain = \"agent_roadmap\"\nopts = {{ title = \"Roadmap\" }}\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+
+    let lock = load_lockfile(&paths.lockfile_path).unwrap().unwrap();
+    let entry = lock.find(&PluginId::new("roadmap").unwrap()).unwrap();
+    assert_eq!(entry.rev, tag_commit);
+    assert_eq!(entry.subdir, "panes/roadmap");
+    assert_eq!(entry.adapter, AdapterKind::Amber);
+
+    let checkout_dir = paths.store_dir().join("roadmap");
+    let module_dir = checkout_dir.join("panes/roadmap");
+    assert_eq!(
+        rexipe::git::GitRunner::rev_parse_head(&checkout_dir).unwrap(),
+        tag_commit
+    );
+
+    let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest.contains(&format!("commit = \"{tag_commit}\"")));
+    assert!(manifest.contains(&format!(
+        "checkout_dir = \"{}\"",
+        checkout_dir.display()
+    )));
+    assert!(manifest.contains(&format!(
+        "module_dir = \"{}\"",
+        module_dir.display()
+    )));
+    assert!(manifest.contains("entry = \"agent_roadmap\""));
+    assert!(manifest.contains(&format!("lua_paths = {{ \"{}\" }}", module_dir.join("rex").display())));
+
+    // Locked sync stays reproducible at that exact commit.
+    cmd_sync(&paths, true, true).unwrap();
+
+    // 2. Contrast: switching to version = "release" in rexipe resolves origin/release (branch_commit),
+    // confirming why migration instructions require exact commit pinning first.
+    fs::write(
+        &paths.config_path,
+        format!(
+            "schema = 1\n[settings]\nauto_reload = false\nui_actions = false\n[plugins.roadmap]\nsource = \"git:{}@panes/roadmap\"\nversion = \"release\"\nmain = \"agent_roadmap\"\nopts = {{ title = \"Roadmap\" }}\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    assert_eq!(
+        rexipe::git::GitRunner::rev_parse_head(&checkout_dir).unwrap(),
+        branch_commit
+    );
+    let manifest_branch = fs::read_to_string(paths.manifest_path()).unwrap();
+    assert!(manifest_branch.contains(&format!("commit = \"{branch_commit}\"")));
 }

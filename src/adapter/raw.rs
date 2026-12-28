@@ -1,6 +1,6 @@
 use crate::adapter::{
-    effective_build_cmd, merge_deps, module_prefix_from_entry, resolve_config_file, AdapterError,
-    PluginAdapter,
+    effective_build_cmd, merge_deps, module_prefix_from_entry, plugin_context_name,
+    resolve_config_file, AdapterError, PluginAdapter,
 };
 use crate::model::config::UserPluginSpec;
 use crate::model::ir::{AdapterKind, ResolvedPlugin};
@@ -55,14 +55,17 @@ impl PluginAdapter for RawLuaAdapter {
 
         Ok(ResolvedPlugin {
             id: id.clone(),
+            name: plugin_context_name(id, spec),
             adapter: AdapterKind::Raw,
             lua_paths: vec![root.to_path_buf()],
             entry: Some(entry),
             module_prefixes: vec![prefix],
             opts: spec.opts.clone(),
             config_file: resolve_config_file(spec, config_dir),
+            checkout_dir: root.to_path_buf(),
             plugin_dir: root.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
+            commit: None,
             event_script: None,
             rex_api: None,
             blocks: Vec::new(),

@@ -357,11 +357,16 @@ local function load_single_plugin(record)
     error("unknown adapter '" .. tostring(adapter) .. "'")
   end
 
+  local module_dir = plugin.module_dir or plugin.plugin_dir
+  local checkout_dir = plugin.checkout_dir or module_dir
   local ctx = {
     id = plugin.id,
+    name = plugin.name or plugin.id,
     adapter = adapter,
-    dir = plugin.plugin_dir,
+    dir = checkout_dir,
+    module_dir = module_dir,
     plugin_dir = plugin.plugin_dir,
+    commit = plugin.commit,
     data_dir = plugin.data_dir,
     bin_dir = plugin.bin_dir or (plugin.data_dir and (plugin.data_dir .. "/bin")) or nil,
     rex = rex,
