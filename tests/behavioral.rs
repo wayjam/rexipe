@@ -4,10 +4,10 @@ use rexipe::commands::{
     cmd_remove_many, cmd_rollback, cmd_set_plugin_flag, cmd_sync, cmd_sync_with_options,
     cmd_update, load_lockfile, load_user_config, InitLuaStatus, PluginBoolField, RuntimePaths,
 };
-use rexipe::fs_util::ProcessLock;
 use rexipe::config_edit::{add_plugin_to_toml, remove_plugin_from_toml};
 use rexipe::deps::{sort_resolved_plugins, DepsError};
 use rexipe::error::RexipeError;
+use rexipe::fs_util::ProcessLock;
 use rexipe::git::{compute_build_cmd_hash, compute_tree_hash};
 use rexipe::manifest_gen::render_manifest_lua;
 use rexipe::model::config::{AdapterPreference, UserConfig, UserPluginSpec};
@@ -202,7 +202,11 @@ fn adapter_registry_resolves_all_four_tiers_and_respects_overrides() {
     let amber_dir = TempDir::new().unwrap();
     fs::create_dir_all(amber_dir.path().join("rex/lua/my-mod")).unwrap();
     fs::create_dir_all(amber_dir.path().join("lua/fallback-mod")).unwrap();
-    fs::write(amber_dir.path().join("rex/lua/my-mod/init.lua"), "return {}").unwrap();
+    fs::write(
+        amber_dir.path().join("rex/lua/my-mod/init.lua"),
+        "return {}",
+    )
+    .unwrap();
     fs::write(
         amber_dir.path().join("lua/fallback-mod/init.lua"),
         "return {}",
@@ -329,7 +333,10 @@ fn toml_edit_preserves_comments_on_add_and_remove() {
 
     let removed = remove_plugin_from_toml(&added, &id).unwrap();
     assert!(removed.contains("# Top comment"));
-    assert!(!UserConfig::parse_toml(&removed).unwrap().plugins.contains_key(&id));
+    assert!(!UserConfig::parse_toml(&removed)
+        .unwrap()
+        .plugins
+        .contains_key(&id));
 }
 
 #[test]
@@ -384,9 +391,7 @@ fn e2e_local_git_sync_locked_and_semver_update() {
     let repo_url = format!("git:{}", upstream.path().display());
     fs::write(
         &cfg_path,
-        format!(
-            "schema = 1\n[plugins.hello]\nsource = \"{repo_url}\"\nversion = \"^0.1.0\"\n"
-        ),
+        format!("schema = 1\n[plugins.hello]\nsource = \"{repo_url}\"\nversion = \"^0.1.0\"\n"),
     )
     .unwrap();
 
@@ -787,11 +792,9 @@ fn optional_edges_only_order_present_plugins_and_report_cycles() {
 
 #[test]
 fn deps_distinguishes_missing_and_disabled_dependencies() {
-    let missing_err = sort_resolved_plugins(
-        vec![dummy_resolved("app", &["ghost"])],
-        &BTreeSet::new(),
-    )
-    .unwrap_err();
+    let missing_err =
+        sort_resolved_plugins(vec![dummy_resolved("app", &["ghost"])], &BTreeSet::new())
+            .unwrap_err();
     assert_eq!(
         missing_err,
         DepsError::MissingDependency {
@@ -1124,7 +1127,10 @@ fn init_is_idempotent_and_respects_readonly_init_lua() {
     let second = cmd_init(&paths, false).unwrap();
     assert!(!second.config_created);
     assert_eq!(second.init_lua_status, InitLuaStatus::AlreadyConfigured);
-    assert_eq!(fs::read_to_string(&first.init_lua_path).unwrap(), init_content);
+    assert_eq!(
+        fs::read_to_string(&first.init_lua_path).unwrap(),
+        init_content
+    );
 
     // Appending to existing init.lua without rexipe snippet preserves existing code.
     let work2 = TempDir::new().unwrap();
@@ -1155,7 +1161,10 @@ fn init_is_idempotent_and_respects_readonly_init_lua() {
         };
         let ro = cmd_init(&paths3, true).unwrap();
         assert_eq!(ro.init_lua_status, InitLuaStatus::ReadonlySkipped);
-        assert_eq!(fs::read_to_string(&target_init).unwrap(), "-- managed by nix\n");
+        assert_eq!(
+            fs::read_to_string(&target_init).unwrap(),
+            "-- managed by nix\n"
+        );
     }
 }
 
@@ -1366,7 +1375,10 @@ entry = "events/main.lua"
             dir.path(),
         )
         .unwrap();
-    let svc = resolved.service.as_ref().expect("events should normalize to service");
+    let svc = resolved
+        .service
+        .as_ref()
+        .expect("events should normalize to service");
     assert_eq!(svc.kind, ServiceKind::RexScript);
     assert_eq!(svc.command[0], "rex");
     assert_eq!(svc.command[1], "do");
@@ -1437,7 +1449,11 @@ fn dev_override_bypasses_lockfile_and_points_manifest_to_local_checkout() {
         "schema = 1\nname = \"tool\"\n[lua]\nentry = \"src/tool/init.lua\"\npaths = [\"src\"]\n",
     )
     .unwrap();
-    fs::write(upstream.path().join("src/tool/init.lua"), "return { v = 1 }\n").unwrap();
+    fs::write(
+        upstream.path().join("src/tool/init.lua"),
+        "return { v = 1 }\n",
+    )
+    .unwrap();
     run_git(upstream.path(), &["add", "."]);
     run_git(upstream.path(), &["commit", "-m", "v1"]);
 
@@ -1648,7 +1664,9 @@ dest = "bin/my-block"
     .unwrap();
 
     cmd_sync(&paths, false, true).unwrap();
-    let expected_dest = paths.plugin_data_dir(&PluginId::new("rel-plugin").unwrap()).join("bin/my-block");
+    let expected_dest = paths
+        .plugin_data_dir(&PluginId::new("rel-plugin").unwrap())
+        .join("bin/my-block");
     assert!(expected_dest.is_file());
     let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
     assert!(manifest.contains(&expected_dest.to_string_lossy().into_owned()));
@@ -1686,7 +1704,10 @@ dest = "bin/bad-bin"
         cmd_sync(&paths, false, true),
         Err(RexipeError::Drift(msg)) if msg.contains("sha256 mismatch")
     ));
-    assert!(!paths.plugin_data_dir(&PluginId::new("bad-rel").unwrap()).join("bin/bad-bin").exists());
+    assert!(!paths
+        .plugin_data_dir(&PluginId::new("bad-rel").unwrap())
+        .join("bin/bad-bin")
+        .exists());
 }
 
 #[test]
@@ -1699,7 +1720,10 @@ fn concurrent_sync_and_update_across_multiple_git_plugins() {
         fs::write(repo.path().join("init.lua"), "return {}\n").unwrap();
         run_git(repo.path(), &["add", "."]);
         run_git(repo.path(), &["commit", "-m", "init"]);
-        cfg.push_str(&format!("[plugins.{name}]\nsource = \"git:{}\"\n", repo.path().display()));
+        cfg.push_str(&format!(
+            "[plugins.{name}]\nsource = \"git:{}\"\n",
+            repo.path().display()
+        ));
         repos.push(repo);
     }
 
@@ -1792,7 +1816,10 @@ fn transactional_sync_auto_rolls_back_on_failed_rex_config_check() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("rolled back"), "stderr was: {stderr}");
 
-    assert_eq!(fs::read_to_string(paths.manifest_path()).unwrap(), good_manifest);
+    assert_eq!(
+        fs::read_to_string(paths.manifest_path()).unwrap(),
+        good_manifest
+    );
 }
 
 #[test]
@@ -1846,7 +1873,10 @@ fn manual_rollback_restores_manifest_lockfile_and_git_checkout() {
     assert!(report.manifest_restored);
     assert!(report.lockfile_restored);
     assert_eq!(report.checkouts_restored, vec!["app"]);
-    assert_eq!(fs::read_to_string(paths.manifest_path()).unwrap(), manifest_v1);
+    assert_eq!(
+        fs::read_to_string(paths.manifest_path()).unwrap(),
+        manifest_v1
+    );
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_v1);
 
     let head = String::from_utf8(
@@ -1866,7 +1896,10 @@ fn manual_rollback_restores_manifest_lockfile_and_git_checkout() {
     cmd_sync(&paths, true, true).unwrap();
     cmd_rollback(&paths, true).unwrap();
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_v2);
-    assert_eq!(fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(), "return { v = 2 }\n");
+    assert_eq!(
+        fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(),
+        "return { v = 2 }\n"
+    );
 }
 
 #[cfg(unix)]
@@ -1881,9 +1914,14 @@ fn failed_update_restores_checkout_and_reports_incomplete_recovery() {
         lockfile_path: work.path().join("plugins.lock"),
         data_dir: work.path().join("data"),
     };
-    fs::write(&paths.config_path, format!(
-        "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n", upstream.path().display()
-    )).unwrap();
+    fs::write(
+        &paths.config_path,
+        format!(
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
     let publish = |lua: &str| {
         fs::write(upstream.path().join("init.lua"), lua).unwrap();
         run_git(upstream.path(), &["add", "."]);
@@ -1895,30 +1933,54 @@ fn failed_update_restores_checkout_and_reports_incomplete_recovery() {
     let manifest = fs::read(paths.manifest_path()).unwrap();
     publish("error('bad plugin')");
     let rex = work.path().join("rex");
-    fs::write(&rex, r#"#!/bin/sh
+    fs::write(
+        &rex,
+        r#"#!/bin/sh
 if [ "$1 $2" = 'config check' ]; then
     if [ "$BLOCK" = yes ]; then mv data/manifest.lua new.lua && mkdir data/manifest.lua; fi
     echo rejected >&2
     exit 1
 fi
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&rex, fs::Permissions::from_mode(0o755)).unwrap();
     for block in ["no", "yes"] {
         let output = Command::new(env!("CARGO_BIN_EXE_rexipe"))
             .current_dir(work.path())
-            .env("PATH", format!("{}:{}", work.path().display(), std::env::var("PATH").unwrap()))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    work.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
             .env("BLOCK", block)
-            .arg("--config").arg(&paths.config_path)
-            .arg("--lockfile").arg(&paths.lockfile_path)
-            .arg("--data-dir").arg(&paths.data_dir)
+            .arg("--config")
+            .arg(&paths.config_path)
+            .arg("--lockfile")
+            .arg(&paths.lockfile_path)
+            .arg("--data-dir")
+            .arg(&paths.data_dir)
             .arg("update")
-            .output().unwrap();
+            .output()
+            .unwrap();
         let err = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success() && err.contains("rejected"), "{err}");
-        assert_eq!(fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(), "return {}");
+        assert!(
+            !output.status.success() && err.contains("rejected"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(),
+            "return {}"
+        );
         assert_eq!(fs::read(&paths.lockfile_path).unwrap(), lock);
         if block == "yes" {
-            assert!(err.contains("manifest") && !err.contains("rolled back"), "{err}");
+            assert!(
+                err.contains("manifest") && !err.contains("rolled back"),
+                "{err}"
+            );
         } else {
             assert_eq!(fs::read(paths.manifest_path()).unwrap(), manifest);
         }
@@ -1928,7 +1990,10 @@ fi
     fs::write(upstream.path().join("rex-plugin.toml"), "[broken").unwrap();
     publish("return {broken=true}");
     assert!(cmd_update(&paths, None, true).is_err());
-    assert_eq!(fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(), "return {}");
+    assert_eq!(
+        fs::read_to_string(paths.store_dir().join("app/init.lua")).unwrap(),
+        "return {}"
+    );
 }
 
 #[test]
@@ -2010,16 +2075,16 @@ fn transitive_deps_survive_clean_and_pass_doctor_list_and_update() {
         assert!(cmd_clean(&paths, true, false, &[]).is_err());
         assert!(paths.store_dir().join("core-lib/rex-plugin.toml").is_file());
         assert_eq!(fs::read(&lock_path).unwrap(), lock);
-        assert!(cmd_list(&paths).unwrap().iter().any(|item| item.id == "app"));
+        assert!(cmd_list(&paths)
+            .unwrap()
+            .iter()
+            .any(|item| item.id == "app"));
     }
 
     cmd_remove(&paths, "app", true).unwrap();
     let clean2 = cmd_clean(&paths, true, false, &[]).unwrap();
     assert_eq!(clean2.pruned_lock_entries, vec!["core-lib"]);
-    assert!(clean2
-        .removed_dirs
-        .iter()
-        .any(|p| p.ends_with("core-lib")));
+    assert!(clean2.removed_dirs.iter().any(|p| p.ends_with("core-lib")));
 }
 
 #[test]
@@ -2059,7 +2124,10 @@ fn remove_edits_included_fragment_file_and_rejects_readonly() {
         let store_frag = work.path().join("store-frag.toml");
         fs::write(
             &store_frag,
-            format!("[plugins.gamma]\nsource = \"path:{}\"\n", beta_dir.display()),
+            format!(
+                "[plugins.gamma]\nsource = \"path:{}\"\n",
+                beta_dir.display()
+            ),
         )
         .unwrap();
         let link_frag = plugins_d.join("30-gamma.toml");
@@ -2140,8 +2208,12 @@ fn build_preserves_and_builds_transitive_dependencies() {
     assert_eq!(app_build.built[0].id, "app");
 
     let manifest = fs::read_to_string(paths.manifest_path()).unwrap();
-    let core_pos = manifest.find("id = \"core-lib\"").expect("transitive dep kept in manifest");
-    let app_pos = manifest.find("id = \"app\"").expect("app present in manifest");
+    let core_pos = manifest
+        .find("id = \"core-lib\"")
+        .expect("transitive dep kept in manifest");
+    let app_pos = manifest
+        .find("id = \"app\"")
+        .expect("app present in manifest");
     assert!(core_pos < app_pos);
 }
 
@@ -2199,7 +2271,10 @@ fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
     let lock1 = load_lockfile(&lock_path).unwrap().unwrap();
     let locked_tool = lock1.find(&PluginId::new("tool").unwrap()).unwrap();
     assert_eq!(
-        locked_tool.release_assets.get(&platform).map(String::as_str),
+        locked_tool
+            .release_assets
+            .get(&platform)
+            .map(String::as_str),
         Some(format!("sha256:{sha_v1}").as_str())
     );
 
@@ -2335,7 +2410,11 @@ fn transitive_dependency_semver_conflicts_and_intersections() {
             ),
         )
         .unwrap();
-        fs::write(repo.path().join(format!("src/{name}/init.lua")), "return {}\n").unwrap();
+        fs::write(
+            repo.path().join(format!("src/{name}/init.lua")),
+            "return {}\n",
+        )
+        .unwrap();
         run_git(repo.path(), &["add", "."]);
         run_git(repo.path(), &["commit", "-m", "init"]);
         repo
@@ -2367,7 +2446,9 @@ fn transitive_dependency_semver_conflicts_and_intersections() {
     cmd_sync(&paths, false, true).unwrap();
     let lock = load_lockfile(&lock_path).unwrap().unwrap();
     assert_eq!(
-        lock.find(&PluginId::new("lib").unwrap()).unwrap().resolved_version,
+        lock.find(&PluginId::new("lib").unwrap())
+            .unwrap()
+            .resolved_version,
         "1.3.0"
     );
 
@@ -2452,9 +2533,15 @@ fn outdated_dry_run_and_flag_toggles_work_without_side_effects() {
 
 #[test]
 fn launchctl_active_parser_and_plist_path_inheritance() {
-    assert!(parse_launchctl_print_active("gui/501/dev.rexipe.service.x = {\n\tstate = running\n\tpid = 4210\n}\n"));
-    assert!(!parse_launchctl_print_active("gui/501/dev.rexipe.service.x = {\n\tstate = not running\n\tlast exit code = 1\n}\n"));
-    assert!(!parse_launchctl_print_active("gui/501/dev.rexipe.service.x = {\n\tstate = waiting\n}\n"));
+    assert!(parse_launchctl_print_active(
+        "gui/501/dev.rexipe.service.x = {\n\tstate = running\n\tpid = 4210\n}\n"
+    ));
+    assert!(!parse_launchctl_print_active(
+        "gui/501/dev.rexipe.service.x = {\n\tstate = not running\n\tlast exit code = 1\n}\n"
+    ));
+    assert!(!parse_launchctl_print_active(
+        "gui/501/dev.rexipe.service.x = {\n\tstate = waiting\n}\n"
+    ));
 
     let svc = rexipe::model::ir::ResolvedService {
         kind: ServiceKind::Process,
@@ -2501,7 +2588,8 @@ fn remove_many_removes_multiple_plugins_in_one_transaction() {
     .unwrap();
 
     cmd_sync(&paths, false, true).unwrap();
-    let report = cmd_remove_many(&paths, &["alpha".to_string(), "gamma".to_string()], true).unwrap();
+    let report =
+        cmd_remove_many(&paths, &["alpha".to_string(), "gamma".to_string()], true).unwrap();
     assert_eq!(report.synced, vec!["beta"]);
     let cfg = load_user_config(&cfg_path).unwrap();
     let remaining: Vec<&str> = cfg.plugins.keys().map(PluginId::as_str).collect();

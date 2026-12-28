@@ -92,10 +92,7 @@ pub fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), RexipeError
     }
     let tmp = unique_temp_path(path);
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(content)?;
         file.sync_all()?;
         Ok(())

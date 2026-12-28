@@ -56,7 +56,9 @@ pub fn check_rex_api_constraint(constraint: &str, rev: u32) -> Result<bool, Stri
     for raw_clause in trimmed.split(',') {
         let clause = raw_clause.trim();
         if clause.is_empty() {
-            return Err(format!("invalid empty clause in rex_api constraint '{constraint}'"));
+            return Err(format!(
+                "invalid empty clause in rex_api constraint '{constraint}'"
+            ));
         }
 
         let (op, num_str) = if let Some(n) = clause.strip_prefix(">=") {

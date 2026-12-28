@@ -416,6 +416,7 @@ local function register(manifest)
   for id, state in pairs(manifest.inactive or {}) do
     records[id] = { state = state, load_phase = state, plugin = { id = id } }
   end
+  local block_modules = { rexipe_manager = "com.rexipe" }
   for _, plugin in ipairs(manifest.plugins) do
     if records[plugin.id] then error("duplicate plugin '" .. plugin.id .. "'") end
     local raw_init = plugin.adapter == "raw" and plugin.entry == "init"
@@ -428,6 +429,17 @@ local function register(manifest)
         error("module '" .. prefix .. "' already exists for plugin '" .. plugin.id .. "'")
       end
       owners[prefix] = plugin.id
+    end
+    for _, block in ipairs(plugin.blocks or {}) do
+      if block.kind == "lua" and block.enabled ~= false and type(block.script) == "string" then
+        local mod = block.script:match("([^./\\]+)%.lua$")
+        if mod then
+          if block_modules[mod] then
+            error("Lua block module conflict '" .. mod .. "' between '" .. block_modules[mod] .. "' and '" .. plugin.id .. "'")
+          end
+          block_modules[mod] = plugin.id
+        end
+      end
     end
     records[plugin.id] = {
       plugin = plugin, state = "registered", load_phase = "registered",
