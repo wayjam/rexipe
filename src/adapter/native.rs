@@ -1,6 +1,6 @@
 use crate::adapter::{
-    effective_build_cmd, effective_build_outputs, merge_deps, module_prefix_from_entry, plugin_context_name,
-    resolve_config_file, AdapterError, PluginAdapter,
+    effective_build_outputs, effective_build_steps, merge_deps, module_prefix_from_entry,
+    plugin_context_name, resolve_config_file, AdapterError, PluginAdapter,
 };
 use crate::model::config::UserPluginSpec;
 use crate::model::ir::{
@@ -417,14 +417,14 @@ impl PluginAdapter for NativeAdapter {
             }
         }
 
-        let build_cmd = effective_build_cmd(spec, manifest.build.cmd);
+        let build_steps = effective_build_steps(spec, manifest.build.cmd.as_ref());
         let build_outputs = effective_build_outputs(
             id,
             AdapterKind::Native,
             spec,
             root,
             data_dir,
-            build_cmd.is_some(),
+            !build_steps.is_empty(),
             &manifest.build.outputs,
         )?;
 
@@ -448,7 +448,7 @@ impl PluginAdapter for NativeAdapter {
             release_asset,
             release_asset_hashes,
             transitive_deps: manifest.dependencies,
-            build_cmd,
+            build_steps,
             build_outputs,
             required_bins: manifest.requires.bins,
             deps: merge_deps(&spec.deps, &all_manifest_deps),

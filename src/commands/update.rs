@@ -12,7 +12,7 @@ use crate::build_state::evaluate_build_readiness;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::{
-    cleanup_stale_clone_staging_dirs, compute_build_cmd_hash, compute_git_tree_hash,
+    cleanup_stale_clone_staging_dirs, compute_build_steps_hash, compute_git_tree_hash,
     CheckoutStatus, GitRunner,
 };
 use crate::model::config::{TargetOs, UserPluginSpec};
@@ -298,7 +298,7 @@ pub(super) fn update(
                         let mut resolved =
                             registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
                         check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
-                        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                        let build_hash = compute_build_steps_hash(resolved.build_steps());
                         let detail;
                         resolved.checkout_dir = repo_dir.clone();
                         if let Some(entry) = &locked_entry {
@@ -399,7 +399,7 @@ pub(super) fn update(
                         resolved.checkout_dir = repo_dir.clone();
                         resolved.commit = Some(new_rev.clone());
                         check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
-                        let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                        let build_hash = compute_build_steps_hash(resolved.build_steps());
                         let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
 
                         let built_rev = if build_hash.is_empty() {

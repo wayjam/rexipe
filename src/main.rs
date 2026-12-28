@@ -8,9 +8,9 @@ use rexipe::commands::{
     cmd_build_with_sink, cmd_clean, cmd_doctor, cmd_history, cmd_init, cmd_list,
     cmd_outdated_with_sink, cmd_remove_many, cmd_rollback, cmd_service_disable,
     cmd_service_enable, cmd_service_run, cmd_service_status, cmd_set_plugin_flag, cmd_sync,
-    cmd_sync_with_sink, cmd_update_with_sink, load_user_config, preview_restore, preview_update,
-    preview_version, BuildOptions, InitLuaStatus, PluginBoolField, RestorePlan, RuntimePaths,
-    VersionPlan,
+    cmd_sync_with_sink, cmd_update_with_sink, diff_update, load_user_config, preview_restore,
+    preview_update, preview_version, BuildOptions, InitLuaStatus, PluginBoolField, RestorePlan,
+    RuntimePaths, VersionPlan,
 };
 use rexipe::error::RexipeError;
 use std::io::IsTerminal;
@@ -103,6 +103,14 @@ enum Commands {
     #[command(hide = true)]
     UpdatePreview {
         ids: Vec<String>,
+    },
+    #[command(hide = true)]
+    UpdateDiff {
+        id: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
     },
     #[command(hide = true)]
     UpdateApply {
@@ -345,7 +353,14 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
                 let plan = cmd_build_plan(&paths, id.as_deref(), force)?;
                 if output.human(&plan) {
                     for item in &plan.entries {
-                        println!("{} at {}: {}", item.id, item.rev, item.cmd);
+                        if item.steps.len() > 1 {
+                            println!("{} at {} ({} steps):", item.id, item.rev, item.steps.len());
+                            for (idx, step) in item.steps.iter().enumerate() {
+                                println!("  [{}/{}] {step}", idx + 1, item.steps.len());
+                            }
+                        } else {
+                            println!("{} at {}: {}", item.id, item.rev, item.cmd);
+                        }
                         if !item.outputs.is_empty() {
                             println!("  outputs: {}", item.outputs.join(", "));
                         }
@@ -408,6 +423,20 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
                     println!("{id}: {reason}");
                 }
                 println!("{}", plan.plan_hash);
+            }
+        }
+        Commands::UpdateDiff { id, from, to } => {
+            let diff = diff_update(&paths, &id, &from, &to)?;
+            if output.human(&diff) {
+                for line in &diff.lines {
+                    println!("{line}");
+                }
+                if diff.truncated {
+                    println!(
+                        "[truncated: {} bytes, limit {} bytes / {} lines]",
+                        diff.captured_bytes, diff.byte_limit, diff.line_limit
+                    );
+                }
             }
         }
         Commands::UpdateApply { ids, expect_plan, no_reload } => {

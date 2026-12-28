@@ -5,7 +5,7 @@ use super::paths::{
 };
 use super::transaction::{collect_active_specs, Discovery};
 use crate::adapter::AdapterRegistry;
-use crate::build_state::{evaluate_build_readiness, BuildStatus};
+use crate::build_state::{evaluate_build_readiness, format_build_cmd_display, BuildStatus};
 use crate::deps::sort_resolved_plugins;
 use crate::error::{CleanupFailure, PostCommitFailure, RexipeError};
 use crate::fs_util::{write_file_atomic, ProcessLock};
@@ -41,11 +41,35 @@ pub struct PluginListItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_build_outputs: Vec<String>,
     pub build_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_steps: Vec<String>,
     pub blocks: Vec<String>,
     pub has_service: bool,
     pub daemon: Option<DaemonStatus>,
     pub plugin_dir: PathBuf,
     pub deps: Vec<String>,
+}
+
+impl PluginListItem {
+    pub fn has_build(&self) -> bool {
+        !self.build_steps.is_empty()
+            || self
+                .build_cmd
+                .as_deref()
+                .is_some_and(|cmd| !cmd.trim().is_empty())
+    }
+
+    pub fn effective_build_steps(&self) -> Vec<&str> {
+        if !self.build_steps.is_empty() {
+            return self.build_steps.iter().map(String::as_str).collect();
+        }
+        self.build_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cmd| !cmd.is_empty())
+            .into_iter()
+            .collect()
+    }
 }
 
 pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError> {
@@ -75,6 +99,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
         let mut build_status = BuildStatus::NotRequired;
         let mut missing_build_outputs = Vec::new();
         let mut build_cmd = None;
+        let mut build_steps = Vec::new();
         let mut blocks = Vec::new();
         let mut has_service = false;
         let mut deps: Vec<String> = spec.deps.iter().map(ToString::to_string).collect();
@@ -92,10 +117,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
                     .collect();
                 has_service = !*is_transitive && resolved.service.is_some();
                 let is_local = is_dev || spec.source.is_local();
-                if !is_local {
-                    build_cmd = resolved.build_cmd.clone();
-                }
-                let rev = if !is_local && build_cmd.is_some() {
+                let rev = if !is_local && resolved.has_build() {
                     Some(GitRunner::validate_checkout(
                         &paths.store_dir().join(id.as_str()),
                     )?)
@@ -107,6 +129,12 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
                 needs_build = readiness.needs_build();
                 build_status = readiness.status;
                 missing_build_outputs = readiness.missing_outputs;
+                if !is_local {
+                    build_cmd = format_build_cmd_display(resolved.build_steps());
+                    if resolved.build_steps.len() > 1 {
+                        build_steps = resolved.build_steps;
+                    }
+                }
             }
         }
 
@@ -128,6 +156,7 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
             build_status,
             missing_build_outputs,
             build_cmd,
+            build_steps,
             blocks,
             has_service,
             daemon: daemon_status(id, &spec.source, has_service),
@@ -366,7 +395,7 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                                             .is_some_and(|m| !m.is_empty());
                                         if has_deps
                                             && !root.join("node_modules").is_dir()
-                                            && resolved.build_cmd.is_none()
+                                            && !resolved.has_build()
                                         {
                                             issues.push(format!(
                                             "plugin '{id}' has package.json dependencies without node_modules; set build = \"npm ci\" in plugins.toml and run 'rexipe build {id} --yes'"

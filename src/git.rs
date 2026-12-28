@@ -21,6 +21,9 @@ const CLONE_MARKER_FILE: &str = ".rexipe-clone-staging";
 const CLONE_MARKER_MAGIC: &str = "rexipe-clone-staging-v1";
 const STAGE_CHECKOUT_DIR: &str = "checkout";
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_PATCH_MAX_BYTES: usize = 128 * 1024;
+pub const DEFAULT_PATCH_MAX_LINES: usize = 2000;
+pub const MAX_PATCH_LINE_BYTES: usize = 4096;
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const SIGTERM_GRACE: Duration = Duration::from_millis(300);
 
@@ -81,6 +84,20 @@ pub struct DiffStatSummary {
     pub insertions: usize,
     pub deletions: usize,
     pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchDiffOutput {
+    pub lines: Vec<String>,
+    pub binary_files: Vec<String>,
+    pub truncated: bool,
+    pub captured_bytes: usize,
+    pub byte_limit: usize,
+    pub line_limit: usize,
+}
+
+pub fn is_full_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn git_network_timeout() -> Duration {
@@ -505,13 +522,28 @@ impl Drop for TempCaptureFile {
     }
 }
 
+pub fn compute_build_steps_hash<S: AsRef<str>>(steps: &[S]) -> String {
+    let trimmed: Vec<&str> = steps
+        .iter()
+        .map(|s| s.as_ref().trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    for (idx, step) in trimmed.iter().enumerate() {
+        if idx > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(step.as_bytes());
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
 pub fn compute_build_cmd_hash(cmd: Option<&str>) -> String {
     match cmd {
-        Some(c) if !c.trim().is_empty() => {
-            let mut hasher = Sha256::new();
-            hasher.update(c.trim().as_bytes());
-            format!("sha256:{}", hex::encode(hasher.finalize()))
-        }
+        Some(c) if !c.trim().is_empty() => compute_build_steps_hash(&[c]),
         _ => String::new(),
     }
 }
@@ -1069,15 +1101,291 @@ impl GitRunner {
         from: &str,
         to: &str,
     ) -> Result<(bool, String), GitError> {
-        let removed = Self::run(Some(repo), &["rev-list", "-1", from, "--not", to])?;
+        let removed = Self::run(
+            Some(repo),
+            &["--no-replace-objects", "rev-list", "-1", from, "--not", to],
+        )?;
         let stat = Self::run_with_timeout(
             Some(repo),
-            &["diff", "--shortstat", from, to, "--"],
+            &[
+                "--no-pager",
+                "--no-replace-objects",
+                "-c",
+                "color.ui=never",
+                "-c",
+                "color.diff=never",
+                "-c",
+                "diff.external=",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--shortstat",
+                from,
+                to,
+                "--",
+            ],
             "diff",
             git_network_timeout(),
             true,
         )?;
         Ok((!removed.is_empty(), stat))
+    }
+
+    fn verify_commit_sha_no_replace(
+        repo: &Path,
+        sha: &str,
+        timeout: Duration,
+    ) -> Result<(), GitError> {
+        let spec = format!("{sha}^{{commit}}");
+        let args = [
+            "--no-pager",
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &spec,
+        ];
+        let resolved = Self::run_with_timeout(Some(repo), &args, "diff", timeout, true)?;
+        if !resolved.eq_ignore_ascii_case(sha) {
+            return Err(GitError::CommandFailed {
+                args: args.join(" "),
+                stderr: format!("expected immutable commit SHA, got non-commit object '{sha}'"),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn unified_patch_bounded(
+        repo: &Path,
+        from: &str,
+        to: &str,
+        byte_limit: usize,
+        line_limit: usize,
+    ) -> Result<PatchDiffOutput, GitError> {
+        Self::unified_patch_bounded_with_timeout(
+            repo,
+            from,
+            to,
+            byte_limit,
+            line_limit,
+            git_network_timeout(),
+        )
+    }
+
+    pub fn unified_patch_bounded_with_timeout(
+        repo: &Path,
+        from: &str,
+        to: &str,
+        byte_limit: usize,
+        line_limit: usize,
+        timeout: Duration,
+    ) -> Result<PatchDiffOutput, GitError> {
+        if !is_full_commit_sha(from) || !is_full_commit_sha(to) {
+            return Err(GitError::CommandFailed {
+                args: format!("diff {from} {to}"),
+                stderr: "expected full 40- or 64-character commit SHAs".into(),
+            });
+        }
+        Self::validate_checkout(repo)?;
+        let started = Instant::now();
+        Self::verify_commit_sha_no_replace(repo, from, timeout)?;
+        let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(1));
+        Self::verify_commit_sha_no_replace(repo, to, remaining)?;
+
+        if from.eq_ignore_ascii_case(to) {
+            return Ok(PatchDiffOutput {
+                lines: Vec::new(),
+                binary_files: Vec::new(),
+                truncated: false,
+                captured_bytes: 0,
+                byte_limit,
+                line_limit,
+            });
+        }
+
+        // Override global/system/repo diff, pager, color, and replace settings via CLI flags
+        // while keeping global auth/proxy/insteadOf intact for blobless partial clones.
+        let args = [
+            "--no-pager",
+            "--no-replace-objects",
+            "-c",
+            "color.ui=never",
+            "-c",
+            "color.diff=never",
+            "-c",
+            "diff.external=",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.relative=false",
+            "-c",
+            "diff.submodule=short",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "-c",
+            "diff.wsErrorHighlight=none",
+            "-c",
+            "diff.interHunkContext=0",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "core.quotepath=true",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--numstat",
+            "--patch",
+            "--unified=3",
+            from,
+            to,
+            "--",
+        ];
+
+        let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(1));
+        Self::run_patch_stream_bounded(repo, &args, remaining, byte_limit, line_limit)
+    }
+
+    fn run_patch_stream_bounded(
+        repo: &Path,
+        args: &[&str],
+        timeout: Duration,
+        byte_limit: usize,
+        line_limit: usize,
+    ) -> Result<PatchDiffOutput, GitError> {
+        use std::sync::mpsc;
+
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            return Err(GitError::Cancelled {
+                operation: "diff".into(),
+                args: args.join(" "),
+            });
+        }
+        let (stderr_capture, stderr_file) = TempCaptureFile::create("stderr")?;
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("LC_ALL", "C")
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .env_remove("GIT_DIFF_OPTS")
+            .env_remove("GIT_PAGER")
+            .env_remove("PAGER")
+            .current_dir(repo)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .args(args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn()?;
+        let _pgid_guard = ActivePgidGuard::register(child.id());
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            terminate_child_process_group(&mut child);
+            return Err(GitError::Cancelled {
+                operation: "diff".into(),
+                args: args.join(" "),
+            });
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| GitError::Spawn(io::Error::other("git diff stdout unavailable")))?;
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_handle = thread::spawn(move || {
+            let result = read_bounded_patch_stream(stdout, byte_limit, line_limit);
+            let _ = done_tx.send(result);
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut reader_result = None;
+        let mut stopped_early = false;
+        let status = loop {
+            if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                terminate_child_process_group(&mut child);
+                let _ = reader_handle.join();
+                return Err(GitError::Cancelled {
+                    operation: "diff".into(),
+                    args: args.join(" "),
+                });
+            }
+            if reader_result.is_none() {
+                if let Ok(res) = done_rx.try_recv() {
+                    let hit_stream_cap = res.as_ref().is_ok_and(|(_, capped)| *capped);
+                    reader_result = Some(res);
+                    if hit_stream_cap {
+                        stopped_early = true;
+                        terminate_child_process_group(&mut child);
+                        break None;
+                    }
+                }
+            }
+            #[cfg(unix)]
+            let exited = child_exited_without_reap(child.id())?;
+            #[cfg(not(unix))]
+            let exited = child.try_wait()?.is_some();
+
+            if exited {
+                #[cfg(unix)]
+                if group_has_live_members(child.id()) {
+                    signal_process_group(child.id(), libc::SIGTERM);
+                    let grace = Instant::now() + Duration::from_millis(50);
+                    while Instant::now() < grace && group_has_live_members(child.id()) {
+                        thread::sleep(PROCESS_POLL_INTERVAL);
+                    }
+                    signal_process_group(child.id(), libc::SIGKILL);
+                }
+                break Some(child.wait()?);
+            }
+            if Instant::now() >= deadline {
+                terminate_child_process_group(&mut child);
+                let _ = reader_handle.join();
+                return Err(GitError::TimedOut {
+                    operation: "diff".into(),
+                    args: args.join(" "),
+                    timeout,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(PROCESS_POLL_INTERVAL));
+        };
+
+        let _ = reader_handle.join();
+        let (patch, hit_stream_cap) = match reader_result {
+            Some(res) => res?,
+            None => done_rx.recv().map_err(|_| {
+                GitError::Spawn(io::Error::other("git diff reader thread terminated"))
+            })??,
+        };
+
+        if stopped_early || hit_stream_cap {
+            return Ok(patch);
+        }
+
+        let status = status.expect("child exited without early stop");
+        if !status.success() {
+            if terminated_by_signal(&status) || CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                return Err(GitError::Cancelled {
+                    operation: "diff".into(),
+                    args: args.join(" "),
+                });
+            }
+            return Err(GitError::CommandFailed {
+                args: args.join(" "),
+                stderr: stderr_capture.read_bounded(),
+            });
+        }
+        Ok(patch)
     }
     pub fn commit_summary(repo: &Path, from: &str, to: &str) -> Vec<String> {
         if from.is_empty() || from == to {
@@ -1157,3 +1465,130 @@ impl GitRunner {
         })
     }
 }
+
+fn read_bounded_patch_stream(
+    mut reader: impl Read,
+    byte_limit: usize,
+    line_limit: usize,
+) -> Result<(PatchDiffOutput, bool), GitError> {
+    let mut lines = Vec::new();
+    let mut binary_files = Vec::new();
+    let mut in_numstat = true;
+    let mut pending = Vec::new();
+    let mut pending_clipped = false;
+    let mut buf = [0u8; 4096];
+    let mut captured_bytes = 0usize;
+    let mut hit_stream_cap = false;
+    let mut any_line_clipped = false;
+
+    'read: loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n] {
+            if lines.len() >= line_limit || captured_bytes >= byte_limit {
+                hit_stream_cap = true;
+                break 'read;
+            }
+            captured_bytes += 1;
+            if byte == b'\n' {
+                if in_numstat {
+                    if pending.is_empty() {
+                        in_numstat = false;
+                    } else if let Some(path) = pending.strip_prefix(b"-\t-\t") {
+                        let path = String::from_utf8_lossy(path);
+                        let (label, clipped) = sanitize_patch_line_bounded(&path, MAX_PATCH_LINE_BYTES);
+                        binary_files.push(label);
+                        any_line_clipped |= clipped;
+                    }
+                    any_line_clipped |= pending_clipped;
+                } else {
+                    any_line_clipped |= push_sanitized_patch_line(&pending, pending_clipped, &mut lines);
+                }
+                pending.clear();
+                pending_clipped = false;
+            } else if pending.len() < MAX_PATCH_LINE_BYTES {
+                pending.push(byte);
+            } else {
+                pending_clipped = true;
+            }
+        }
+    }
+
+    if !in_numstat && (!pending.is_empty() || pending_clipped) {
+        if lines.len() >= line_limit {
+            hit_stream_cap = true;
+        } else if push_sanitized_patch_line(
+            &pending,
+            pending_clipped || hit_stream_cap,
+            &mut lines,
+        ) {
+            any_line_clipped = true;
+        }
+    }
+
+    Ok((
+        PatchDiffOutput {
+            lines,
+            binary_files,
+            truncated: hit_stream_cap || any_line_clipped,
+            captured_bytes,
+            byte_limit,
+            line_limit,
+        },
+        hit_stream_cap,
+    ))
+}
+
+fn push_sanitized_patch_line(
+    raw_bytes: &[u8],
+    raw_clipped: bool,
+    lines: &mut Vec<String>,
+) -> bool {
+    let raw = String::from_utf8_lossy(raw_bytes);
+    let (mut cleaned, sanitize_clipped) =
+        sanitize_patch_line_bounded(raw.strip_suffix('\r').unwrap_or(&raw), MAX_PATCH_LINE_BYTES);
+    let clipped = raw_clipped || sanitize_clipped;
+    if clipped {
+        cleaned.push_str(" [line truncated]");
+    }
+    lines.push(cleaned);
+    clipped
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub(crate) fn sanitize_patch_line_bounded(raw: &str, max_bytes: usize) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    let mut clipped = false;
+    for ch in raw.chars() {
+        if ch == '\t' {
+            if out.len() + 4 > max_bytes {
+                clipped = true;
+                break;
+            }
+            out.push_str("    ");
+        } else if ch.is_control() || is_bidi_control(ch) {
+            let escaped_len: usize = ch.escape_debug().map(char::len_utf8).sum();
+            if out.len() + escaped_len > max_bytes {
+                clipped = true;
+                break;
+            }
+            out.extend(ch.escape_debug());
+        } else {
+            if out.len() + ch.len_utf8() > max_bytes {
+                clipped = true;
+                break;
+            }
+            out.push(ch);
+        }
+    }
+    (out, clipped)
+}
+

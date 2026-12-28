@@ -4,7 +4,9 @@ use super::transaction::{collect_active_specs, Discovery, GenerationBackup};
 use super::update::{update, ExactTarget, UpdateReport, UpdateSelection};
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
-use crate::git::GitRunner;
+use crate::git::{
+    is_full_commit_sha, GitRunner, DEFAULT_PATCH_MAX_BYTES, DEFAULT_PATCH_MAX_LINES,
+};
 use crate::model::config::TargetOs;
 use crate::model::lockfile::LockedPlugin;
 use crate::model::source::{PluginId, VersionTarget};
@@ -34,6 +36,19 @@ pub struct UpdateCandidate {
     pub non_fast_forward: bool,
     pub commits: Vec<String>,
     pub stat: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateDiff {
+    pub id: PluginId,
+    pub from: String,
+    pub to: String,
+    pub lines: Vec<String>,
+    pub binary_files: Vec<String>,
+    pub truncated: bool,
+    pub captured_bytes: usize,
+    pub byte_limit: usize,
+    pub line_limit: usize,
 }
 
 fn prepare(
@@ -159,6 +174,82 @@ pub fn preview_update(
         item.commits = GitRunner::commit_summary(&repo, &item.old_head, &item.new_head);
     }
     Ok(plan)
+}
+
+pub fn diff_update(
+    paths: &RuntimePaths,
+    id: &str,
+    from: &str,
+    to: &str,
+) -> Result<UpdateDiff, RexipeError> {
+    diff_update_with_limits(
+        paths,
+        id,
+        from,
+        to,
+        DEFAULT_PATCH_MAX_BYTES,
+        DEFAULT_PATCH_MAX_LINES,
+    )
+}
+
+pub fn diff_update_with_limits(
+    paths: &RuntimePaths,
+    id: &str,
+    from: &str,
+    to: &str,
+    byte_limit: usize,
+    line_limit: usize,
+) -> Result<UpdateDiff, RexipeError> {
+    let plugin_id = PluginId::new(id)?;
+    if !is_full_commit_sha(from) || !is_full_commit_sha(to) {
+        return Err(RexipeError::Config(
+            "update diff requires full 40- or 64-character commit SHAs".into(),
+        ));
+    }
+    let store_dir = paths.store_dir();
+    let repo = store_dir.join(plugin_id.as_str());
+    let meta = std::fs::symlink_metadata(&repo).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            RexipeError::Config(format!(
+                "managed checkout for plugin '{plugin_id}' does not exist"
+            ))
+        } else {
+            RexipeError::Io {
+                path: repo.clone(),
+                source: err,
+            }
+        }
+    })?;
+    if !meta.file_type().is_dir() {
+        return Err(RexipeError::Config(format!(
+            "managed checkout for plugin '{plugin_id}' is not a directory"
+        )));
+    }
+    let canonical_store = std::fs::canonicalize(&store_dir).map_err(|source| RexipeError::Io {
+        path: store_dir.clone(),
+        source,
+    })?;
+    let canonical_repo = std::fs::canonicalize(&repo).map_err(|source| RexipeError::Io {
+        path: repo.clone(),
+        source,
+    })?;
+    if canonical_repo.parent() != Some(canonical_store.as_path()) {
+        return Err(RexipeError::Config(format!(
+            "checkout for plugin '{plugin_id}' escapes managed store"
+        )));
+    }
+    let patch = GitRunner::unified_patch_bounded(&canonical_repo, from, to, byte_limit, line_limit)?;
+    Ok(UpdateDiff {
+        id: plugin_id,
+        from: from.to_ascii_lowercase(),
+        to: to.to_ascii_lowercase(),
+        lines: patch.lines,
+        binary_files: patch.binary_files,
+        truncated: patch.truncated,
+        captured_bytes: patch.captured_bytes,
+        byte_limit: patch.byte_limit,
+        line_limit: patch.line_limit,
+    })
 }
 
 pub fn apply_update(

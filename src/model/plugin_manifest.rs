@@ -27,6 +27,9 @@ pub enum PluginManifestError {
 
     #[error("invalid build output declaration: {0}")]
     InvalidBuildOutput(String),
+
+    #[error("invalid build command declaration: {0}")]
+    InvalidBuildCommand(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -132,9 +135,63 @@ impl<'de> Deserialize<'de> for BuildOutputSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BuildCommandSpec {
+    Single(String),
+    Steps(Vec<String>),
+}
+
+impl BuildCommandSpec {
+    pub fn validate(&self, field: &str) -> Result<(), String> {
+        match self {
+            Self::Single(cmd) => {
+                if cmd.contains('\0') {
+                    return Err(format!("{field} cannot contain NUL bytes"));
+                }
+                Ok(())
+            }
+            Self::Steps(steps) => {
+                if steps.is_empty() {
+                    return Err(format!(
+                        "{field} array cannot be empty; omit {field} or set {field} = \"\" to disable"
+                    ));
+                }
+                for (idx, step) in steps.iter().enumerate() {
+                    if step.contains('\0') {
+                        return Err(format!("{field}[{idx}] cannot contain NUL bytes"));
+                    }
+                    if step.trim().is_empty() {
+                        return Err(format!("{field}[{idx}] cannot be empty"));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn normalized_steps(&self) -> Vec<String> {
+        match self {
+            Self::Single(cmd) => {
+                let trimmed = cmd.trim();
+                if trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![trimmed.to_string()]
+                }
+            }
+            Self::Steps(steps) => steps
+                .iter()
+                .map(|step| step.trim().to_string())
+                .filter(|step| !step.is_empty())
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BuildSection {
-    pub cmd: Option<String>,
+    pub cmd: Option<BuildCommandSpec>,
     #[serde(default)]
     pub outputs: Vec<BuildOutputSpec>,
 }
@@ -249,6 +306,10 @@ impl NativePluginManifest {
         }
         if manifest.name.trim().is_empty() {
             return Err(PluginManifestError::EmptyName);
+        }
+        if let Some(cmd) = &manifest.build.cmd {
+            cmd.validate("build.cmd")
+                .map_err(PluginManifestError::InvalidBuildCommand)?;
         }
         validate_build_output_specs(&manifest.build.outputs, "build.outputs")
             .map_err(PluginManifestError::InvalidBuildOutput)?;

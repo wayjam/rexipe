@@ -44,6 +44,7 @@ fn sample_plugin(id: &str, needs_build: bool, enabled: bool, pin: bool) -> Plugi
         },
         missing_build_outputs: Vec::new(),
         build_cmd: needs_build.then(|| "sh build.sh".into()),
+        build_steps: Vec::new(),
         blocks: vec![format!("com.example.{id}")],
         has_service: false,
         daemon: None,
@@ -378,6 +379,7 @@ fn build_log_follow_pause_new_counter_and_ansi_parsing() {
                 id: "beta".into(),
                 rev: "abcdef12".into(),
                 cmd: "sh staged.sh".into(),
+                steps: Vec::new(),
                 source: "git:/tmp/raw".into(),
                 cwd: PathBuf::from("/tmp/store/beta"),
                 data_dir: PathBuf::from("/tmp/data/beta"),
@@ -462,6 +464,7 @@ fn approval_requires_contiguous_wrapped_pages_and_resets_on_resize() {
                 id: "example".into(),
                 rev: "abcdef1234567890".into(),
                 cmd: command.clone(),
+                steps: Vec::new(),
                 source: "github:example/example".into(),
                 cwd: "/tmp/plugin".into(),
                 data_dir: "/tmp/data".into(),
@@ -876,6 +879,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
                 id: "added".into(),
                 rev: "abcdef12".into(),
                 cmd: "sh build.sh".into(),
+                steps: Vec::new(),
                 source: "github:example/added".into(),
                 cwd: PathBuf::from("/tmp/store/added"),
                 data_dir: PathBuf::from("/tmp/data/added"),
@@ -915,6 +919,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
                 id: "added".into(),
                 rev: "abcdef12".into(),
                 cmd: "sh build.sh".into(),
+                steps: Vec::new(),
                 source: "github:example/added".into(),
                 cwd: PathBuf::from("/tmp/store/added"),
                 data_dir: PathBuf::from("/tmp/data/added"),
@@ -966,6 +971,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
                 id: "added".into(),
                 rev: "abcdef12".into(),
                 cmd: "sh build.sh".into(),
+                steps: Vec::new(),
                 source: "github:example/added".into(),
                 cwd: PathBuf::from("/tmp/store/added"),
                 data_dir: PathBuf::from("/tmp/data/added"),
@@ -994,6 +1000,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
             built: vec![BuildEntry {
                 id: "added".into(),
                 cmd: "sh build.sh".into(),
+                steps: Vec::new(),
                 rev: "abcdef12".into(),
             }],
             skipped: Vec::new(),
@@ -1124,6 +1131,7 @@ fn list_reconciliation_does_not_overwrite_open_confirm_or_non_list_page() {
                 id: "beta".into(),
                 rev: "abcdef12".into(),
                 cmd: "sh build.sh".into(),
+                steps: Vec::new(),
                 source: "github:example/beta".into(),
                 cwd: PathBuf::from("/tmp/store/beta"),
                 data_dir: PathBuf::from("/tmp/data/beta"),
@@ -1389,4 +1397,186 @@ fn history_view_details_and_targeted_restore_confirm_flow() {
         [Effect::StartQuery(_, JobRequest::List), Effect::PersistState(_)]
     ));
     assert!(state.status.contains("restored alpha to 11111111"));
+}
+
+#[test]
+fn multi_step_build_plan_reviews_all_steps_and_distinguishes_details() {
+    let refresh_id = |effects: Vec<Effect>| {
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::StartQuery(id, JobRequest::List) => Some(id),
+                _ => None,
+            })
+            .expect("missing plugin list refresh")
+    };
+    let mut state = ManagerState::new(false, false);
+    let init = state.init(
+        Viewport {
+            width: 120,
+            height: 24,
+        },
+        None,
+    );
+    let Effect::StartQuery(list_id, JobRequest::List) = init[0] else {
+        panic!("expected list query");
+    };
+    let mut multi = sample_plugin("multi", true, true, false);
+    multi.build_cmd = Some("[1/2] cargo build\n[2/2] npm ci".into());
+    multi.build_steps = vec!["cargo build".into(), "npm ci".into()];
+    state.on_job_event(JobEvent::Finished {
+        job_id: list_id,
+        result: Ok(JobOutcome::List(vec![multi])),
+    });
+
+    let Node::Page { body, .. } = state.render_view() else {
+        panic!("expected Page");
+    };
+    let Node::Split { right, .. } = *body else {
+        panic!("expected Split");
+    };
+    let Node::KvList { lines, .. } = *right else {
+        panic!("expected KvList details");
+    };
+    let detail_text: Vec<String> = lines
+        .iter()
+        .map(|row| row.spans.iter().map(|s| s.text.as_str()).collect())
+        .collect();
+    assert!(
+        detail_text.iter().any(|l| l.contains("Build 1/2") && l.contains("cargo build")),
+        "{detail_text:?}"
+    );
+    assert!(
+        detail_text.iter().any(|l| l.contains("Build 2/2") && l.contains("npm ci")),
+        "{detail_text:?}"
+    );
+
+    state.resize(120, 10);
+    let plan_eff = state.handle_key("b", None);
+    let Effect::StartQuery(plan_id, JobRequest::BuildPlan { .. }) = plan_eff[0] else {
+        panic!("expected BuildPlan query");
+    };
+    state.on_job_event(JobEvent::Finished {
+        job_id: plan_id,
+        result: Ok(JobOutcome::BuildPlan(BuildPlan {
+            target: Some("multi".into()),
+            force: false,
+            plan_hash: "sha256:ordered".into(),
+            entries: vec![BuildPlanItem {
+                id: "multi".into(),
+                rev: "abcdef12".into(),
+                cmd: "[1/2] cargo build\n[2/2] npm ci".into(),
+                steps: vec!["cargo build".into(), "npm ci".into()],
+                source: "github:example/multi".into(),
+                cwd: PathBuf::from("/tmp/store/multi"),
+                data_dir: PathBuf::from("/tmp/data/multi"),
+                outputs: Vec::new(),
+                requires_approval: true,
+            }],
+            skipped: Vec::new(),
+        })),
+    });
+
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let Node::Page { body, hints, .. } = state.render_view() else {
+            panic!("expected Page");
+        };
+        let Node::Confirm { lines, .. } = *body else {
+            panic!("expected Confirm");
+        };
+        seen.extend(lines);
+        if hints.iter().any(|h| h.key == "y") {
+            break;
+        }
+        state.handle_key("j", None);
+    }
+    let joined = seen.join("\n");
+    assert!(joined.contains("Step 1/2: $ cargo build"), "{joined}");
+    assert!(joined.contains("Step 2/2: $ npm ci"), "{joined}");
+
+    let build_eff = state.handle_key("y", None);
+    let Effect::StartWrite(build_id, JobRequest::Build { plan_hash, .. }) = &build_eff[0] else {
+        panic!("expected StartWrite(Build), got {build_eff:?}");
+    };
+    assert_eq!(plan_hash, "sha256:ordered");
+    let after_build = state.on_job_event(JobEvent::Finished {
+        job_id: *build_id,
+        result: Ok(JobOutcome::Build(BuildReport {
+            built: vec![BuildEntry {
+                id: "multi".into(),
+                cmd: "[1/2] cargo build\n[2/2] npm ci".into(),
+                steps: vec!["cargo build".into(), "npm ci".into()],
+                rev: "abcdef12".into(),
+            }],
+            skipped: Vec::new(),
+            reloaded: false,
+        })),
+    });
+    let list_after_build = refresh_id(after_build);
+    let mut still_pending = sample_plugin("multi", true, true, false);
+    still_pending.build_cmd = Some("[1/2] cargo build\n[2/2] npm ci".into());
+    still_pending.build_steps = vec!["cargo build".into(), "npm ci".into()];
+    state.on_job_event(JobEvent::Finished {
+        job_id: list_after_build,
+        result: Ok(JobOutcome::List(vec![still_pending])),
+    });
+    state.handle_key("esc", None);
+
+    // Reconcile pending build review when step boundaries change even if naive newline join matches.
+    assert!(state.handle_key("s", None).is_empty());
+    let start_sync = state.handle_key("y", None);
+    let Effect::StartWrite(sync_id, JobRequest::Sync { .. }) = start_sync[0] else {
+        panic!("expected Sync");
+    };
+    let mut split_a = sample_plugin("multi", true, true, false);
+    split_a.build_cmd = Some("[1/2] echo a\necho b\n[2/2] echo c".into());
+    split_a.build_steps = vec!["echo a\necho b".into(), "echo c".into()];
+    let mut split_b = sample_plugin("multi", true, true, false);
+    split_b.build_cmd = Some("[1/2] echo a\n[2/2] echo b\necho c".into());
+    split_b.build_steps = vec!["echo a".into(), "echo b\necho c".into()];
+
+    let after_sync = state.on_job_event(JobEvent::Finished {
+        job_id: sync_id,
+        result: Ok(JobOutcome::Sync(SyncReport {
+            synced: vec!["multi".into()],
+            skipped: Vec::new(),
+            manifest_path: PathBuf::from("/tmp/manifest.lua"),
+            reloaded: false,
+            dry_run: false,
+            planned: Vec::new(),
+            pending_builds: vec!["multi".into()],
+        })),
+    });
+    let list_id2 = refresh_id(after_sync);
+    state.on_job_event(JobEvent::Finished {
+        job_id: list_id2,
+        result: Ok(JobOutcome::List(vec![split_a])),
+    });
+    assert!(state.handle_key("s", None).is_empty());
+    let start_sync2 = state.handle_key("y", None);
+    let Effect::StartWrite(sync_id2, JobRequest::Sync { .. }) = start_sync2[0] else {
+        panic!("expected second Sync");
+    };
+    let after_sync2 = state.on_job_event(JobEvent::Finished {
+        job_id: sync_id2,
+        result: Ok(JobOutcome::Sync(SyncReport {
+            synced: vec!["multi".into()],
+            skipped: Vec::new(),
+            manifest_path: PathBuf::from("/tmp/manifest.lua"),
+            reloaded: false,
+            dry_run: false,
+            planned: Vec::new(),
+            pending_builds: vec!["multi".into()],
+        })),
+    });
+    let list_id3 = refresh_id(after_sync2);
+    let persisted = state.on_job_event(JobEvent::Finished {
+        job_id: list_id3,
+        result: Ok(JobOutcome::List(vec![split_b])),
+    });
+    let Some(Effect::PersistState(saved)) = persisted.into_iter().next() else {
+        panic!("expected persisted state");
+    };
+    assert_eq!(saved.build_review.as_deref(), Some("multi"));
 }

@@ -6,7 +6,7 @@ pub mod script;
 use crate::build_state::{resolve_build_outputs, ResolvedBuildOutput};
 use crate::model::config::UserPluginSpec;
 use crate::model::ir::{AdapterKind, ResolvedPlugin};
-use crate::model::plugin_manifest::{BuildOutputSpec, PluginManifestError};
+use crate::model::plugin_manifest::{BuildCommandSpec, BuildOutputSpec, PluginManifestError};
 use crate::model::source::{expand_tilde, PluginId};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -120,19 +120,18 @@ pub(crate) fn resolve_config_file(spec: &UserPluginSpec, config_dir: &Path) -> O
     })
 }
 
-pub(crate) fn effective_build_cmd(
+pub(crate) fn effective_build_steps(
     spec: &UserPluginSpec,
-    manifest_build: Option<String>,
-) -> Option<String> {
+    manifest_build: Option<&BuildCommandSpec>,
+) -> Vec<String> {
     if spec.source.is_local() {
-        return None;
+        return Vec::new();
     }
-    match spec.build.as_deref().map(str::trim) {
-        Some("") => None,
-        Some(cmd) => Some(cmd.to_string()),
+    match &spec.build {
+        Some(user_build) => user_build.normalized_steps(),
         None => manifest_build
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty()),
+            .map(BuildCommandSpec::normalized_steps)
+            .unwrap_or_default(),
     }
 }
 

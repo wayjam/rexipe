@@ -4,7 +4,7 @@ use super::paths::{
 };
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
 use super::update::{update, ExactTarget, UpdateSelection};
-use crate::adapter::{effective_build_cmd, AdapterRegistry};
+use crate::adapter::{effective_build_steps, AdapterRegistry};
 use crate::build_state::evaluate_build_readiness;
 use crate::config_edit::{set_and_verify_plugin_target, TargetDeclarationUndo};
 use crate::error::RexipeError;
@@ -782,11 +782,13 @@ fn build_and_validate_restore(
         evaluate_build_readiness(&plugin, Some(&target_lock), Some(&target_lock.rev), false)?
             .needs_build()
     } else {
-        effective_build_cmd(
+        !effective_build_steps(
             spec,
-            target_manifest.and_then(|manifest| manifest.build.cmd),
+            target_manifest
+                .as_ref()
+                .and_then(|manifest| manifest.build.cmd.as_ref()),
         )
-        .is_some()
+        .is_empty()
     };
 
     if needs_build {

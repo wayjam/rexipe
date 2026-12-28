@@ -1,7 +1,7 @@
 use crate::commands::{
     BuildPlan, BuildReport, CleanReport, DoctorReport, HistoryReport, OutdatedEntry,
     PluginListItem, RestorePlan, RestoreReport, RollbackReport, RuntimePaths, ServiceStatusItem,
-    ServiceToggleReport, SyncReport, UpdatePlan, UpdateReport, VersionPlan,
+    ServiceToggleReport, SyncReport, UpdateDiff, UpdatePlan, UpdateReport, VersionPlan,
 };
 use crate::manager::runtime;
 use crate::manager::state::{JobEvent, JobFailure, JobId, JobOutcome, JobRequest, VersionTarget};
@@ -296,6 +296,14 @@ fn build_subcommand_args(paths: &RuntimePaths, req: &JobRequest) -> Vec<OsString
                 args.push("--".into());
             }
             args.extend(ids.iter().map(OsString::from));
+        }
+        JobRequest::UpdateDiff { id, from, to } => {
+            args.push("update-diff".into());
+            args.push("--from".into());
+            args.push(from.into());
+            args.push("--to".into());
+            args.push(to.into());
+            push_plugin_id(&mut args, id);
         }
         JobRequest::ApplyUpdate { ids, plan_hash } => {
             args.push("update-apply".into());
@@ -752,6 +760,9 @@ fn decode_outcome(req: &JobRequest, val: Value) -> Result<JobOutcome, String> {
         JobRequest::PreviewUpdate { .. } => serde_json::from_value::<UpdatePlan>(val)
             .map(JobOutcome::UpdatePreview)
             .map_err(|e| format!("invalid update preview result: {e}")),
+        JobRequest::UpdateDiff { .. } => serde_json::from_value::<UpdateDiff>(val)
+            .map(JobOutcome::UpdateDiff)
+            .map_err(|e| format!("invalid update diff result: {e}")),
         JobRequest::ApplyUpdate { .. } => serde_json::from_value::<UpdateReport>(val)
             .map(JobOutcome::Update)
             .map_err(|e| format!("invalid update result: {e}")),
@@ -985,6 +996,19 @@ mod tests {
         assert_eq!(
             &restore_preview[7..],
             &["restore-preview", "--entry", "42", "alpha"]
+        );
+
+        let diff_args = as_strings(build_subcommand_args(
+            &paths,
+            &JobRequest::UpdateDiff {
+                id: "alpha".into(),
+                from: "a".repeat(40),
+                to: "b".repeat(40),
+            },
+        ));
+        assert_eq!(
+            &diff_args[7..],
+            &["update-diff", "--from", &"a".repeat(40), "--to", &"b".repeat(40), "alpha"]
         );
     }
 

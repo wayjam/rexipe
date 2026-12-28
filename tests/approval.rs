@@ -370,3 +370,316 @@ fn add_sync_update_and_failed_build_report_pending_builds_and_command() {
     assert!(message.contains("echo failing-step >&2; exit 7"), "{message}");
     assert!(message.contains("failing-step"), "{message}");
 }
+
+#[test]
+fn build_command_validation_rejects_empty_and_blank_step_lists() {
+    use rexipe::model::config::{PluginFragment, UserConfig};
+    use rexipe::model::plugin_manifest::NativePluginManifest;
+
+    for bad_toml in [
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = []\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = [\"\"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = [\"echo ok\", \"   \"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = [\"echo ok\", \"bad\\u0000cmd\"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = \"bad\\u0000cmd\"\n",
+    ] {
+        assert!(UserConfig::parse_toml(bad_toml).is_err(), "{bad_toml}");
+        assert!(PluginFragment::parse_toml(bad_toml).is_err(), "{bad_toml}");
+    }
+
+    for bad_manifest in [
+        "schema = 1\nname = \"a\"\n[build]\ncmd = []\n",
+        "schema = 1\nname = \"a\"\n[build]\ncmd = [\"\"]\n",
+        "schema = 1\nname = \"a\"\n[build]\ncmd = [\"echo ok\", \" \"]\n",
+        "schema = 1\nname = \"a\"\n[build]\ncmd = [\"bad\\u0000cmd\"]\n",
+    ] {
+        assert!(
+            NativePluginManifest::parse_toml(bad_manifest).is_err(),
+            "{bad_manifest}"
+        );
+    }
+
+    assert!(UserConfig::parse_toml(
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = \"\"\n",
+    )
+    .is_ok());
+    assert!(UserConfig::parse_toml(
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = [\"cargo build\", \"npm ci\"]\n",
+    )
+    .is_ok());
+    assert!(NativePluginManifest::parse_toml(
+        "schema = 1\nname = \"a\"\n[build]\ncmd = [\"cargo build\", \"npm ci\"]\n",
+    )
+    .is_ok());
+}
+
+#[test]
+fn ordered_build_steps_reject_stale_reorder_and_stop_at_middle_failure() {
+    use rexipe::build_state::{build_receipt_path, BuildStatus};
+    use rexipe::commands::{cmd_list, load_lockfile};
+    use rexipe::git::compute_build_cmd_hash;
+    use rexipe::model::source::PluginId;
+    use serde_json::Value;
+
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::create_dir_all(upstream.path().join("src/multi")).unwrap();
+    fs::write(
+        upstream.path().join(".gitignore"),
+        "step1.txt\nstep2.txt\nfinal.txt\n",
+    )
+    .unwrap();
+    fs::write(
+        upstream.path().join("rex-plugin.toml"),
+        r#"
+schema = 1
+name = "multi"
+
+[lua]
+entry = "src/multi/init.lua"
+paths = ["src"]
+
+[build]
+cmd = [
+  "export REXIPE_TEST_LEAK=1; echo step1 > step1.txt",
+  "if [ -n \"${REXIPE_TEST_LEAK:-}\" ]; then echo shell-leaked >&2; exit 9; fi; if [ -f \"$REXIPE_DATA_DIR/fail-middle\" ]; then echo middle-boom >&2; exit 7; fi; cat step1.txt > step2.txt",
+  "cat step2.txt > final.txt",
+]
+outputs = ["final.txt"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        upstream.path().join("src/multi/init.lua"),
+        "return { setup = function() end }\n",
+    )
+    .unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "init multi"]);
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    let write_cfg = |extra: &str| {
+        fs::write(
+            &paths.config_path,
+            format!(
+                "schema = 1\n[plugins.multi]\nsource = \"git:{}\"\n{extra}",
+                upstream.path().display()
+            ),
+        )
+        .unwrap();
+    };
+    write_cfg("");
+
+    let synced = cmd_sync(&paths, false, true).unwrap();
+    assert_eq!(synced.pending_builds, vec!["multi"]);
+
+    let plan = cmd_build_plan(&paths, Some("multi"), false).unwrap();
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].steps.len(), 3);
+    assert!(plan.entries[0].cmd.contains("[1/3]"));
+    assert!(plan.entries[0].cmd.contains("[3/3]"));
+    assert!(plan.entries[0].requires_approval);
+
+    // Multi-step --force without --yes is still blocked before running any command.
+    let unapproved = cmd_build(&paths, Some("multi"), false, true, true).unwrap_err();
+    assert!(matches!(unapproved, RexipeError::Drift(_)));
+    let checkout = paths.store_dir().join("multi");
+    assert!(!checkout.join("step1.txt").exists());
+
+    // Reordering steps changes plan_hash and rejects stale approval before step 1 runs.
+    write_cfg("build = [\"echo two\", \"echo one\"]\n");
+    let order_ab = cmd_build_plan(&paths, Some("multi"), false).unwrap();
+    write_cfg("build = [\"echo one\", \"echo two\"]\n");
+    let order_ba = cmd_build_plan(&paths, Some("multi"), false).unwrap();
+    assert_ne!(order_ab.plan_hash, order_ba.plan_hash);
+
+    let mut sink = RecordingSink::default();
+    let stale_err = cmd_build_with_sink(
+        &paths,
+        &BuildOptions {
+            target_id: Some("multi"),
+            approve: true,
+            force: false,
+            no_reload: true,
+            stream_output: false,
+            expect_plan: Some(&order_ab.plan_hash),
+        },
+        &mut sink,
+    )
+    .unwrap_err();
+    assert!(matches!(stale_err, RexipeError::PlanChanged { .. }));
+    assert!(!checkout.join("step1.txt").exists());
+
+    // Arrays with identical newline-joined text must still produce distinct plans and hashes.
+    write_cfg("build = [\"echo a\\necho b\", \"echo c\"]\n");
+    cmd_sync(&paths, false, true).unwrap();
+    let split_left_plan = cmd_build_plan(&paths, Some("multi"), false).unwrap();
+    let split_left_hash = load_lockfile(&paths.lockfile_path)
+        .unwrap()
+        .unwrap()
+        .plugin[0]
+        .build_cmd_hash
+        .clone();
+
+    write_cfg("build = [\"echo a\", \"echo b\\necho c\"]\n");
+    cmd_sync(&paths, false, true).unwrap();
+    let split_right_plan = cmd_build_plan(&paths, Some("multi"), false).unwrap();
+    let split_right_hash = load_lockfile(&paths.lockfile_path)
+        .unwrap()
+        .unwrap()
+        .plugin[0]
+        .build_cmd_hash
+        .clone();
+    assert_ne!(split_left_plan.plan_hash, split_right_plan.plan_hash);
+    assert_ne!(split_left_hash, split_right_hash);
+
+    // Restore native manifest multi-step sequence and fail on step 2/3.
+    write_cfg("");
+    cmd_sync(&paths, false, true).unwrap();
+    let lock_before_build = fs::read_to_string(&paths.lockfile_path).unwrap();
+    let multi_data = paths.plugin_data_dir(&PluginId::new("multi").unwrap());
+    fs::write(multi_data.join("fail-middle"), "1").unwrap();
+
+    let native_plan = cmd_build_plan(&paths, Some("multi"), false).unwrap();
+    sink.events.clear();
+    let fail_err = cmd_build_with_sink(
+        &paths,
+        &BuildOptions {
+            target_id: Some("multi"),
+            approve: true,
+            force: false,
+            no_reload: true,
+            stream_output: false,
+            expect_plan: Some(&native_plan.plan_hash),
+        },
+        &mut sink,
+    )
+    .unwrap_err();
+    let fail_msg = fail_err.to_string();
+    assert!(fail_msg.contains("2/3"), "{fail_msg}");
+    assert!(fail_msg.contains("multi"), "{fail_msg}");
+    assert!(fail_msg.contains("middle-boom"), "{fail_msg}");
+    assert!(fail_msg.contains("fail-middle"), "{fail_msg}");
+    assert!(checkout.join("step1.txt").is_file());
+    assert!(!checkout.join("step2.txt").exists());
+    assert!(!checkout.join("final.txt").exists());
+    assert!(!build_receipt_path(&multi_data).exists());
+
+    assert!(sink.events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::StageDone { id, stage, detail }
+            if id == "multi" && stage == "build 1/3" && detail == "ok"
+    )));
+    assert!(sink.events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::StageDone { id, stage, detail }
+            if id == "multi" && stage == "build 2/3" && detail.starts_with("failed:")
+    )));
+    assert!(!sink.events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::StageStart { stage, .. } if stage == "build 3/3"
+    )));
+
+    let listed_failed = cmd_list(&paths).unwrap();
+    assert!(listed_failed[0].needs_build);
+    assert_eq!(listed_failed[0].build_status, BuildStatus::PendingBuild);
+    assert_eq!(listed_failed[0].build_steps.len(), 3);
+
+    // Fix middle step and execute full approved sequence to completion.
+    fs::remove_file(multi_data.join("fail-middle")).unwrap();
+    let ok_plan = cmd_build_plan(&paths, Some("multi"), false).unwrap();
+    let built = cmd_build_with_sink(
+        &paths,
+        &BuildOptions {
+            target_id: Some("multi"),
+            approve: true,
+            force: false,
+            no_reload: true,
+            stream_output: false,
+            expect_plan: Some(&ok_plan.plan_hash),
+        },
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(built.built.len(), 1);
+    assert_eq!(built.built[0].steps.len(), 3);
+    assert!(checkout.join("final.txt").is_file());
+    assert!(build_receipt_path(&multi_data).is_file());
+    assert_eq!(
+        fs::read_to_string(&paths.lockfile_path).unwrap(),
+        lock_before_build
+    );
+    let listed_ok = cmd_list(&paths).unwrap();
+    assert!(!listed_ok[0].needs_build);
+    assert_eq!(listed_ok[0].build_status, BuildStatus::ArtifactsVerified);
+    assert!(fs::read_to_string(paths.manifest_path())
+        .unwrap()
+        .contains("id = \"multi\""));
+
+    // Explicit build = "" disables multi-step manifest build.
+    write_cfg("build = \"\"\n");
+    let listed_disabled = cmd_list(&paths).unwrap();
+    assert!(!listed_disabled[0].needs_build);
+    assert_eq!(listed_disabled[0].build_status, BuildStatus::NotRequired);
+    assert!(listed_disabled[0].build_cmd.is_none());
+    assert!(listed_disabled[0].build_steps.is_empty());
+
+    // Single-step array preserves singleton hash and omits `steps` / `build_steps` in JSON.
+    write_cfg("build = [\"  echo   single  \"]\n");
+    cmd_sync(&paths, false, true).unwrap();
+    let single_hash = load_lockfile(&paths.lockfile_path)
+        .unwrap()
+        .unwrap()
+        .plugin[0]
+        .build_cmd_hash
+        .clone();
+    assert_eq!(
+        single_hash,
+        compute_build_cmd_hash(Some("  echo   single  "))
+    );
+
+    let run_json = |args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_rexipe"))
+            .args([
+                "--config",
+                &paths.config_path.to_string_lossy(),
+                "--lockfile",
+                &paths.lockfile_path.to_string_lossy(),
+                "--data-dir",
+                &paths.data_dir.to_string_lossy(),
+                "--json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let single_list = run_json(&["list"]);
+    assert_eq!(single_list[0]["build_cmd"], "echo   single");
+    assert!(single_list[0].get("build_steps").is_none());
+
+    let single_plan = run_json(&["build", "multi", "--plan"]);
+    assert_eq!(single_plan["entries"][0]["cmd"], "echo   single");
+    assert!(single_plan["entries"][0].get("steps").is_none());
+    let single_report = run_json(&[
+        "build",
+        "multi",
+        "--yes",
+        "--expect-plan",
+        single_plan["plan_hash"].as_str().unwrap(),
+        "--no-reload",
+    ]);
+    assert_eq!(single_report["built"][0]["cmd"], "echo   single");
+    assert!(single_report["built"][0].get("steps").is_none());
+
+    // Single-step --force without --yes keeps legacy CLI behavior.
+    let force_single = cmd_build(&paths, Some("multi"), false, true, true).unwrap();
+    assert_eq!(force_single.built.len(), 1);
+}

@@ -1,7 +1,7 @@
 use crate::commands::{
     BuildPlan, BuildReport, CleanReport, DaemonOwner, DaemonState, DoctorReport, HistoryReport,
     OutdatedEntry, PluginListItem, RestorePlan, RestoreReport, RollbackReport, ServiceStatusItem,
-    SyncReport, UpdatePlan, UpdateReport, VersionPlan,
+    SyncReport, UpdateDiff, UpdatePlan, UpdateReport, VersionPlan,
 };
 use crate::manager::inspection::{
     current_unix_timestamp, RuntimeObservability, UpdateCheckRecord, UpdateCheckState,
@@ -19,6 +19,8 @@ use std::path::PathBuf;
 
 const MAX_LOG_ENTRIES: usize = 500;
 const MAX_LOG_BYTES: usize = 2048;
+const MAX_PATCH_WRAPPED_ROWS: usize = 8192;
+const MAX_PATCH_CACHE_ENTRIES: usize = 4;
 const WIDE_THRESHOLD: u16 = 100;
 const MAX_INPUT_BYTES: usize = 4096;
 
@@ -152,6 +154,11 @@ pub enum JobRequest {
     PreviewUpdate {
         ids: Vec<String>,
     },
+    UpdateDiff {
+        id: String,
+        from: String,
+        to: String,
+    },
     ApplyUpdate {
         ids: Vec<String>,
         plan_hash: String,
@@ -204,6 +211,7 @@ impl JobRequest {
                 | Self::CleanDryRun
                 | Self::History
                 | Self::PreviewUpdate { .. }
+                | Self::UpdateDiff { .. }
                 | Self::PreviewVersion { .. }
                 | Self::PreviewRestore { .. }
         )
@@ -227,6 +235,7 @@ impl JobRequest {
             }
             Self::Sync { .. } => "sync".into(),
             Self::PreviewUpdate { .. } => "update preview".into(),
+            Self::UpdateDiff { id, .. } => format!("update diff {id}"),
             Self::ApplyUpdate { .. } => "update".into(),
             Self::PreviewVersion { id, target } => match target {
                 VersionTarget::Version(version) => {
@@ -288,6 +297,9 @@ impl JobRequest {
             Self::Sync { locked: false } => "rexipe sync".into(),
             Self::PreviewUpdate { ids } if ids.is_empty() => "rexipe update-preview".into(),
             Self::PreviewUpdate { ids } => format!("rexipe update-preview {}", ids.join(" ")),
+            Self::UpdateDiff { id, from, to } => {
+                format!("rexipe update-diff {id} --from {} --to {}", short_rev(from), short_rev(to))
+            }
             Self::ApplyUpdate { ids, plan_hash } if ids.is_empty() => {
                 format!("rexipe update-apply --expect-plan {plan_hash}")
             }
@@ -337,6 +349,7 @@ pub enum JobOutcome {
     BuildPlan(BuildPlan),
     CleanDryRun(CleanReport),
     UpdatePreview(UpdatePlan),
+    UpdateDiff(UpdateDiff),
     History(HistoryReport),
     VersionPreview(Box<VersionPlan>),
     RestorePreview(Box<RestorePlan>),
@@ -454,6 +467,74 @@ pub struct PromptState {
     previous_selection: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffCandidate {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub resolved_version: String,
+    pub non_fast_forward: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatchLoadState {
+    Loading,
+    Loaded(UpdateDiff),
+    Error(String),
+}
+
+type PatchCacheKey = (String, String, String);
+
+#[derive(Debug, Clone)]
+pub struct PatchDiffState {
+    confirm: ConfirmState,
+    previous_status: (String, Tone),
+    selected: usize,
+    scroll: usize,
+    cache: VecDeque<(PatchCacheKey, UpdateDiff)>,
+    current: PatchLoadState,
+    wrapped_width: usize,
+    wrapped_rows: Vec<LogLine>,
+    state_label: &'static str,
+    resized: bool,
+}
+
+impl PatchDiffState {
+    fn candidates(&self) -> &[DiffCandidate] {
+        &self.confirm.diff_candidates
+    }
+
+    fn selected_candidate(&self) -> &DiffCandidate {
+        &self.confirm.diff_candidates[self.selected]
+    }
+
+    fn cached_diff(&mut self, key: &PatchCacheKey) -> Option<UpdateDiff> {
+        let pos = self.cache.iter().position(|(k, _)| k == key)?;
+        let entry = self.cache.remove(pos)?;
+        let diff = entry.1.clone();
+        self.cache.push_back(entry);
+        Some(diff)
+    }
+
+    fn insert_cache(&mut self, key: PatchCacheKey, diff: UpdateDiff) {
+        if let Some(pos) = self.cache.iter().position(|(k, _)| k == &key) {
+            self.cache.remove(pos);
+        }
+        if self.cache.len() >= MAX_PATCH_CACHE_ENTRIES {
+            self.cache.pop_front();
+        }
+        self.cache.push_back((key, diff));
+    }
+
+    fn rebuild_rows(&mut self, width: usize) {
+        let cand = &self.confirm.diff_candidates[self.selected];
+        let (rows, label) = build_patch_rows(cand, &self.current, width);
+        self.wrapped_width = width;
+        self.wrapped_rows = rows;
+        self.state_label = label;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfirmState {
     title: String,
@@ -462,6 +543,7 @@ pub struct ConfirmState {
     scroll: usize,
     reached: usize,
     request: JobRequest,
+    diff_candidates: Vec<DiffCandidate>,
 }
 
 impl ConfirmState {
@@ -508,6 +590,7 @@ pub enum ViewMode {
     },
     Prompt(PromptState),
     Confirm(ConfirmState),
+    PatchDiff(Box<PatchDiffState>),
 }
 
 #[derive(Debug, Clone)]
@@ -889,6 +972,17 @@ impl ManagerState {
         lines: Vec<String>,
         request: JobRequest,
     ) {
+        self.open_confirm_with_diffs(title, warning, lines, request, Vec::new());
+    }
+
+    fn open_confirm_with_diffs(
+        &mut self,
+        title: impl Into<String>,
+        warning: Option<String>,
+        lines: Vec<String>,
+        request: JobRequest,
+        diff_candidates: Vec<DiffCandidate>,
+    ) {
         let content = warning.into_iter().chain(lines).collect();
         self.mode = ViewMode::Confirm(ConfirmState {
             title: title.into(),
@@ -897,6 +991,7 @@ impl ManagerState {
             scroll: 0,
             reached: 0,
             request,
+            diff_candidates,
         });
         self.reflow_confirmation();
         self.dirty = true;
@@ -912,15 +1007,35 @@ impl ManagerState {
     fn reflow_confirmation(&mut self) {
         let height = self.confirm_body_rows();
         let width = self.viewport.width.saturating_sub(2).max(1) as usize;
-        if let ViewMode::Confirm(c) = &mut self.mode {
-            c.rows = c
-                .content
-                .iter()
-                .flat_map(|line| wrap_text(line, width))
-                .collect();
-            c.scroll = 0;
-            c.reached = 0;
-            c.expose(height);
+        match &mut self.mode {
+            ViewMode::Confirm(c) => {
+                c.rows = c
+                    .content
+                    .iter()
+                    .flat_map(|line| wrap_text(line, width))
+                    .collect();
+                c.scroll = 0;
+                c.reached = 0;
+                c.expose(height);
+            }
+            ViewMode::PatchDiff(patch) => {
+                patch.resized = true;
+                patch.confirm.rows = patch
+                    .confirm
+                    .content
+                    .iter()
+                    .flat_map(|line| wrap_text(line, width))
+                    .collect();
+                patch.confirm.scroll = 0;
+                patch.confirm.reached = 0;
+                patch.confirm.expose(height);
+                patch.rebuild_rows(width);
+                let body_rows = self.viewport.body_height().saturating_sub(1);
+                patch.scroll = patch
+                    .scroll
+                    .min(patch.wrapped_rows.len().saturating_sub(body_rows));
+            }
+            _ => {}
         }
     }
 
@@ -1058,6 +1173,22 @@ impl ManagerState {
                 self.scroll_confirmation(delta);
                 Vec::new()
             }
+            ViewMode::PatchDiff(patch) => {
+                let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+                if patch.wrapped_width != width {
+                    patch.rebuild_rows(width);
+                }
+                let max_scroll = patch
+                    .wrapped_rows
+                    .len()
+                    .saturating_sub(self.viewport.body_height().saturating_sub(1));
+                patch.scroll = patch
+                    .scroll
+                    .saturating_add_signed(delta as isize)
+                    .min(max_scroll);
+                self.dirty = true;
+                Vec::new()
+            }
             ViewMode::Prompt(_) => Vec::new(),
         }
     }
@@ -1098,6 +1229,7 @@ impl ManagerState {
         match &self.mode {
             ViewMode::Prompt(_) => self.handle_prompt_key(&normalized, text),
             ViewMode::Confirm(_) => self.handle_confirm_key(&normalized),
+            ViewMode::PatchDiff(_) => self.handle_patch_diff_key(&normalized),
             ViewMode::Log => self.handle_log_key(&normalized),
             ViewMode::Actions { selected, details } => {
                 self.handle_action_menu(&normalized, *selected, *details)
@@ -1235,6 +1367,7 @@ impl ManagerState {
             "pgdn" | "ctrl+d" => self.scroll_confirmation(height as i32),
             "pgup" | "ctrl+u" => self.scroll_confirmation(-(height as i32)),
             "g" | "home" => self.scroll_confirmation(i32::MIN),
+            "d" => return self.open_patch_diff(),
             "y" => {
                 if let ViewMode::Confirm(c) = &self.mode {
                     if c.reviewed(height) && self.write_job.is_none() {
@@ -1255,6 +1388,182 @@ impl ManagerState {
             _ => {}
         }
         Vec::new()
+    }
+
+    fn open_patch_diff(&mut self) -> Vec<Effect> {
+        let has_diffs = matches!(
+            &self.mode,
+            ViewMode::Confirm(c) if !c.diff_candidates.is_empty()
+        );
+        if !has_diffs {
+            return Vec::new();
+        }
+        let ViewMode::Confirm(confirm) = std::mem::replace(&mut self.mode, ViewMode::List) else {
+            return Vec::new();
+        };
+        let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+        let first = confirm.diff_candidates[0].clone();
+        let mut state = PatchDiffState {
+            confirm,
+            previous_status: (self.status.clone(), self.status_tone),
+            selected: 0,
+            scroll: 0,
+            cache: VecDeque::with_capacity(MAX_PATCH_CACHE_ENTRIES),
+            current: PatchLoadState::Loading,
+            wrapped_width: 0,
+            wrapped_rows: Vec::new(),
+            state_label: "Loading",
+            resized: false,
+        };
+        state.rebuild_rows(width);
+        self.mode = ViewMode::PatchDiff(Box::new(state));
+        self.dirty = true;
+        self.start_query(JobRequest::UpdateDiff {
+            id: first.id,
+            from: first.from,
+            to: first.to,
+        })
+    }
+
+    fn select_patch_candidate(&mut self, next: usize) -> Vec<Effect> {
+        let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+        let req = {
+            let ViewMode::PatchDiff(patch) = &mut self.mode else {
+                return Vec::new();
+            };
+            let count = patch.candidates().len();
+            if count <= 1 || next >= count || next == patch.selected {
+                return Vec::new();
+            }
+            patch.selected = next;
+            patch.scroll = 0;
+            let cand = patch.selected_candidate().clone();
+            let key = patch_cache_key(&cand.id, &cand.from, &cand.to);
+            let req = if let Some(cached) = patch.cached_diff(&key) {
+                patch.current = PatchLoadState::Loaded(cached);
+                None
+            } else {
+                patch.current = PatchLoadState::Loading;
+                Some(JobRequest::UpdateDiff {
+                    id: cand.id,
+                    from: cand.from,
+                    to: cand.to,
+                })
+            };
+            patch.rebuild_rows(width);
+            req
+        };
+        self.dirty = true;
+        match req {
+            Some(req) => self.start_query(req),
+            None => self.abort_active_patch_query(),
+        }
+    }
+
+    fn abort_active_patch_query(&mut self) -> Vec<Effect> {
+        if self
+            .query_job
+            .as_ref()
+            .is_some_and(|job| matches!(job.request, JobRequest::UpdateDiff { .. }))
+        {
+            let prev = self.query_job.take().unwrap();
+            self.dirty = true;
+            return vec![Effect::CancelQuery(prev.id)];
+        }
+        Vec::new()
+    }
+
+    fn cancel_active_patch_query(&mut self) -> Vec<Effect> {
+        if self
+            .query_job
+            .as_ref()
+            .is_some_and(|job| matches!(job.request, JobRequest::UpdateDiff { .. }))
+        {
+            return self.cancel_active_query();
+        }
+        Vec::new()
+    }
+
+    fn handle_patch_diff_key(&mut self, key: &str) -> Vec<Effect> {
+        let page = self.viewport.body_height().saturating_sub(1).max(1) as i32;
+        match key {
+            "esc" => {
+                let effects = self.abort_active_patch_query();
+                if let ViewMode::PatchDiff(patch) = std::mem::replace(&mut self.mode, ViewMode::List)
+                {
+                    let (prev_status, prev_tone) = patch.previous_status;
+                    self.status = prev_status;
+                    self.status_tone = prev_tone;
+                    let mut confirm = patch.confirm;
+                    if patch.resized {
+                        let height = self.confirm_body_rows();
+                        let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+                        confirm.rows = confirm
+                            .content
+                            .iter()
+                            .flat_map(|line| wrap_text(line, width))
+                            .collect();
+                        confirm.scroll = 0;
+                        confirm.reached = 0;
+                        confirm.expose(height);
+                    }
+                    self.mode = ViewMode::Confirm(confirm);
+                    self.dirty = true;
+                }
+                effects
+            }
+            "j" | "down" => self.handle_scroll(1),
+            "k" | "up" => self.handle_scroll(-1),
+            "pgdn" | "ctrl+d" => self.handle_scroll(page),
+            "pgup" | "ctrl+u" => self.handle_scroll(-page),
+            "g" | "home" => self.handle_scroll(i32::MIN),
+            "G" | "end" => self.handle_scroll(i32::MAX),
+            "n" => {
+                let next = match &self.mode {
+                    ViewMode::PatchDiff(patch) if patch.candidates().len() > 1 => {
+                        Some((patch.selected + 1) % patch.candidates().len())
+                    }
+                    _ => None,
+                };
+                next.map_or_else(Vec::new, |idx| self.select_patch_candidate(idx))
+            }
+            "p" => {
+                let prev = match &self.mode {
+                    ViewMode::PatchDiff(patch) if patch.candidates().len() > 1 => Some(
+                        if patch.selected == 0 {
+                            patch.candidates().len() - 1
+                        } else {
+                            patch.selected - 1
+                        },
+                    ),
+                    _ => None,
+                };
+                prev.map_or_else(Vec::new, |idx| self.select_patch_candidate(idx))
+            }
+            "r" => {
+                let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+                let req = if let ViewMode::PatchDiff(patch) = &mut self.mode {
+                    if matches!(patch.current, PatchLoadState::Error(_)) {
+                        patch.current = PatchLoadState::Loading;
+                        patch.scroll = 0;
+                        patch.rebuild_rows(width);
+                        let cand = patch.selected_candidate();
+                        Some(JobRequest::UpdateDiff {
+                            id: cand.id.clone(),
+                            from: cand.from.clone(),
+                            to: cand.to.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                req.map_or_else(Vec::new, |req| self.start_query(req))
+            }
+            "c" => self.cancel_active_patch_query(),
+            _ => Vec::new(),
+        }
     }
 
     fn log_body_rows(&self) -> usize {
@@ -1749,7 +2058,7 @@ impl ManagerState {
             "b" => match plugin {
                 None => Some("Select a plugin"),
                 Some(p) if !p.enabled => Some("Plugin is disabled"),
-                Some(p) if p.build_cmd.is_none() => Some("No build command"),
+                Some(p) if !p.has_build() => Some("No build command"),
                 Some(_) => None,
             },
             "E" | "D" => match plugin {
@@ -2074,7 +2383,7 @@ impl ManagerState {
                 pending.get(id.as_str()).is_some_and(|new| {
                     previous.get(id.as_str()).is_none_or(|old| {
                         old.locked_rev != new.locked_rev
-                            || old.build_cmd != new.build_cmd
+                            || old.effective_build_steps() != new.effective_build_steps()
                             || old.source != new.source
                     })
                 })
@@ -2093,7 +2402,39 @@ impl ManagerState {
         self.dirty = true;
         match result {
             Err(err) => {
-                if matches!(request, JobRequest::Outdated) && err != JobFailure::Cancelled {
+                if let JobRequest::UpdateDiff { id, from, to } = &request {
+                    let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+                    let matched_current = if let ViewMode::PatchDiff(patch) = &mut self.mode {
+                        if patch.candidates().get(patch.selected).is_some_and(|c| {
+                            c.id == *id
+                                && c.from.eq_ignore_ascii_case(from)
+                                && c.to.eq_ignore_ascii_case(to)
+                        }) {
+                            patch.current = PatchLoadState::Error(err.message());
+                            patch.scroll = 0;
+                            patch.rebuild_rows(width);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if matched_current {
+                        self.status = if err == JobFailure::Cancelled {
+                            err.message()
+                        } else {
+                            format!("{}: {}", request.label(), err.message())
+                        };
+                        self.status_tone = if err == JobFailure::Cancelled {
+                            Tone::Muted
+                        } else {
+                            Tone::Danger
+                        };
+                        self.log.push("status", &self.status, self.status_tone);
+                    }
+                    return Vec::new();
+                } else if matches!(request, JobRequest::Outdated) && err != JobFailure::Cancelled {
                     self.update_check.record_failure(err.message());
                     let (status, tone) = self.update_check.status_summary();
                     self.status = status;
@@ -2301,7 +2642,15 @@ impl ManagerState {
                         for output in &item.outputs {
                             lines.push(format!("Output: {output}"));
                         }
-                        lines.push(format!("$ {}", item.cmd));
+                        let steps = item.command_steps();
+                        if steps.len() > 1 {
+                            let total = steps.len();
+                            for (idx, step) in steps.iter().enumerate() {
+                                lines.push(format!("Step {}/{total}: $ {step}", idx + 1));
+                            }
+                        } else if let Some(cmd) = steps.first() {
+                            lines.push(format!("$ {cmd}"));
+                        }
                     }
                     self.open_confirm(
                         "Build review",
@@ -2346,10 +2695,44 @@ impl ManagerState {
                         [id] => format!("Update {id}"),
                         ids => format!("Update {} marked plugins", ids.len()),
                     };
-                    self.open_confirm(title, None, lines, JobRequest::ApplyUpdate {
-                        ids: plan.ids,
-                        plan_hash: plan.plan_hash,
-                    });
+                    let diff_candidates = plan
+                        .entries
+                        .into_iter()
+                        .map(|item| DiffCandidate {
+                            id: item.id.to_string(),
+                            from: item.old_head,
+                            to: item.new_head,
+                            resolved_version: item.resolved_version,
+                            non_fast_forward: item.non_fast_forward,
+                        })
+                        .collect();
+                    self.open_confirm_with_diffs(
+                        title,
+                        None,
+                        lines,
+                        JobRequest::ApplyUpdate {
+                            ids: plan.ids,
+                            plan_hash: plan.plan_hash,
+                        },
+                        diff_candidates,
+                    );
+                    Vec::new()
+                }
+                JobOutcome::UpdateDiff(diff) => {
+                    let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+                    if let ViewMode::PatchDiff(patch) = &mut self.mode {
+                        let key = patch_cache_key(diff.id.as_str(), &diff.from, &diff.to);
+                        patch.insert_cache(key, diff.clone());
+                        if patch.candidates().get(patch.selected).is_some_and(|c| {
+                            c.id == diff.id.as_str()
+                                && c.from.eq_ignore_ascii_case(&diff.from)
+                                && c.to.eq_ignore_ascii_case(&diff.to)
+                        }) {
+                            patch.current = PatchLoadState::Loaded(diff);
+                            patch.scroll = 0;
+                            patch.rebuild_rows(width);
+                        }
+                    }
                     Vec::new()
                 }
                 JobOutcome::VersionPreview(plan) => {
@@ -2629,6 +3012,9 @@ impl ManagerState {
                     KeyHint::new("j/k", "Scroll"),
                     KeyHint::new("q", "Close"),
                 ];
+                if !c.diff_candidates.is_empty() {
+                    hints.insert(0, KeyHint::new("d", "Diff"));
+                }
                 if reviewed {
                     hints.insert(0, KeyHint::new("y", "Confirm"));
                 }
@@ -2645,6 +3031,7 @@ impl ManagerState {
                     hints,
                 )
             }
+            ViewMode::PatchDiff(patch) => self.render_patch_diff(patch),
         };
 
         if matches!(self.mode, ViewMode::Log)
@@ -3131,7 +3518,8 @@ impl ManagerState {
                 tone: Tone::Default,
             });
         }
-        if let Some(cmd) = &item.build_cmd {
+        let build_steps = item.effective_build_steps();
+        if !build_steps.is_empty() {
             let status = match item.build_status {
                 crate::build_state::BuildStatus::NotRequired => None,
                 crate::build_state::BuildStatus::PendingBuild => Some(("Needs local build", Tone::Warn)),
@@ -3148,15 +3536,27 @@ impl ManagerState {
                     tone: Tone::Warn,
                 });
             }
-            items.push(KvItem {
-                key: "Build".into(),
-                value: cmd.clone(),
-                tone: if item.needs_build {
-                    Tone::Warn
-                } else {
-                    Tone::Default
-                },
-            });
+            let tone = if item.needs_build {
+                Tone::Warn
+            } else {
+                Tone::Default
+            };
+            if build_steps.len() > 1 {
+                let total = build_steps.len();
+                for (idx, step) in build_steps.iter().enumerate() {
+                    items.push(KvItem {
+                        key: format!("Build {}/{total}", idx + 1),
+                        value: (*step).to_string(),
+                        tone,
+                    });
+                }
+            } else {
+                items.push(KvItem {
+                    key: "Build".into(),
+                    value: build_steps[0].to_string(),
+                    tone,
+                });
+            }
         }
         if !item.blocks.is_empty() {
             items.push(KvItem {
@@ -3221,6 +3621,72 @@ impl ManagerState {
             width,
             items,
             extra_lines,
+        )
+    }
+
+    fn render_patch_diff(&self, patch: &PatchDiffState) -> (Node, String, Vec<KeyHint>) {
+        let width = self.viewport.width.saturating_sub(2).max(1) as usize;
+        let height = self.page_body_height().saturating_sub(1);
+        let cand = patch.selected_candidate();
+        let total = patch.candidates().len();
+        let position_tag = if total > 1 {
+            format!(" ({}/{total})", patch.selected + 1)
+        } else {
+            String::new()
+        };
+        let title = format!(
+            "Patch  {}{}  {} -> {} ({})",
+            cand.id,
+            position_tag,
+            short_rev(&cand.from),
+            short_rev(&cand.to),
+            cand.resolved_version
+        );
+
+        let fallback;
+        let (rows, state_label): (&[LogLine], &str) = if patch.wrapped_width == width {
+            (&patch.wrapped_rows, patch.state_label)
+        } else {
+            fallback = build_patch_rows(cand, &patch.current, width);
+            (&fallback.0, fallback.1)
+        };
+
+        let total_rows = rows.len();
+        let scroll = patch.scroll.min(total_rows.saturating_sub(height));
+        let visible_end = (scroll + height).min(total_rows);
+        let footer = format!(
+            "Patch  {visible_end} / {total_rows} · {state_label}{}",
+            if total > 1 {
+                format!(" · Candidate {}/{total}", patch.selected + 1)
+            } else {
+                String::new()
+            }
+        );
+
+        let mut hints = vec![KeyHint::new("j/k", "Scroll")];
+        if total > 1 {
+            hints.push(KeyHint::new("n/p", "Next/Prev"));
+        }
+        if matches!(patch.current, PatchLoadState::Error(_)) {
+            hints.push(KeyHint::new("r", "Retry"));
+        } else if self
+            .query_job
+            .as_ref()
+            .is_some_and(|job| matches!(job.request, JobRequest::UpdateDiff { .. }) && !job.cancelling)
+        {
+            hints.push(KeyHint::new("c", "Cancel"));
+        }
+        hints.push(KeyHint::new("Esc", "Back to review"));
+
+        (
+            Node::KvList {
+                title,
+                scroll,
+                total_rows,
+                lines: rows[scroll..visible_end].to_vec(),
+            },
+            footer,
+            hints,
         )
     }
 
@@ -3842,6 +4308,122 @@ impl ManagerState {
     }
 }
 
+fn patch_cache_key(id: &str, from: &str, to: &str) -> (String, String, String) {
+    (
+        id.to_owned(),
+        from.to_ascii_lowercase(),
+        to.to_ascii_lowercase(),
+    )
+}
+
+fn sanitize_inert_patch_line(raw: &str) -> String {
+    let (mut out, clipped) =
+        crate::git::sanitize_patch_line_bounded(raw, crate::git::MAX_PATCH_LINE_BYTES);
+    if clipped {
+        out.push_str(" [line truncated]");
+    }
+    out
+}
+
+fn build_patch_rows(
+    cand: &DiffCandidate,
+    current: &PatchLoadState,
+    width: usize,
+) -> (Vec<LogLine>, &'static str) {
+    let mut rows: Vec<LogLine> = Vec::new();
+    let mut push_line = |text: &str, tone: Tone| {
+        let safe = sanitize_inert_patch_line(text);
+        for wrapped in wrap_text(&safe, width) {
+            if rows.len() + 1 >= MAX_PATCH_WRAPPED_ROWS {
+                return true;
+            }
+            rows.push(LogLine {
+                spans: vec![StyledSpan::styled(wrapped, tone)],
+            });
+        }
+        false
+    };
+
+    if cand.non_fast_forward {
+        push_line(
+            "Non-fast-forward: removes commits from current history",
+            Tone::Warn,
+        );
+    }
+
+    let state_label = match current {
+        PatchLoadState::Loading => {
+            push_line("Loading unified diff...", Tone::Muted);
+            "Loading"
+        }
+        PatchLoadState::Error(msg) => {
+            push_line(&format!("Unable to load diff: {msg}"), Tone::Danger);
+            "Error"
+        }
+        PatchLoadState::Loaded(diff) => {
+            let binary_capped = !diff.binary_files.is_empty()
+                && push_line(
+                    &format!(
+                        "Binary files changed ({}): {}",
+                        diff.binary_files.len(),
+                        diff.binary_files.join(", ")
+                    ),
+                    Tone::Warn,
+                );
+            let row_cap_hit = binary_capped || if diff.lines.is_empty() {
+                push_line("No textual file changes between these commits.", Tone::Muted)
+            } else {
+                diff.lines.iter().any(|line| push_line(line, patch_line_tone(line)))
+            };
+            if diff.truncated || row_cap_hit {
+                let notice = format!(
+                    "[Diff truncated at {} bytes / {} lines (limit {} bytes, {} lines). Run `git -C <checkout> diff {} {}` for full patch.]",
+                    diff.captured_bytes,
+                    diff.lines.len(),
+                    diff.byte_limit,
+                    diff.line_limit,
+                    short_rev(&diff.from),
+                    short_rev(&diff.to),
+                );
+                for wrapped in wrap_text(&notice, width) {
+                    rows.push(LogLine {
+                        spans: vec![StyledSpan::styled(wrapped, Tone::Warn)],
+                    });
+                }
+                "Partial diff"
+            } else {
+                "Full diff"
+            }
+        }
+    };
+
+    (rows, state_label)
+}
+
+fn patch_line_tone(line: &str) -> Tone {
+    if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git ") {
+        Tone::Strong
+    } else if line.starts_with("@@ ") {
+        Tone::Accent
+    } else if line.starts_with('+') {
+        Tone::Ok
+    } else if line.starts_with('-') {
+        Tone::Danger
+    } else if line.starts_with("Binary files ") {
+        Tone::Warn
+    } else if line.starts_with("index ")
+        || line.starts_with("new file mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with('\\')
+    {
+        Tone::Muted
+    } else {
+        Tone::Default
+    }
+}
+
 fn daemon_badge(state: DaemonState) -> (&'static str, Tone) {
     match state {
         DaemonState::Running => ("running", Tone::Ok),
@@ -3950,6 +4532,7 @@ mod tests {
             build_status: crate::build_state::BuildStatus::NotRequired,
             missing_build_outputs: Vec::new(),
             build_cmd: None,
+            build_steps: Vec::new(),
             blocks: Vec::new(),
             has_service: false,
             daemon: None,

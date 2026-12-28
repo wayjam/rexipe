@@ -11,7 +11,7 @@ use crate::build_state::evaluate_build_readiness;
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::{
-    cleanup_stale_clone_staging_dirs, compute_build_cmd_hash, compute_git_tree_hash,
+    cleanup_stale_clone_staging_dirs, compute_build_steps_hash, compute_git_tree_hash,
     GitRunner,
 };
 use crate::model::config::{TargetOs, UserPluginSpec};
@@ -458,10 +458,10 @@ fn sync_dry_run(
                                 details.push("build required before loading".to_string());
                             }
                         }
-                    } else if resolved.build_cmd.is_some() {
+                    } else if resolved.has_build() {
                         details.push("build may be required after target change".to_string());
                     }
-                } else if resolved.build_cmd.is_some() {
+                } else if resolved.has_build() {
                     details.push("build required before loading".to_string());
                 }
                 if let Some(asset) = &resolved.release_asset {
@@ -753,7 +753,7 @@ fn sync_inner_with_sink(
                 let mut resolved =
                     registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
                 check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
-                let build_hash = compute_build_cmd_hash(resolved.build_cmd.as_deref());
+                let build_hash = compute_build_steps_hash(resolved.build_steps());
                 let detail;
 
                 if !is_local {

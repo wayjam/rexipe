@@ -117,7 +117,17 @@ Every command accepts `--config`, `--lockfile`, `--data-dir`, and `--json`.
 
 Use `--json` for a snapshot or `--json-events` for [NDJSON v1](docs/SPEC.md#7-machine-interface-v1). Run `rexipe build --plan --json`, review every command, and pass the returned `plan_hash` to `rexipe build --yes --expect-plan HASH`. Repeat the target and `--force` selection from the preview. If the plan changes, review a fresh preview.
 
-To review a subset, run `rexipe build alpha,beta --plan --json`. After you check both commands, run `rexipe build alpha,beta --yes --expect-plan HASH` with the returned hash. The order of IDs and duplicate IDs do not change the plan.
+To review a subset, run `rexipe build alpha,beta --plan --json`. After you check every command, run `rexipe build alpha,beta --yes --expect-plan HASH` with the returned hash. The order of IDs and duplicate IDs do not change the plan.
+
+Use a string for one build command or a list for ordered steps in `plugins.toml`.
+
+```toml
+[plugins.example]
+source = "github:owner/example"
+build = ["cargo build --release", "npm ci", "npm run build"]
+```
+
+A native `rex-plugin.toml` accepts the same list in `[build].cmd`. Each step starts a fresh shell in the plugin checkout. Files created by one step are available to the next. If a step fails, later steps do not run. Changing the commands or their order requires a new approval.
 
 ## Adapters
 
@@ -237,6 +247,8 @@ Press `q` to close the Manager. `Esc` backs out of the current page, then clears
 Plugin details show checkout installation and daemon status separately. The `DAEMON` column appears when a listed plugin has a known daemon and there is room. Rexume is detected by its upstream repository and checked in its default state directory. Press `r` to refresh. Use Rexume's own tools to manage its daemon.
 
 The list shows shortcuts for **Sync config**, **Check updates**, and **Update all**. Sync applies changed version targets and keeps the locked revision for each unchanged target. Press `o` to check for updates, then `u` to review the marked plugins or the selected plugin when none are marked. `U` reviews all plugins. Review shows exact commits, recent commit messages, a file summary, non-fast-forward warnings, and skipped plugins. Scroll through every page before pressing `y`. Press `n` to cancel.
+
+During update review, press `d` to see added and removed lines between the two reviewed commits. Scroll with `j` and `k`. When the plan includes several plugins, use `n` and `p` to switch between them. Press `Esc` to return to confirmation. The viewer marks binary changes and truncation in large patches.
 
 Review fetches Git refs without changing HEAD, declarations, or the lockfile. Confirmation checks the entire selection again and refuses a changed plan. If the update needs a new dependency or a sibling checkout needs repair, the Manager stops the transaction. Inspect the dependency changes before running `rexipe update` directly. The ordinary CLI command still applies updates without a review prompt.
 

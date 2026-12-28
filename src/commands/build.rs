@@ -7,8 +7,8 @@ use super::transaction::{
 };
 use crate::adapter::AdapterRegistry;
 use crate::build_state::{
-    build_receipt_path, evaluate_build_readiness, make_build_receipt, missing_build_outputs,
-    remove_build_receipt, ResolvedBuildOutput,
+    build_receipt_path, evaluate_build_readiness, format_build_cmd_display, make_build_receipt,
+    missing_build_outputs, remove_build_receipt, ResolvedBuildOutput,
 };
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
@@ -32,6 +32,8 @@ use std::thread;
 pub struct BuildEntry {
     pub id: String,
     pub cmd: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
     pub rev: String,
 }
 
@@ -47,12 +49,24 @@ pub struct BuildPlanItem {
     pub id: String,
     pub rev: String,
     pub cmd: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
     pub source: String,
     pub cwd: PathBuf,
     pub data_dir: PathBuf,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<String>,
     pub requires_approval: bool,
+}
+
+impl BuildPlanItem {
+    pub fn command_steps(&self) -> Vec<&str> {
+        if !self.steps.is_empty() {
+            self.steps.iter().map(String::as_str).collect()
+        } else {
+            vec![self.cmd.as_str()]
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,13 +117,14 @@ pub fn cmd_build_plan(
 pub(super) fn pending_builds(plugins: &[ResolvedPlugin]) -> Vec<String> {
     plugins
         .iter()
-        .filter(|plugin| !plugin.ready && plugin.build_cmd.is_some())
+        .filter(|plugin| !plugin.ready && plugin.has_build())
         .map(|plugin| plugin.id.to_string())
         .collect()
 }
 
 struct PreparedPlanItem {
     id: PluginId,
+    steps: Vec<String>,
     outputs: Vec<ResolvedBuildOutput>,
     plan: BuildPlanItem,
 }
@@ -172,7 +187,7 @@ fn prepare(
             let locked = lock.find(id);
             plugin.commit = locked.map(|entry| entry.rev.clone());
             let selected = filter.is_empty() || filter.contains(id);
-            if let Some(cmd) = &plugin.build_cmd {
+            if !plugin.build_steps.is_empty() {
                 if selected {
                     let entry = locked.ok_or_else(|| {
                         RexipeError::Drift(format!(
@@ -195,18 +210,28 @@ fn prepare(
                             .iter()
                             .map(|output| output.spec.clone())
                             .collect();
+                        let cmd = format_build_cmd_display(&plugin.build_steps)
+                            .expect("non-empty build steps always format");
+                        let plan_steps = if plugin.build_steps.len() > 1 {
+                            plugin.build_steps.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let requires_approval = pending || plugin.build_steps.len() > 1;
                         let plan_item = BuildPlanItem {
                             id: id.to_string(),
                             rev: head,
-                            cmd: cmd.clone(),
+                            cmd,
+                            steps: plan_steps,
                             source: spec.source.canonical_string(),
                             cwd: root,
                             data_dir,
                             outputs: output_specs,
-                            requires_approval: pending,
+                            requires_approval,
                         };
                         items.push(PreparedPlanItem {
                             id: id.clone(),
+                            steps: plugin.build_steps.clone(),
                             outputs: plugin.build_outputs.clone(),
                             plan: plan_item.clone(),
                         });
@@ -270,6 +295,20 @@ pub fn cmd_build_with_sink(
     }
     if !options.approve {
         if let Some(item) = plan.entries.iter().find(|item| item.requires_approval) {
+            if item.steps.len() > 1 {
+                let summary = item
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, step)| format!("[{}/{}] {step}", idx + 1, item.steps.len()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(RexipeError::Drift(format!(
+                    "plugin '{}' requires confirmation before running {} build steps ({summary}); re-run with --yes",
+                    item.id,
+                    item.steps.len()
+                )));
+            }
             return Err(RexipeError::Drift(format!(
                 "plugin '{}' requires confirmation before running build command '{}'; re-run with --yes",
                 item.id, item.cmd
@@ -291,18 +330,19 @@ pub fn cmd_build_with_sink(
             id: item.id.clone(),
             stage: "build".into(),
         });
-        let result = execute(&item, options.stream_output, sink).and_then(|()| {
-            let missing = missing_build_outputs(&prepared.outputs, &item.cwd, &item.data_dir);
-            if missing.is_empty() {
-                Ok(())
-            } else {
-                Err(RexipeError::Runtime(format!(
-                    "build for '{}' finished but declared output(s) missing: {}",
-                    item.id,
-                    missing.join(", ")
-                )))
-            }
-        });
+        let result =
+            execute_steps(&item, &prepared.steps, options.stream_output, sink).and_then(|()| {
+                let missing = missing_build_outputs(&prepared.outputs, &item.cwd, &item.data_dir);
+                if missing.is_empty() {
+                    Ok(())
+                } else {
+                    Err(RexipeError::Runtime(format!(
+                        "build for '{}' finished but declared output(s) missing: {}",
+                        item.id,
+                        missing.join(", ")
+                    )))
+                }
+            });
         let detail = match &result {
             Ok(()) => format!("rev {}", item.rev),
             Err(e) => format!("failed: {e}"),
@@ -313,12 +353,13 @@ pub fn cmd_build_with_sink(
             detail,
         });
         result?;
-        let receipt = make_build_receipt(&prepared.id, &item.rev, &item.cmd, &prepared.outputs);
+        let receipt = make_build_receipt(&prepared.id, &item.rev, &prepared.steps, &prepared.outputs);
         let receipt_text = receipt.to_toml_string().map_err(RexipeError::Runtime)?;
         receipts_to_commit.push((build_receipt_path(&item.data_dir), receipt_text));
         built.push(BuildEntry {
             id: item.id,
             cmd: item.cmd,
+            steps: item.steps,
             rev: item.rev,
         });
     }
@@ -350,14 +391,50 @@ pub fn cmd_build_with_sink(
     })
 }
 
-fn execute(
+fn execute_steps(
     item: &BuildPlanItem,
+    steps: &[String],
+    inherit: bool,
+    sink: &mut dyn ProgressSink,
+) -> Result<(), RexipeError> {
+    let total = steps.len();
+    for (idx, step_cmd) in steps.iter().enumerate() {
+        let step_num = idx + 1;
+        if total > 1 {
+            let stage = format!("build {step_num}/{total}");
+            sink.emit(ProgressEvent::StageStart {
+                id: item.id.clone(),
+                stage: stage.clone(),
+            });
+            let step_res = execute_step(item, step_cmd, step_num, total, inherit, sink);
+            let detail = match &step_res {
+                Ok(()) => "ok".into(),
+                Err(e) => format!("failed: {e}"),
+            };
+            sink.emit(ProgressEvent::StageDone {
+                id: item.id.clone(),
+                stage,
+                detail,
+            });
+            step_res?;
+        } else {
+            execute_step(item, step_cmd, step_num, total, inherit, sink)?;
+        }
+    }
+    Ok(())
+}
+
+fn execute_step(
+    item: &BuildPlanItem,
+    step_cmd: &str,
+    step_num: usize,
+    total_steps: usize,
     inherit: bool,
     sink: &mut dyn ProgressSink,
 ) -> Result<(), RexipeError> {
     let id = &item.id;
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", &item.cmd])
+    cmd.args(["-c", step_cmd])
         .current_dir(&item.cwd)
         .env("REXIPE_PLUGIN_ID", id)
         .env("REXIPE_PLUGIN_DIR", &item.cwd)
@@ -365,13 +442,23 @@ fn execute(
         .env("REXIPE_BIN_DIR", item.data_dir.join("bin"))
         .stdin(Stdio::null());
     if inherit {
-        eprintln!("[rexipe] building '{id}': {}", item.cmd);
+        if total_steps > 1 {
+            eprintln!("[rexipe] building '{id}' ({step_num}/{total_steps}): {step_cmd}");
+        } else {
+            eprintln!("[rexipe] building '{id}': {step_cmd}");
+        }
     } else {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RexipeError::Runtime(format!("failed to run build for '{id}': {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if total_steps > 1 {
+            RexipeError::Runtime(format!(
+                "failed to run build step {step_num}/{total_steps} for '{id}': {e} ({step_cmd})"
+            ))
+        } else {
+            RexipeError::Runtime(format!("failed to run build for '{id}': {e}"))
+        }
+    })?;
     let mut tail = VecDeque::new();
     let mut read_result = Ok(());
     if let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) {
@@ -395,14 +482,25 @@ fn execute(
             .expect("stdout reader panicked")
             .and(err.join().expect("stderr reader panicked"));
     }
-    let status = child
-        .wait()
-        .map_err(|e| RexipeError::Runtime(format!("failed to wait for build '{id}': {e}")))?;
+    let status = child.wait().map_err(|e| {
+        if total_steps > 1 {
+            RexipeError::Runtime(format!(
+                "failed to wait for build step {step_num}/{total_steps} '{id}': {e}"
+            ))
+        } else {
+            RexipeError::Runtime(format!("failed to wait for build '{id}': {e}"))
+        }
+    })?;
     read_result.map_err(|e| RexipeError::Runtime(format!("reading output for '{id}': {e}")))?;
     if !status.success() {
+        if total_steps > 1 {
+            return Err(RexipeError::Runtime(format!(
+                "build step {step_num}/{total_steps} failed for '{id}' ({status}): {step_cmd}\n{}",
+                tail.make_contiguous().join("\n")
+            )));
+        }
         return Err(RexipeError::Runtime(format!(
-            "build failed for '{id}' ({status}): {}\n{}",
-            item.cmd,
+            "build failed for '{id}' ({status}): {step_cmd}\n{}",
             tail.make_contiguous().join("\n")
         )));
     }

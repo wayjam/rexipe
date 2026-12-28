@@ -738,6 +738,7 @@ fn manager_surfaces_per_plugin_phase_and_failure_from_existing_progress_events()
         build_status: rexipe::build_state::BuildStatus::NotRequired,
         missing_build_outputs: Vec::new(),
         build_cmd: None,
+        build_steps: Vec::new(),
         blocks: Vec::new(),
         has_service: false,
         daemon: None,

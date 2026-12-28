@@ -1,5 +1,5 @@
 use crate::error::RexipeError;
-use crate::git::compute_build_cmd_hash;
+use crate::git::compute_build_steps_hash;
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::LockedPlugin;
 use crate::model::plugin_manifest::{BuildOutputKind, BuildOutputSpec};
@@ -222,6 +222,28 @@ pub fn resolve_build_outputs(
     Ok(resolved)
 }
 
+pub fn format_build_cmd_display<S: AsRef<str>>(steps: &[S]) -> Option<String> {
+    let trimmed: Vec<&str> = steps
+        .iter()
+        .map(|s| s.as_ref().trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match trimmed.as_slice() {
+        [] => None,
+        [single] => Some((*single).to_string()),
+        many => {
+            let total = many.len();
+            Some(
+                many.iter()
+                    .enumerate()
+                    .map(|(idx, step)| format!("[{}/{}] {}", idx + 1, total, step))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+    }
+}
+
 pub fn compute_build_outputs_hash(outputs: &[ResolvedBuildOutput]) -> String {
     if outputs.is_empty() {
         return String::new();
@@ -339,7 +361,7 @@ pub fn evaluate_build_readiness(
             reason: None,
         });
     }
-    let build_hash = compute_build_cmd_hash(plugin.build_cmd.as_deref());
+    let build_hash = compute_build_steps_hash(plugin.build_steps());
     if build_hash.is_empty() {
         return Ok(BuildReadiness {
             status: BuildStatus::NotRequired,
@@ -435,17 +457,17 @@ pub fn evaluate_build_readiness(
     })
 }
 
-pub fn make_build_receipt(
+pub fn make_build_receipt<S: AsRef<str>>(
     id: &PluginId,
     rev: &str,
-    build_cmd: &str,
+    build_steps: &[S],
     outputs: &[ResolvedBuildOutput],
 ) -> LocalBuildReceipt {
     LocalBuildReceipt {
         schema: BUILD_RECEIPT_SCHEMA_VERSION,
         id: id.clone(),
         rev: rev.to_string(),
-        build_cmd_hash: compute_build_cmd_hash(Some(build_cmd)),
+        build_cmd_hash: compute_build_steps_hash(build_steps),
         platform: current_platform_key(),
         outputs_hash: compute_build_outputs_hash(outputs),
         verified_outputs: outputs.iter().map(|o| o.spec.clone()).collect(),

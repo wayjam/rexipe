@@ -89,11 +89,22 @@ pub struct ResolvedPlugin {
     pub release_asset: Option<ResolvedReleaseAsset>,
     pub release_asset_hashes: BTreeMap<String, String>,
     pub transitive_deps: BTreeMap<PluginId, DependencySpec>,
-    pub build_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_steps: Vec<String>,
     pub build_outputs: Vec<ResolvedBuildOutput>,
     pub required_bins: Vec<String>,
     pub deps: Vec<PluginId>,
     pub optional: Vec<PluginId>,
     pub version: Option<String>,
     pub ready: bool,
+}
+
+impl ResolvedPlugin {
+    pub fn build_steps(&self) -> &[String] {
+        &self.build_steps
+    }
+
+    pub fn has_build(&self) -> bool {
+        !self.build_steps.is_empty()
+    }
 }

@@ -39,5 +39,8 @@ pub use update::{
     cmd_outdated, cmd_outdated_with_sink, cmd_update, cmd_update_with_sink, OutdatedEntry,
     UpdateEntry, UpdateReport,
 };
-pub use update_review::{apply_update, preview_update, UpdateCandidate, UpdatePlan};
+pub use update_review::{
+    apply_update, diff_update, diff_update_with_limits, preview_update, UpdateCandidate,
+    UpdateDiff, UpdatePlan,
+};
 pub use version::{apply_version, preview_version, VersionPlan};

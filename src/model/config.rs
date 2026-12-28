@@ -1,6 +1,6 @@
 use crate::build_state::validate_build_output_specs;
 use crate::model::ir::AdapterKind;
-use crate::model::plugin_manifest::BuildOutputSpec;
+use crate::model::plugin_manifest::{BuildCommandSpec, BuildOutputSpec};
 use crate::model::source::{
     expand_tilde, validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
 };
@@ -131,7 +131,7 @@ pub struct UserPluginSpec {
     #[serde(default)]
     pub config: Option<PathBuf>,
     #[serde(default)]
-    pub build: Option<String>,
+    pub build: Option<BuildCommandSpec>,
     #[serde(default)]
     pub build_outputs: Option<Vec<BuildOutputSpec>>,
     #[serde(default)]
@@ -157,6 +157,9 @@ impl UserPluginSpec {
         }
         if let Some(branch) = &self.branch {
             validate_branch_name(branch).map_err(|err| err.to_string())?;
+        }
+        if let Some(build) = &self.build {
+            build.validate("build")?;
         }
         if let Some(outputs) = &self.build_outputs {
             validate_build_output_specs(outputs, "build_outputs")?;

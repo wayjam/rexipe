@@ -66,7 +66,7 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
         optional: Vec::new(),
         version: None,
         transitive_deps: std::collections::BTreeMap::new(),
-        build_cmd: None,
+        build_steps: Vec::new(),
         build_outputs: Vec::new(),
         required_bins: Vec::new(),
         deps: deps.iter().map(|d| PluginId::new(*d).unwrap()).collect(),
@@ -159,7 +159,7 @@ fn lockfile_round_trip_and_build_gating() {
     let mut resolved = dummy_resolved("fast-tool", &[]);
     resolved.plugin_dir = tmp.path().join("checkout");
     resolved.data_dir = tmp.path().join("data/fast-tool");
-    resolved.build_cmd = Some("make release".to_string());
+    resolved.build_steps = vec!["make release".to_string()];
     let readiness = rexipe::build_state::evaluate_build_readiness(
         &resolved,
         Some(&locked),
@@ -325,7 +325,7 @@ fn toml_edit_preserves_comments_on_add_and_remove() {
     assert!(added.contains("# Plugins section"));
     let parsed = UserConfig::parse_toml(&added).unwrap();
     let demo = parsed.plugins.get(&id).unwrap();
-    assert_eq!(demo.build.as_deref(), Some("npm ci"));
+    assert_eq!(demo.build.as_ref().unwrap().normalized_steps(), ["npm ci"]);
 
     let removed = remove_plugin_from_toml(&added, &id).unwrap();
     assert!(removed.contains("# Top comment"));

@@ -40,6 +40,7 @@ Validation rules:
 - `source` accepts `github:<owner>/<repo>[@<subdir>]`, `git:<url>[@<subdir>]`, or `path:<dir>`.
 - `@<subdir>` rejects `..`, absolute paths, and empty segments.
 - A Git source can declare `version` for a Git ref or SemVer expression, or `branch` for an exact remote branch name. The fields are mutually exclusive. `branch` resolves only `refs/remotes/origin/<name>`. Omit both fields to follow the default branch.
+- `build` accepts a shell command or a nonempty array of shell commands. An array cannot contain blank commands. The declaration overrides the plugin's build commands. Use `build = ""` to disable them.
 - `path:` sources never enter `plugins.lock` and never execute `build`.
 
 ## 2. Lockfile (`plugins.lock`)
@@ -66,7 +67,7 @@ built_rev = ""
 Invariants:
 - `target` records the configured target as `default`, `version:<expression>`, or `branch:<name>`. Normal sync reuses the locked commit while the target is unchanged. When the declaration changes, normal sync resolves the new target and updates the lock. Locked sync rejects known target drift. Older entries can omit `target`.
 - `tree_hash` hashes sorted Git-tracked relative paths and file contents (via `git ls-files -z`), so untracked or gitignored build artifacts such as `node_modules/` created by `build = "npm ci"` do not trigger drift under `--locked`.
-- `build_cmd_hash` hashes the trimmed build command string with SHA-256.
+- `build_cmd_hash` hashes the ordered, trimmed commands with SHA-256 and a NUL separator between steps. A single command keeps its previous hash.
 - `built_rev` is retained as a legacy advisory field for older lockfile readers and never grants local build readiness in a fresh data directory.
 - `release_assets` records normalized `sha256:<hex>` digests declared in `rex-plugin.toml`; `--locked` sync and `doctor` flag drift if manifest asset hashes diverge from the lockfile, and `doctor` verifies existing asset files against their declared SHA-256 digest.
 - Local build readiness is stored per data directory in `<data_dir>/data/<id>/build-receipt.toml` (`schema = 1`, `id`, `rev`, `build_cmd_hash`, `platform`, `outputs_hash`, `verified_outputs`). A plugin with an effective build command is ready only when its local receipt matches the current commit, trimmed command hash, `<os>-<arch>` platform, and declared build outputs hash, and every declared build output exists with matching type inside its owning root.
@@ -96,7 +97,7 @@ plugins = ["base-plugin"]
 plugins = ["rex-notify"]
 
 [build]
-cmd = "make release"
+cmd = ["make release", "make install"]
 # Optional explicit artifact declarations (strings or `{ path = "...", kind = "file" | "dir" }`):
 # trailing "/" implies kind = "dir". Paths resolve relative to the plugin checkout root
 # (or `$PLUGIN_DIR/`), `$DATA_DIR/`, or `$BIN_DIR/` (`$DATA_DIR/bin`).
@@ -140,7 +141,7 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 - `[release.assets."<os>-<arch>"]` downloads `https://` or `file://` binaries, verifies SHA-256 before moving into place, and marks them executable.
 - `[dependencies.<id>]` resolves transitive Git dependencies across sync, update, and build waves, rejects conflicting source URLs or incompatible version constraints, locks them, and orders them before dependents in `manifest.lua`.
 - `[optional]` lists optional plugin IDs in `plugins = [...]`. When an optional plugin is enabled and present in the resolved graph, `rexipe` orders it before its consumer and rejects cycles formed through present optional dependencies. Missing, disabled, or OS-skipped optional plugins do not fail sync or block consumer loading.
-- `[build]` runs via `sh -c <cmd>` with working directory set to the plugin checkout and environment variables `REXIPE_PLUGIN_ID`, `REXIPE_PLUGIN_DIR`, `REXIPE_DATA_DIR`, and `REXIPE_BIN_DIR`. Optional `outputs` entries validate relative paths without `..`, absolute paths, `\`, or unknown `$VAR` prefixes; readiness checks file/directory presence and canonical root containment without executable permission probes. Setting `build_outputs` in `plugins.toml` replaces manifest `outputs` (`build_outputs = []` clears them); setting `build = ""` disables the manifest build command.
+- `[build].cmd` accepts a string or a sequence. Each command runs in its own `sh -c` process in the plugin checkout. Every process gets `REXIPE_PLUGIN_ID`, `REXIPE_PLUGIN_DIR`, `REXIPE_DATA_DIR`, and `REXIPE_BIN_DIR`. A failed step stops the sequence and prevents a success receipt. Optional `outputs` entries reject absolute paths, `..` segments, `\`, and unknown `$VAR` prefixes. Readiness checks type and canonical root containment. Setting `build_outputs` in `plugins.toml` replaces manifest `outputs`. Use `build_outputs = []` to clear them.
 - `[service]` (and legacy `[events]`) are opt-in and never start automatically; use `rexipe service enable/disable/status/run <id>`.
 
 ## 4. Runtime loader (`manifest.lua`, `loader.lua`, `ui.lua`, and `rexipe_manager.lua`)
@@ -233,6 +234,12 @@ Each invocation has one stream. Every line is a JSON object with integer `v` equ
 
 `add`, `sync`, `update`, and `version-apply` report `pending_builds`, the IDs of all active plugins awaiting builds after the operation. A dry run returns an empty array. The Manager compares the report with the previous list to offer new or changed builds.
 
-`build [id,...] --plan` returns `target`, `force`, `entries`, `skipped`, and opaque `plan_hash`. `target` is `null` for all plugins or a sorted, comma-separated list of distinct IDs. Empty, invalid, or undeclared IDs reject the selection. Each entry contains `id`, `source`, `rev`, `cwd`, `data_dir`, `cmd`, `outputs`, and `requires_approval`. Display the complete command before approving. Use the same target and force flag with `--yes --expect-plan HASH`. Event mode requires the hash with `--yes`. The CLI recomputes the ordered plan under the process lock and rejects a mismatch before starting any command. A new revision, changed command, or changed declared outputs needs approval. This check covers all plan fields. Build scripts still run with the user's privileges and can modify files outside the checkout.
+The Manager requests a patch with `update-diff ID --from SHA --to SHA`. Both arguments must be full commit SHAs in the managed checkout. The result includes `id`, `from`, `to`, escaped text in `lines`, and binary change labels in `binary_files`. Binary labels come from the file statistics before the patch body. The response reports `truncated`, `captured_bytes`, `byte_limit`, and `line_limit`. The byte budget covers both the statistics and patch. Viewing a patch leaves the checked-out commits and lockfile unchanged.
+
+`build [id,...] --plan` returns `target`, `force`, `entries`, `skipped`, and opaque `plan_hash`. `target` is `null` for all plugins or a sorted, comma-separated list of distinct IDs. Empty, invalid, or undeclared IDs reject the selection. Entries include `id`, `source`, `rev`, `cwd`, `data_dir`, `cmd`, `outputs`, and `requires_approval`.
+
+Multi-step plans and build results also include `steps`, an array of complete shell commands in execution order. In those entries, `cmd` is a numbered display string. Read `steps` when present and each `cmd` otherwise. In `list`, the corresponding fields are `build_steps` and `build_cmd`.
+
+Display every command in order before approving. Use the same target and force flag with `--yes --expect-plan HASH`. Event mode requires the hash with `--yes`. The CLI recomputes the plan under the process lock and rejects any mismatch before it starts a command. A new revision, changed command order, changed command, or changed declared outputs requires approval. Build scripts run with the user's privileges and can modify files outside the checkout.
 
 A failed generation operation can include `rollback` with `status` equal to `restored` or `incomplete`, `files_restored`, `checkouts_restored`, and `errors`. The lock covers cooperating processes using the same data directory. Recovery applies to handled errors. Process termination, downloaded assets, build effects, and OS services are outside this guarantee. `remove` disables services after commit. `clean --lock` writes the pruned lock before deleting checkouts. A `post_commit` error includes `post_commit.failures` with `id`, `operation`, and `message`. Retry the failed cleanup separately. Never assume a failed exit implies unchanged configuration.

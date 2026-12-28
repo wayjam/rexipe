@@ -422,4 +422,97 @@ mod tests {
             [Effect::StartWrite(_, JobRequest::Sync { .. })]
         ));
     }
+
+    #[test]
+    fn returning_from_patch_diff_keeps_confirm_redraw_gate_active() {
+        use crate::manager::state::{JobEvent, JobOutcome};
+
+        let mut state = ManagerState::new(false, false);
+        state.resize(120, 24);
+        let from = "a".repeat(40);
+        let to = "b".repeat(40);
+        let plan = serde_json::from_value(serde_json::json!({
+            "ids": ["alpha"],
+            "plan_hash": "sha256:gate",
+            "skipped": {},
+            "entries": [{
+                "id": "alpha",
+                "source": "github:example/alpha",
+                "target": "branch:main",
+                "old_head": from,
+                "new_head": to,
+                "resolved_version": "main",
+                "old_lock": {
+                    "id": "alpha",
+                    "source": "github:example/alpha",
+                    "adapter": "raw",
+                    "rev": from,
+                    "tree_hash": "t1"
+                },
+                "non_fast_forward": false,
+                "commits": ["bbbbbbb fix"],
+                "stat": "1 file changed"
+            }]
+        }))
+        .unwrap();
+        let effects = state.handle_key("r", None);
+        let Effect::StartQuery(job_id, _) = effects[0] else {
+            panic!("expected query");
+        };
+        state.on_job_event(JobEvent::Finished {
+            job_id,
+            result: Ok(JobOutcome::UpdatePreview(plan)),
+        });
+        state.dirty = false;
+
+        // Open diff on drawn revision 1, then press Esc -> returns to Confirm with dirty=true.
+        assert!(matches!(
+            input_effects(
+                &mut state,
+                ClientMsg::Key {
+                    key: "d".into(),
+                    text: None,
+                    revision: Some(1),
+                },
+                1,
+            )
+            .unwrap()
+            .as_slice(),
+            [Effect::StartQuery(_, JobRequest::UpdateDiff { .. })]
+        ));
+        state.dirty = false;
+        let _ = input_effects(
+            &mut state,
+            ClientMsg::Key {
+                key: "esc".into(),
+                text: None,
+                revision: Some(2),
+            },
+            2,
+        )
+        .unwrap();
+        assert!(matches!(state.mode, ViewMode::Confirm(_)));
+        assert!(state.dirty);
+
+        // Approval before redraw must be dropped by the SDUI revision/dirty gate.
+        let approve = |rev| ClientMsg::Key {
+            key: "y".into(),
+            text: None,
+            revision: rev,
+        };
+        assert!(input_effects(&mut state, approve(Some(2)), 2)
+            .unwrap()
+            .is_empty());
+        state.dirty = false;
+        assert!(input_effects(&mut state, approve(Some(2)), 3)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            input_effects(&mut state, approve(Some(3)), 3)
+                .unwrap()
+                .as_slice(),
+            [Effect::StartWrite(_, JobRequest::ApplyUpdate { plan_hash, .. })]
+                if plan_hash == "sha256:gate"
+        ));
+    }
 }
