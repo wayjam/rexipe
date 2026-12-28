@@ -1,3 +1,4 @@
+use super::history::{record_history_in_backup, GenerationChange};
 use super::paths::{
     expand_include_pattern, is_config_readonly, load_user_config, plugin_checkout_installed,
     read_optional, resolve_effective_plugin_root, RuntimePaths,
@@ -13,7 +14,6 @@ use crate::manifest_gen::{render_generation, ManifestRuntimeMeta};
 use crate::model::config::{
     AdapterPreference, PluginFragment, TargetOs, UserConfig, UserPluginSpec,
 };
-use super::history::record_history_in_backup;
 use crate::model::history::HistoryOperation;
 use crate::model::ir::ResolvedPlugin;
 use crate::model::lockfile::{LockedPlugin, Lockfile};
@@ -307,16 +307,24 @@ pub(super) fn commit_generation_and_reload(
         .history_context
         .clone()
         .unwrap_or((history_op, history_detail));
+    let ready_plugins = sorted
+        .iter()
+        .filter(|plugin| plugin.ready)
+        .map(|plugin| plugin.id.clone())
+        .collect();
     backup.history_entry_id = record_history_in_backup(
         backup,
         paths,
         cfg.settings.history_limit,
-        effective_op,
-        &old_lock,
-        &new_lock,
-        &target_edits,
-        will_reload,
-        effective_detail,
+        GenerationChange {
+            operation: effective_op,
+            old_lock: &old_lock,
+            new_lock: &new_lock,
+            target_edits: &target_edits,
+            ready_plugins: &ready_plugins,
+            reloaded: will_reload,
+            detail: effective_detail,
+        },
     )?;
     if !no_reload && cfg.settings.auto_reload {
         reload_rex_if_present()
@@ -504,9 +512,9 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
                 let readiness =
                     evaluate_build_readiness(&resolved, locked_entry, head.as_deref(), false)?;
                 if readiness.needs_build() {
-                    let detail = readiness
-                        .reason
-                        .unwrap_or_else(|| "local build receipt does not match restored commit".into());
+                    let detail = readiness.reason.unwrap_or_else(|| {
+                        "local build receipt does not match restored commit".into()
+                    });
                     return Err(RexipeError::Drift(format!(
                         "cannot roll back plugin '{id}' into ready state ({detail}); rollback cannot undo build side effects; run 'rexipe sync' and 'rexipe build {id} --yes'"
                     )));
@@ -525,12 +533,15 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
             backup,
             paths,
             cfg.settings.history_limit,
-            HistoryOperation::Rollback,
-            &current_lock,
-            &new_lock,
-            &rollback_target_edits,
-            will_reload,
-            Some("rollback to previous generation".into()),
+            GenerationChange {
+                operation: HistoryOperation::Rollback,
+                old_lock: &current_lock,
+                new_lock: &new_lock,
+                target_edits: &rollback_target_edits,
+                ready_plugins: &ready_ids,
+                reloaded: will_reload,
+                detail: Some("rollback to previous generation".into()),
+            },
         )?;
         let reloaded = auto_reload && reload_rex_if_present()?;
         Ok(RollbackReport {

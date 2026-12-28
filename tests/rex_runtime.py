@@ -67,9 +67,11 @@ if __name__ == '__main__':
         sync()
         # Delayed runtime query (1s) must not block list rendering or close on stdio manager.
         slow_rex = root / 'slow-rex'
-        slow_rex.write_text('#!/bin/sh\nsleep 1\nexit 1\n')
+        slow_pid = root / 'slow.pid'
+        slow_rex.write_text('#!/bin/sh\ntrap "" TERM\nprintf "%s\\n" "$$" > "$PROBE_PID"\nexec /bin/sleep 8\n')
         slow_rex.chmod(0o755)
-        slow_env = dict(env, REXIPE_REX_BIN=str(slow_rex), REX_SERVER=f'unix://{root}/slow.sock')
+        slow_env = dict(env, REXIPE_REX_BIN=str(slow_rex), REX_SERVER=f'unix://{root}/slow.sock',
+                        PROBE_PID=str(slow_pid))
         worker = subprocess.Popen([binary, '--config', config, '--data-dir', root / 'data',
                                    'manager', '--stdio'],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=slow_env)
@@ -86,9 +88,22 @@ if __name__ == '__main__':
                     listed = msg
                     break
             assert listed is not None, 'list did not render before delayed runtime probe'
+            deadline = time.monotonic() + 1
+            while not slow_pid.is_file() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            pid = int(slow_pid.read_text())
             worker.stdin.write('{"op":"key","key":"q"}\n')
             worker.stdin.flush()
             worker.wait(timeout=0.5)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError('TERM-resistant runtime probe survived Manager exit')
         finally:
             if worker.poll() is None:
                 worker.kill()

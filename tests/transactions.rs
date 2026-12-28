@@ -33,7 +33,10 @@ fn second_fragment_edit_failure_restores_first() {
     let err = cmd_remove_many(&paths, &["first", "second"], true).unwrap_err();
     let rollback = err.rollback_outcome().unwrap();
     assert_eq!(rollback.status, RollbackStatus::Restored);
-    assert_eq!(rollback.files_restored, [first.clone()]);
+    assert_eq!(
+        rollback.files_restored.as_slice(),
+        std::slice::from_ref(&first)
+    );
     assert_eq!(fs::read_to_string(first).unwrap(), before);
 }
 
@@ -83,8 +86,7 @@ fn failed_service_cleanup_leaves_committed_config_and_retryable_unit() {
     let record: serde_json::Value = serde_json::from_slice(
         out.stdout
             .split(|b| *b == b'\n')
-            .filter(|l| !l.is_empty())
-            .next_back()
+            .rfind(|l| !l.is_empty())
             .unwrap(),
     )
     .unwrap();

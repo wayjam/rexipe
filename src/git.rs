@@ -204,13 +204,12 @@ fn create_clone_staging_dir(dest: &Path) -> Result<PathBuf, GitError> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = CLONE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_name = format!(".{target_name}{CLONE_STAGE_INFIX}{pid}-{seq}{CLONE_STAGE_SUFFIX}");
+        let stage_name =
+            format!(".{target_name}{CLONE_STAGE_INFIX}{pid}-{seq}{CLONE_STAGE_SUFFIX}");
         let stage_dir = parent.join(stage_name);
         match fs::create_dir(&stage_dir) {
             Ok(()) => {
-                let marker = format!(
-                    "{CLONE_MARKER_MAGIC}\npid={pid}\ntarget={target_name}\n"
-                );
+                let marker = format!("{CLONE_MARKER_MAGIC}\npid={pid}\ntarget={target_name}\n");
                 if let Err(err) = fs::write(stage_dir.join(CLONE_MARKER_FILE), marker) {
                     let _ = fs::remove_dir_all(&stage_dir);
                     return Err(GitError::Spawn(err));
@@ -254,8 +253,12 @@ impl Drop for StagingGuard {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cstring_path(path: &Path) -> Result<std::ffi::CString, GitError> {
     use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| GitError::Spawn(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL")))
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        GitError::Spawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ))
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -638,6 +641,7 @@ impl GitRunner {
         args: &[&str],
         operation: &str,
         timeout: Duration,
+        capture_stdout: bool,
     ) -> Result<String, GitError> {
         if CANCEL_REQUESTED.load(Ordering::SeqCst) {
             return Err(GitError::Cancelled {
@@ -646,11 +650,17 @@ impl GitRunner {
             });
         }
         let (stderr_capture, stderr_file) = TempCaptureFile::create("stderr")?;
+        let (stdout_capture, stdout) = if capture_stdout {
+            let (capture, file) = TempCaptureFile::create("stdout")?;
+            (Some(capture), Stdio::from(file))
+        } else {
+            (None, Stdio::null())
+        };
 
         let mut cmd = Command::new("git");
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(Stdio::from(stderr_file));
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -723,7 +733,7 @@ impl GitRunner {
                 stderr: stderr_capture.read_bounded(),
             });
         }
-        Ok(String::new())
+        Ok(stdout_capture.map_or_else(String::new, |capture| capture.read_bounded()))
     }
 
     pub fn validate_checkout(repo: &Path) -> Result<String, GitError> {
@@ -814,10 +824,9 @@ impl GitRunner {
                 path: dest.to_path_buf(),
             });
         }
-        if let (Some(parent), Some(target_name)) = (
-            dest.parent(),
-            dest.file_name().and_then(|n| n.to_str()),
-        ) {
+        if let (Some(parent), Some(target_name)) =
+            (dest.parent(), dest.file_name().and_then(|n| n.to_str()))
+        {
             cleanup_stale_clone_staging_dirs(parent, Some(target_name));
         }
 
@@ -831,6 +840,7 @@ impl GitRunner {
             &["clone", "--filter=blob:none", "--quiet", url, &staged_str],
             "clone",
             timeout,
+            false,
         )?;
         Self::validate_checkout(&staged_checkout)?;
         publish_dir_without_overwrite(&staged_checkout, dest)?;
@@ -851,6 +861,7 @@ impl GitRunner {
             &["fetch", "--prune", "--tags", "--quiet", "origin"],
             "fetch",
             timeout,
+            false,
         )?;
         Ok(())
     }
@@ -861,7 +872,22 @@ impl GitRunner {
                 path: repo.to_path_buf(),
             });
         }
-        Self::run(Some(repo), &["checkout", "--quiet", target])?;
+        let resolved;
+        let commit = if matches!(target.len(), 40 | 64)
+            && target.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            target
+        } else {
+            resolved = Self::rev_parse(repo, target)?;
+            &resolved
+        };
+        Self::run_with_timeout(
+            Some(repo),
+            &["checkout", "--quiet", "--detach", commit],
+            "checkout",
+            git_network_timeout(),
+            false,
+        )?;
         Ok(())
     }
 
@@ -870,7 +896,15 @@ impl GitRunner {
     }
 
     pub fn rev_parse(repo: &Path, target: &str) -> Result<String, GitError> {
-        Self::run(Some(repo), &["rev-parse", &format!("{target}^{{commit}}")])
+        Self::run(
+            Some(repo),
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{target}^{{commit}}"),
+            ],
+        )
     }
 
     pub fn show_file_optional(
@@ -885,9 +919,7 @@ impl GitRunner {
             .args(["show", &spec])
             .output()?;
         if output.status.success() {
-            return Ok(Some(
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-            ));
+            return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.contains("exists on disk, but not in")
@@ -1038,7 +1070,13 @@ impl GitRunner {
         to: &str,
     ) -> Result<(bool, String), GitError> {
         let removed = Self::run(Some(repo), &["rev-list", "-1", from, "--not", to])?;
-        let stat = Self::run(Some(repo), &["diff", "--shortstat", from, to, "--"])?;
+        let stat = Self::run_with_timeout(
+            Some(repo),
+            &["diff", "--shortstat", from, to, "--"],
+            "diff",
+            git_network_timeout(),
+            true,
+        )?;
         Ok((!removed.is_empty(), stat))
     }
     pub fn commit_summary(repo: &Path, from: &str, to: &str) -> Vec<String> {
@@ -1062,9 +1100,12 @@ impl GitRunner {
             return Ok(true);
         }
         let mut cmd = Command::new("git");
-        cmd.env("GIT_TERMINAL_PROMPT", "0")
-            .current_dir(repo)
-            .args(["merge-base", "--is-ancestor", from, to]);
+        cmd.env("GIT_TERMINAL_PROMPT", "0").current_dir(repo).args([
+            "merge-base",
+            "--is-ancestor",
+            from,
+            to,
+        ]);
         let output = cmd.output()?;
         match output.status.code() {
             Some(0) => Ok(true),
@@ -1116,4 +1157,3 @@ impl GitRunner {
         })
     }
 }
-

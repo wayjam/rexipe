@@ -23,6 +23,21 @@ const MAX_STDERR_TAIL: usize = 512;
 struct TrackedQuery {
     pid: u32,
     cancel_signalled: Arc<AtomicBool>,
+    runtime_probe: bool,
+}
+
+impl TrackedQuery {
+    fn cancel(&self) {
+        #[cfg(unix)]
+        if self.runtime_probe {
+            // The read-only probe may outlive the Manager unless it is stopped before exit.
+            unsafe { libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL) };
+            return;
+        }
+        if terminate_process_group(self.pid) {
+            self.cancel_signalled.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 pub struct JobDispatcher {
@@ -58,6 +73,7 @@ impl JobDispatcher {
         let tracked = TrackedQuery {
             pid,
             cancel_signalled: Arc::new(AtomicBool::new(false)),
+            runtime_probe: true,
         };
         self.queries
             .lock()
@@ -119,18 +135,14 @@ impl JobDispatcher {
     pub fn cancel_query(&self, job_id: JobId) {
         let guard = self.queries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tracked) = guard.get(&job_id) {
-            if terminate_process_group(tracked.pid) {
-                tracked.cancel_signalled.store(true, Ordering::SeqCst);
-            }
+            tracked.cancel();
         }
     }
 
     pub fn cancel_all_queries(&self) {
         let guard = self.queries.lock().unwrap_or_else(|e| e.into_inner());
         for tracked in guard.values() {
-            if terminate_process_group(tracked.pid) {
-                tracked.cancel_signalled.store(true, Ordering::SeqCst);
-            }
+            tracked.cancel();
         }
     }
 
@@ -165,6 +177,7 @@ impl JobDispatcher {
                     TrackedQuery {
                         pid,
                         cancel_signalled: Arc::clone(&cancel_signalled),
+                        runtime_probe: false,
                     },
                 );
         }

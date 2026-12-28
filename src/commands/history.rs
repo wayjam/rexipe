@@ -4,11 +4,12 @@ use super::paths::{
 };
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
 use super::update::{update, ExactTarget, UpdateSelection};
-use crate::adapter::AdapterRegistry;
+use crate::adapter::{effective_build_cmd, AdapterRegistry};
+use crate::build_state::evaluate_build_readiness;
 use crate::config_edit::{set_and_verify_plugin_target, TargetDeclarationUndo};
 use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
-use crate::git::{compute_build_cmd_hash, GitRunner};
+use crate::git::GitRunner;
 use crate::model::config::{TargetOs, UserConfig, UserPluginSpec, DEFAULT_HISTORY_LIMIT};
 use crate::model::history::{
     DeclarationTargetChange, HistoryEntry, HistoryFile, HistoryOperation, HistoryOutcome,
@@ -124,7 +125,9 @@ fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, RexipeError> {
     }
 }
 
-fn load_history_file_readonly(paths: &RuntimePaths) -> Result<(HistoryFile, Option<HistoryWarning>), RexipeError> {
+fn load_history_file_readonly(
+    paths: &RuntimePaths,
+) -> Result<(HistoryFile, Option<HistoryWarning>), RexipeError> {
     let path = paths.history_path();
     let Some(raw_bytes) = read_optional_bytes(&path)? else {
         return Ok((HistoryFile::default(), None));
@@ -145,22 +148,28 @@ fn load_history_file_readonly(paths: &RuntimePaths) -> Result<(HistoryFile, Opti
     }
 }
 
-/// Record a committed lockfile/declaration delta inside the active `GenerationBackup`.
-/// If the history file on disk is malformed, the raw bytes are preserved in a sibling
-/// `.corrupt-*` file (also tracked in `backup` so reload rollback restores everything)
-/// and a fresh versioned history file is written.
+pub(super) struct GenerationChange<'a> {
+    pub operation: HistoryOperation,
+    pub old_lock: &'a Lockfile,
+    pub new_lock: &'a Lockfile,
+    pub target_edits: &'a [TargetDeclarationUndo],
+    pub ready_plugins: &'a BTreeSet<PluginId>,
+    pub reloaded: bool,
+    pub detail: Option<String>,
+}
+
 pub(super) fn record_history_in_backup(
     backup: &mut GenerationBackup,
     paths: &RuntimePaths,
     limit: usize,
-    operation: HistoryOperation,
-    old_lock: &Lockfile,
-    new_lock: &Lockfile,
-    target_edits: &[TargetDeclarationUndo],
-    reloaded: bool,
-    detail: Option<String>,
+    change: GenerationChange<'_>,
 ) -> Result<Option<u64>, RexipeError> {
-    let changes = compute_lock_deltas(old_lock, new_lock, target_edits);
+    let changes = compute_lock_deltas(
+        change.old_lock,
+        change.new_lock,
+        change.target_edits,
+        change.ready_plugins,
+    );
     if changes.is_empty() {
         return Ok(None);
     }
@@ -186,10 +195,10 @@ pub(super) fn record_history_in_backup(
     let entry = HistoryEntry {
         id: 0,
         timestamp_unix: unix_timestamp_now(),
-        operation,
+        operation: change.operation,
         outcome: HistoryOutcome::Committed,
-        detail,
-        reloaded,
+        detail: change.detail,
+        reloaded: change.reloaded,
         changes,
     };
     let entry_id = history.append(entry, limit);
@@ -210,7 +219,11 @@ pub(super) fn mark_history_cleanup_failed(
     let Ok(mut history) = HistoryFile::parse_json(&raw) else {
         return Ok(());
     };
-    let Some(entry) = history.entries.iter_mut().find(|entry| entry.id == entry_id) else {
+    let Some(entry) = history
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id == entry_id)
+    else {
         return Ok(());
     };
     entry.outcome = HistoryOutcome::CommittedCleanupFailed;
@@ -223,11 +236,18 @@ fn compute_lock_deltas(
     old_lock: &Lockfile,
     new_lock: &Lockfile,
     target_edits: &[TargetDeclarationUndo],
+    ready_plugins: &BTreeSet<PluginId>,
 ) -> Vec<HistoryPluginChange> {
-    let old_by_id: BTreeMap<&PluginId, &LockedPlugin> =
-        old_lock.plugin.iter().map(|entry| (&entry.id, entry)).collect();
-    let new_by_id: BTreeMap<&PluginId, &LockedPlugin> =
-        new_lock.plugin.iter().map(|entry| (&entry.id, entry)).collect();
+    let old_by_id: BTreeMap<&PluginId, &LockedPlugin> = old_lock
+        .plugin
+        .iter()
+        .map(|entry| (&entry.id, entry))
+        .collect();
+    let new_by_id: BTreeMap<&PluginId, &LockedPlugin> = new_lock
+        .plugin
+        .iter()
+        .map(|entry| (&entry.id, entry))
+        .collect();
     let edits_by_id: BTreeMap<&PluginId, &TargetDeclarationUndo> =
         target_edits.iter().map(|edit| (&edit.id, edit)).collect();
 
@@ -249,9 +269,8 @@ fn compute_lock_deltas(
             before: undo.before.clone(),
             after: undo.expected_after.clone(),
         });
-        let needs_build = new_entry.is_some_and(|entry| {
-            !entry.build_cmd_hash.is_empty() && entry.built_rev != entry.rev
-        });
+        let needs_build = new_entry
+            .is_some_and(|entry| !entry.build_cmd_hash.is_empty() && !ready_plugins.contains(id));
         changes.push(HistoryPluginChange {
             id: id.clone(),
             old_lock: old_entry.cloned(),
@@ -751,33 +770,33 @@ fn build_and_validate_restore(
         target_manifest.as_ref(),
     )?;
 
-    // Predict whether the restored revision will require a build.
-    let effective_build_cmd = spec
-        .build
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            target_manifest
-                .as_ref()
-                .and_then(|m| m.build.cmd.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    let build_hash = compute_build_cmd_hash(effective_build_cmd);
-    let needs_build = if build_hash.is_empty() {
-        false
+    let needs_build = if current_lock.rev == target_lock.rev {
+        let (root, _) = resolve_effective_plugin_root(paths, &cfg, plugin_id, spec)?;
+        let plugin = AdapterRegistry::default().resolve(
+            plugin_id,
+            spec,
+            &root,
+            &paths.plugin_data_dir(plugin_id),
+            &paths.config_dir(),
+        )?;
+        evaluate_build_readiness(&plugin, Some(&target_lock), Some(&target_lock.rev), false)?
+            .needs_build()
     } else {
-        !(current_lock.rev == target_lock.rev
-            && current_lock.build_cmd_hash == build_hash
-            && current_lock.built_rev == target_lock.rev)
+        effective_build_cmd(
+            spec,
+            target_manifest.and_then(|manifest| manifest.build.cmd),
+        )
+        .is_some()
     };
 
     if needs_build {
-        notes.push("Plugin has a build command and will require build approval after restore.".into());
+        notes.push("Review pending builds after restore if local outputs are not ready.".into());
     }
     if declaration_edit.is_some() {
-        notes.push("Declaration target will be restored while preserving comments and unrelated edits.".into());
+        notes.push(
+            "Declaration target will be restored while preserving comments and unrelated edits."
+                .into(),
+        );
     } else {
         notes.push("Declaration target is unchanged; only lockfile, checkout, and manifest for this plugin will move.".into());
     }
@@ -821,12 +840,15 @@ pub fn apply_restore(
     sink: &mut dyn ProgressSink,
 ) -> Result<RestoreReport, RexipeError> {
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    let validated = build_and_validate_restore(paths, expected_plan.history_id, &expected_plan.plugin_id)?;
+    let validated =
+        build_and_validate_restore(paths, expected_plan.history_id, &expected_plan.plugin_id)?;
     if validated.plan.source != expected_plan.source
         || validated.plan.current_rev != expected_plan.current_rev
         || validated.plan.target_rev != expected_plan.target_rev
         || validated.plan.target_version != expected_plan.target_version
+        || validated.plan.target_lock != expected_plan.target_lock
         || validated.plan.declaration_edit != expected_plan.declaration_edit
+        || validated.plan.needs_build != expected_plan.needs_build
     {
         return Err(RexipeError::Drift(
             "restore preview changed since review; preview again".into(),
@@ -843,12 +865,8 @@ pub fn apply_restore(
                 source,
             })?;
             let is_fragment = undo.declaration != paths.config_path;
-            let updated = set_and_verify_plugin_target(
-                &raw,
-                &undo.id,
-                &undo.expected_after,
-                is_fragment,
-            )?;
+            let updated =
+                set_and_verify_plugin_target(&raw, &undo.id, &undo.expected_after, is_fragment)?;
             Some((undo.declaration.clone(), updated, undo.clone()))
         }
         None => None,
@@ -876,9 +894,18 @@ pub fn apply_restore(
         }
         backup.set_history_context(
             HistoryOperation::Restore,
-            Some(format!("restore {} from #{}", plan.plugin_id, plan.history_id)),
+            Some(format!(
+                "restore {} from #{}",
+                plan.plugin_id, plan.history_id
+            )),
         );
-        update(paths, UpdateSelection::Exact(&targets), no_reload, backup, sink)
+        update(
+            paths,
+            UpdateSelection::Exact(&targets),
+            no_reload,
+            backup,
+            sink,
+        )
     })?;
 
     let updated_entry = report

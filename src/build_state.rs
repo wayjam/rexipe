@@ -94,9 +94,9 @@ impl LocalBuildReceipt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputRoot {
-    BinDir,
-    DataDir,
-    PluginDir,
+    Bin,
+    Data,
+    Plugin,
 }
 
 fn parse_build_output_spec(
@@ -123,17 +123,17 @@ fn parse_build_output_spec(
     }
 
     let (root_kind, canonical_prefix, rel_str) = if let Some(rest) = raw.strip_prefix("$BIN_DIR/") {
-        (OutputRoot::BinDir, "$BIN_DIR/", rest)
+        (OutputRoot::Bin, "$BIN_DIR/", rest)
     } else if let Some(rest) = raw.strip_prefix("$DATA_DIR/") {
-        (OutputRoot::DataDir, "$DATA_DIR/", rest)
+        (OutputRoot::Data, "$DATA_DIR/", rest)
     } else if let Some(rest) = raw.strip_prefix("$PLUGIN_DIR/") {
-        (OutputRoot::PluginDir, "", rest)
+        (OutputRoot::Plugin, "", rest)
     } else if raw.starts_with('$') {
         return Err(format!(
             "{field}[{idx}] uses unsupported variable prefix in '{raw}'; allowed prefixes are $DATA_DIR/, $BIN_DIR/, $PLUGIN_DIR/, or a checkout-relative path"
         ));
     } else {
-        (OutputRoot::PluginDir, "", raw)
+        (OutputRoot::Plugin, "", raw)
     };
 
     let rel = Path::new(rel_str);
@@ -199,9 +199,9 @@ pub fn resolve_build_outputs(
         let (root_kind, canonical_prefix, normalized_rel) =
             parse_build_output_spec(item, field, idx)?;
         let base = match root_kind {
-            OutputRoot::BinDir => data_dir.join("bin"),
-            OutputRoot::DataDir => data_dir.to_path_buf(),
-            OutputRoot::PluginDir => root.to_path_buf(),
+            OutputRoot::Bin => data_dir.join("bin"),
+            OutputRoot::Data => data_dir.to_path_buf(),
+            OutputRoot::Plugin => root.to_path_buf(),
         };
         let key = format!("{canonical_prefix}{normalized_rel}");
         if let Some(prev_kind) = seen.insert(key.clone(), item.kind) {
@@ -307,7 +307,11 @@ fn output_exists_within_boundary(
     else {
         return false;
     };
-    canon_target.starts_with(&canon_base) && canon_target != canon_base
+    canon_target.starts_with(&canon_base)
+        && canon_target != canon_base
+        && (!output.spec.starts_with("$BIN_DIR/")
+            || fs::canonicalize(plugin_data_dir)
+                .is_ok_and(|data_root| canon_base.starts_with(data_root)))
 }
 
 pub fn missing_build_outputs(

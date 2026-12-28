@@ -95,7 +95,15 @@ pub fn cmd_list(paths: &RuntimePaths) -> Result<Vec<PluginListItem>, RexipeError
                 if !is_local {
                     build_cmd = resolved.build_cmd.clone();
                 }
-                let readiness = evaluate_build_readiness(&resolved, locked, None, is_local)?;
+                let rev = if !is_local && build_cmd.is_some() {
+                    Some(GitRunner::validate_checkout(
+                        &paths.store_dir().join(id.as_str()),
+                    )?)
+                } else {
+                    None
+                };
+                let readiness =
+                    evaluate_build_readiness(&resolved, locked, rev.as_deref(), is_local)?;
                 needs_build = readiness.needs_build();
                 build_status = readiness.status;
                 missing_build_outputs = readiness.missing_outputs;
