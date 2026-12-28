@@ -50,11 +50,8 @@ def exercise(root, binary):
     def resize(columns, rows):
         rex('block', 'call', '-b', manager, 'resize', json.dumps(dict(columns=columns, rows=rows)))
 
-    def verify_build_log():
-        resize(48, 10)
-        screen('>     beta')
-        key('b')
-        assert 'y Confirm' not in screen('Build review')
+    def review_pages(title):
+        assert 'y Confirm' not in screen(title)
         key('y')
         screen('Scroll to the bottom')
         reviewed = ''
@@ -69,6 +66,14 @@ def exercise(root, binary):
                 if time.monotonic() >= deadline:
                     raise AssertionError('review page did not advance')
                 time.sleep(0.05)
+        assert reviewed, 'approval missing after last page'
+        return reviewed
+
+    def verify_build_log():
+        resize(48, 10)
+        screen('>     beta')
+        key('b')
+        reviewed = review_pages('Build review')
         assert 'reviewed-tail' in reviewed, reviewed
         key('y')
         try:
@@ -322,14 +327,14 @@ echo done-building
         key('y')
         screen('sync complete')
         assert run('git', '-C', repo, 'rev-parse', 'HEAD').strip() == before
-        key('enter')
-        screen('Location')
-        key('shift+/')
-        screen('> e  Disable')
-        key('down')
-        screen('> u  Update plugin')
-        key('enter')
-        screen('Confirm  Update beta')
+        key('o')
+        screen('u Review selected')
+        resize(48, 10)
+        key('u')
+        reviewed = review_pages('Confirm  Update beta')
+        assert 'update' in reviewed, reviewed
+        assert run('git', '-C', repo, 'rev-parse', 'HEAD').strip() == before
+        resize(120, 24)
         screen('y Confirm')
         key('y')
         screen('update complete (1 updated)')

@@ -56,20 +56,33 @@ pub fn cmd_update_with_sink(
     sink: &mut dyn ProgressSink,
 ) -> Result<UpdateReport, RexipeError> {
     let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    GenerationBackup::run(|backup| update(paths, target_id, no_reload, backup, sink, None))
+    GenerationBackup::run(|backup| {
+        update(paths, UpdateSelection::Latest(target_id), no_reload, backup, sink)
+    })
+}
+
+pub(super) struct ExactTarget {
+    pub rev: String,
+    pub resolved_version: String,
+}
+
+pub(super) enum UpdateSelection<'a> {
+    Latest(Option<&'a str>),
+    Exact(&'a BTreeMap<PluginId, ExactTarget>),
 }
 
 pub(super) fn update(
     paths: &RuntimePaths,
-    target_id: Option<&str>,
+    selection: UpdateSelection<'_>,
     no_reload: bool,
     backup: &mut GenerationBackup,
     sink: &mut dyn ProgressSink,
-    expected_head: Option<&str>,
 ) -> Result<UpdateReport, RexipeError> {
     let cfg = load_user_config(&paths.config_path)?;
-    let filter_id = match target_id {
-        Some(raw) => {
+    let mut lockfile = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
+    let current_os = TargetOs::current();
+    let (filter_id, exact) = match selection {
+        UpdateSelection::Latest(Some(raw)) => {
             let id = PluginId::new(raw)?;
             if !cfg.plugins.contains_key(&id)
                 && !collect_active_specs(paths, &cfg, TargetOs::current(), Discovery::BestEffort)?
@@ -80,14 +93,45 @@ pub(super) fn update(
                     paths.config_path.display()
                 )));
             }
-            Some(id)
+            (Some(id), None)
         }
-        None => None,
+        UpdateSelection::Latest(None) => (None, None),
+        UpdateSelection::Exact(targets) => {
+            if targets.is_empty() {
+                return Err(RexipeError::Config("No eligible updates".into()));
+            }
+            let active = collect_active_specs(paths, &cfg, current_os, Discovery::RequireComplete)?;
+            for id in targets.keys() {
+                let Some((spec, _)) = active.get(id) else {
+                    return Err(RexipeError::Drift(format!("plugin '{id}' no longer active")));
+                };
+                if !spec.enabled || !spec.applies_to_os(current_os) || spec.pin
+                    || spec.source.is_local() || resolve_effective_plugin_root(paths, &cfg, id, spec)?.1
+                {
+                    return Err(RexipeError::Drift(format!("plugin '{id}' no longer eligible")));
+                }
+                let repo = paths.store_dir().join(id.as_str());
+                if GitRunner::is_dirty(&repo)? {
+                    return Err(crate::git::GitError::DirtyWorkingTree { path: repo }.into());
+                }
+            }
+            for (id, (spec, _)) in &active {
+                if !spec.enabled || !spec.applies_to_os(current_os) || targets.contains_key(id)
+                    || spec.source.is_local() || resolve_effective_plugin_root(paths, &cfg, id, spec)?.1
+                {
+                    continue;
+                }
+                let head = GitRunner::rev_parse_head(&paths.store_dir().join(id.as_str()))?;
+                if !lockfile.find(id).is_some_and(|e| e.rev == head && e.source == spec.source) {
+                    return Err(RexipeError::Drift(format!(
+                        "unreviewed plugin '{id}' differs from its lock entry; run sync first"
+                    )));
+                }
+            }
+            (None, Some((targets, active)))
+        }
     };
-
-    let mut lockfile = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
     let registry = AdapterRegistry::default();
-    let current_os = TargetOs::current();
     let current_api = detect_rex_api_revision();
     let config_dir = paths.config_dir();
 
@@ -121,6 +165,16 @@ pub(super) fn update(
 
         let mut fetch_tasks: Vec<(PluginId, String, PathBuf, bool)> = Vec::new();
         for (id, spec) in &wave {
+            if let Some((_, active)) = &exact {
+                if !active.get(id).is_some_and(|(old, _)| {
+                    old.source == spec.source && old.target() == spec.target()
+                }) {
+                    return Err(RexipeError::Drift(format!(
+                        "dependency '{id}' is new or changed and requires a separate review"
+                    )));
+                }
+                continue;
+            }
             let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, id, spec)?;
             if is_dev || spec.source.is_local() {
                 if !effective_root.is_dir() {
@@ -140,11 +194,7 @@ pub(super) fn update(
                 })?;
                 fetch_tasks.push((id.clone(), url, repo_dir, false));
             } else if is_target && !spec.pin {
-                // A version-plan apply already fetched and validated the commit under
-                // the process lock; reuse those refs so the same commit is applied.
-                if expected_head.is_none() {
-                    fetch_tasks.push((id.clone(), String::new(), repo_dir, true));
-                }
+                fetch_tasks.push((id.clone(), String::new(), repo_dir, true));
             } else if let Some(entry) = lockfile.find(id) {
                 let head = GitRunner::rev_parse_head(&repo_dir)?;
                 if head != entry.rev {
@@ -162,7 +212,12 @@ pub(super) fn update(
                 source,
             })?;
 
-            let is_target = filter_id.as_ref().is_none_or(|t| t == &id);
+            let approved = exact.as_ref().and_then(|(targets, _)| targets.get(&id));
+            let is_target = if exact.is_some() {
+                approved.is_some()
+            } else {
+                filter_id.as_ref().is_none_or(|t| t == &id)
+            };
             let (effective_root, is_dev) = resolve_effective_plugin_root(paths, &cfg, &id, &spec)?;
             let is_local = is_dev || spec.source.is_local();
 
@@ -205,10 +260,12 @@ pub(super) fn update(
                     }
                     let locked_entry = lockfile.find(&id).cloned();
                     let label = if let Some(entry) = &locked_entry {
-                        with_stage(sink, id.as_str(), "checkout", || {
-                            backup.checkout(&repo_dir, &entry.rev)?;
-                            Ok(((), format!("rev {}", short_rev(&entry.rev))))
-                        })?;
+                        if exact.is_none() {
+                            with_stage(sink, id.as_str(), "checkout", || {
+                                backup.checkout(&repo_dir, &entry.rev)?;
+                                Ok(((), format!("rev {}", short_rev(&entry.rev))))
+                            })?;
+                        }
                         entry.resolved_version.clone()
                     } else {
                         let (_, label) = with_stage(sink, id.as_str(), "checkout", || {
@@ -289,18 +346,11 @@ pub(super) fn update(
                         .unwrap_or_default();
 
                     let resolved_version = with_stage(sink, id.as_str(), "checkout", || {
-                        let (target_ref, resolved_version) =
-                            GitRunner::resolve_target(&repo_dir, &spec.target())?;
-                        let target_rev = GitRunner::rev_parse(&repo_dir, &target_ref)?;
-                        if let Some(expected) = expected_head {
-                            if target_rev != expected {
-                                return Err(RexipeError::Drift(
-                                    "version preview changed; review again".into(),
-                                ));
-                            }
-                        }
-                        let checkout_target = expected_head.unwrap_or(target_ref.as_str());
-                        backup.checkout(&repo_dir, checkout_target)?;
+                        let (target_ref, resolved_version) = match approved {
+                            Some(target) => (target.rev.clone(), target.resolved_version.clone()),
+                            None => GitRunner::resolve_target(&repo_dir, &spec.target())?,
+                        };
+                        backup.checkout(&repo_dir, &target_ref)?;
                         Ok((
                             resolved_version.clone(),
                             format!("{resolved_version} ({})", short_rev(&target_ref)),
@@ -310,6 +360,11 @@ pub(super) fn update(
                     let root = resolve_plugin_root(paths, &id, &spec);
                     let (resolved, update_entry) = with_stage(sink, id.as_str(), "verify", || {
                         let new_rev = GitRunner::rev_parse_head(&repo_dir)?;
+                        if approved.is_some_and(|target| target.rev != new_rev) {
+                            return Err(RexipeError::Drift(format!(
+                                "plugin '{id}' did not reach the approved commit"
+                            )));
+                        }
                         let mut resolved =
                             registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
                         resolved.checkout_dir = repo_dir.clone();
@@ -409,6 +464,13 @@ pub(super) fn update(
         }
     }
 
+    if let Some((targets, _)) = exact {
+        if updated.len() != targets.len() {
+            return Err(RexipeError::Drift(
+                "selected dependencies changed during update; review again".into(),
+            ));
+        }
+    }
     let lock_text = lockfile.to_toml_string().map_err(RexipeError::Runtime)?;
     let skipped_ids = skipped_plugin_ids(&cfg, current_os);
     let reloaded = commit_generation_and_reload(

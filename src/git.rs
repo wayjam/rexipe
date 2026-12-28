@@ -276,7 +276,7 @@ impl GitRunner {
                         req: req.to_string(),
                     });
                 };
-                Ok((tag, ver.to_string()))
+                Ok((format!("refs/tags/{tag}"), ver.to_string()))
             }
             VersionTarget::Version(VersionSpec::Ref(r)) => {
                 // Preserve the old `version = "stable"` convention: prefer the
@@ -320,6 +320,19 @@ impl GitRunner {
         }
     }
 
+    pub(crate) fn origin(repo: &Path) -> Result<String, GitError> {
+        Self::run(Some(repo), &["config", "--get", "remote.origin.url"])
+    }
+
+    pub(crate) fn change_summary(
+        repo: &Path,
+        from: &str,
+        to: &str,
+    ) -> Result<(bool, String), GitError> {
+        let removed = Self::run(Some(repo), &["rev-list", "-1", from, "--not", to])?;
+        let stat = Self::run(Some(repo), &["diff", "--shortstat", from, to, "--"])?;
+        Ok((!removed.is_empty(), stat))
+    }
     pub fn commit_summary(repo: &Path, from: &str, to: &str) -> Vec<String> {
         if from.is_empty() || from == to {
             return Vec::new();

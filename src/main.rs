@@ -3,11 +3,11 @@ mod output;
 use clap::{Parser, Subcommand};
 use output::Output;
 use rexipe::commands::{
-    apply_version, cmd_add_with_options, cmd_build_plan, cmd_build_with_sink, cmd_clean,
+    apply_update, apply_version, cmd_add_with_options, cmd_build_plan, cmd_build_with_sink, cmd_clean,
     cmd_doctor, cmd_init, cmd_list, cmd_outdated_with_sink, cmd_remove_many, cmd_rollback,
     cmd_service_disable, cmd_service_enable, cmd_service_run, cmd_service_status,
     cmd_set_plugin_flag, cmd_sync, cmd_sync_with_sink, cmd_update_with_sink, load_user_config,
-    preview_version, BuildOptions, InitLuaStatus, PluginBoolField, RuntimePaths, VersionPlan,
+    preview_update, preview_version, BuildOptions, InitLuaStatus, PluginBoolField, RuntimePaths, VersionPlan,
 };
 use rexipe::error::RexipeError;
 use std::io::IsTerminal;
@@ -93,6 +93,18 @@ enum Commands {
         branch: Option<String>,
         #[arg(long)]
         build: Option<String>,
+        #[arg(long)]
+        no_reload: bool,
+    },
+    #[command(hide = true)]
+    UpdatePreview {
+        ids: Vec<String>,
+    },
+    #[command(hide = true)]
+    UpdateApply {
+        ids: Vec<String>,
+        #[arg(long)]
+        expect_plan: String,
         #[arg(long)]
         no_reload: bool,
     },
@@ -358,6 +370,26 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
             )?;
             if output.human(&report) {
                 println!("added plugin; synced {} plugin(s)", report.synced.len());
+            }
+        }
+        Commands::UpdatePreview { ids } => {
+            let plan = preview_update(&paths, ids, output)?;
+            if output.human(&plan) {
+                for item in &plan.entries {
+                    println!("{}: {} -> {} ({})", item.id, item.old_head, item.new_head, item.resolved_version);
+                }
+                for (id, reason) in &plan.skipped {
+                    println!("{id}: {reason}");
+                }
+                println!("{}", plan.plan_hash);
+            }
+        }
+        Commands::UpdateApply { ids, expect_plan, no_reload } => {
+            let report = apply_update(&paths, ids, &expect_plan, no_reload, output)?;
+            if output.human(&report) {
+                for item in report.updated {
+                    println!("{}: {} -> {}", item.id, item.old_rev, item.new_rev);
+                }
             }
         }
         Commands::VersionPreview {

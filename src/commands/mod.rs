@@ -7,6 +7,7 @@ mod service;
 mod sync;
 mod transaction;
 mod update;
+mod update_review;
 mod version;
 
 pub use build::{
@@ -30,4 +31,5 @@ pub use update::{
     cmd_outdated, cmd_outdated_with_sink, cmd_update, cmd_update_with_sink, OutdatedEntry,
     UpdateEntry, UpdateReport,
 };
+pub use update_review::{apply_update, preview_update, UpdateCandidate, UpdatePlan};
 pub use version::{apply_version, preview_version, VersionPlan};

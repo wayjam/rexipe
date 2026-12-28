@@ -1,7 +1,7 @@
 use crate::commands::{
     BuildPlan, BuildReport, CleanReport, DoctorReport, OutdatedEntry, PluginListItem,
-    RollbackReport, RuntimePaths, ServiceStatusItem, ServiceToggleReport, SyncReport, UpdateReport,
-    VersionPlan,
+    RollbackReport, RuntimePaths, ServiceStatusItem, ServiceToggleReport, SyncReport, UpdatePlan,
+    UpdateReport, VersionPlan,
 };
 use crate::manager::runtime;
 use crate::manager::state::{JobEvent, JobFailure, JobId, JobOutcome, JobRequest, VersionTarget};
@@ -256,11 +256,21 @@ fn build_subcommand_args(paths: &RuntimePaths, req: &JobRequest) -> Vec<OsString
                 args.push("--locked".into());
             }
         }
-        JobRequest::Update { target_id } => {
-            args.push("update".into());
-            if let Some(id) = target_id {
-                push_plugin_id(&mut args, id);
+        JobRequest::PreviewUpdate { ids } => {
+            args.push("update-preview".into());
+            if ids.iter().any(|id| id.starts_with('-')) {
+                args.push("--".into());
             }
+            args.extend(ids.iter().map(OsString::from));
+        }
+        JobRequest::ApplyUpdate { ids, plan_hash } => {
+            args.push("update-apply".into());
+            args.push("--expect-plan".into());
+            args.push(plan_hash.into());
+            if ids.iter().any(|id| id.starts_with('-')) {
+                args.push("--".into());
+            }
+            args.extend(ids.iter().map(OsString::from));
         }
         JobRequest::PreviewVersion { id, target } => {
             args.push("version-preview".into());
@@ -701,7 +711,10 @@ fn decode_outcome(req: &JobRequest, val: Value) -> Result<JobOutcome, String> {
         JobRequest::Sync { .. } => serde_json::from_value::<SyncReport>(val)
             .map(JobOutcome::Sync)
             .map_err(|e| format!("invalid sync result: {e}")),
-        JobRequest::Update { .. } => serde_json::from_value::<UpdateReport>(val)
+        JobRequest::PreviewUpdate { .. } => serde_json::from_value::<UpdatePlan>(val)
+            .map(JobOutcome::UpdatePreview)
+            .map_err(|e| format!("invalid update preview result: {e}")),
+        JobRequest::ApplyUpdate { .. } => serde_json::from_value::<UpdateReport>(val)
             .map(JobOutcome::Update)
             .map_err(|e| format!("invalid update result: {e}")),
         JobRequest::PreviewVersion { .. } => serde_json::from_value::<Box<VersionPlan>>(val)
