@@ -9,6 +9,7 @@ use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::GitRunner;
 use crate::model::config::{TargetOs, UserConfig, UserPluginSpec};
+use crate::model::history::HistoryOperation;
 use crate::model::lockfile::LockedPlugin;
 use crate::model::source::{validate_branch_name, PluginId, VersionSpec, VersionTarget};
 use crate::progress::ProgressSink;
@@ -274,11 +275,13 @@ pub fn apply_version(
             resolved_version: plan.resolved_version.clone(),
         },
     )]);
+    let detail = format!("{} target {} -> {}", plan.id, plan.old_target, plan.new_target);
     GenerationBackup::run(|backup| {
         backup.replace(undo.declaration.clone(), Some(&updated), None)?;
         if undo.before != undo.expected_after {
             backup.record_target_edit(undo);
         }
+        backup.set_history_context(HistoryOperation::VersionTarget, Some(detail));
         update(paths, UpdateSelection::Exact(&targets), no_reload, backup, sink)
     })
 }

@@ -14,6 +14,7 @@ use crate::error::RexipeError;
 use crate::fs_util::ProcessLock;
 use crate::git::GitRunner;
 use crate::model::config::{TargetOs, UserConfig};
+use crate::model::history::HistoryOperation;
 use crate::model::ir::ResolvedPlugin;
 use crate::model::source::PluginId;
 use crate::progress::{NoopSink, ProgressEvent, ProgressSink};
@@ -337,6 +338,8 @@ pub fn cmd_build_with_sink(
                 &skipped,
                 None,
                 options.no_reload,
+                HistoryOperation::Build,
+                options.target_id.map(|id| format!("build {id}")),
             )
         })?
     };
