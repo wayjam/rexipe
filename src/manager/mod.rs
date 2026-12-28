@@ -1,3 +1,4 @@
+pub mod inspection;
 pub mod jobs;
 pub mod protocol;
 pub mod ratatui_ui;

@@ -2,6 +2,9 @@ use crate::commands::{
     BuildPlan, BuildReport, CleanReport, DaemonOwner, DaemonState, DoctorReport, OutdatedEntry,
     PluginListItem, RollbackReport, ServiceStatusItem, SyncReport, UpdateReport, VersionPlan,
 };
+use crate::manager::inspection::{
+    current_unix_timestamp, RuntimeObservability, UpdateCheckRecord, UpdateCheckState,
+};
 use crate::manager::view::{
     display_width, pad_cells, parse_ansi_spans, truncate_cells, wrap_spans, wrap_text, EmptyState,
     KeyHint, KvItem, LogLine, Node, SplitFocus, StyledSpan, TableRow, Tone,
@@ -363,6 +366,7 @@ pub enum Effect {
     StartWrite(JobId, JobRequest),
     CancelQuery(JobId),
     PersistState(PersistedState),
+    PersistUpdateCheck(UpdateCheckRecord),
     Close,
 }
 
@@ -574,6 +578,8 @@ pub struct ManagerState {
     pub lockfile_readonly: bool,
     pub plugins: Vec<PluginListItem>,
     pub outdated: BTreeMap<String, OutdatedEntry>,
+    pub update_check: UpdateCheckState,
+    pub observability: BTreeMap<String, RuntimeObservability>,
     pub doctor: Option<DoctorReport>,
     pub services: Vec<ServiceStatusItem>,
     pub filter: FilterKind,
@@ -599,6 +605,8 @@ impl ManagerState {
             lockfile_readonly,
             plugins: Vec::new(),
             outdated: BTreeMap::new(),
+            update_check: UpdateCheckState::Never,
+            observability: BTreeMap::new(),
             doctor: None,
             services: Vec::new(),
             filter: FilterKind::All,
@@ -628,6 +636,20 @@ impl ManagerState {
         }
         self.dirty = true;
         self.start_query(JobRequest::List)
+    }
+
+    pub fn set_last_update_check(&mut self, record: UpdateCheckRecord) {
+        if matches!(self.update_check, UpdateCheckState::Never) {
+            self.update_check = UpdateCheckState::Succeeded(record);
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_observability(&mut self, entries: BTreeMap<String, RuntimeObservability>) {
+        if self.observability != entries {
+            self.observability = entries;
+            self.dirty = true;
+        }
     }
 
     pub fn persisted_state(&self) -> PersistedState {
@@ -1673,16 +1695,23 @@ impl ManagerState {
         self.dirty = true;
         match result {
             Err(err) => {
-                self.status = if err == JobFailure::Cancelled {
-                    err.message()
+                if matches!(request, JobRequest::Outdated) && err != JobFailure::Cancelled {
+                    self.update_check.record_failure(err.message());
+                    let (status, tone) = self.update_check.status_summary();
+                    self.status = status;
+                    self.status_tone = tone;
                 } else {
-                    format!("{}: {}", request.label(), err.message())
-                };
-                self.status_tone = if err == JobFailure::Cancelled {
-                    Tone::Muted
-                } else {
-                    Tone::Danger
-                };
+                    self.status = if err == JobFailure::Cancelled {
+                        err.message()
+                    } else {
+                        format!("{}: {}", request.label(), err.message())
+                    };
+                    self.status_tone = if err == JobFailure::Cancelled {
+                        Tone::Muted
+                    } else {
+                        Tone::Danger
+                    };
+                }
                 self.log.push("status", &self.status, self.status_tone);
                 Vec::new()
             }
@@ -1709,19 +1738,21 @@ impl ManagerState {
                     vec![Effect::PersistState(self.persisted_state())]
                 }
                 JobOutcome::Outdated(entries) => {
+                    let checked_count = entries.len();
                     let outdated_count = entries.iter().filter(|e| e.outdated).count();
                     self.outdated.clear();
                     for entry in entries {
                         self.outdated.insert(entry.id.clone(), entry);
                     }
-                    if outdated_count == 0 {
-                        self.status = "All plugins current".into();
-                        self.status_tone = Tone::Ok;
-                    } else {
-                        self.status = format!("{outdated_count} plugin(s) outdated");
-                        self.status_tone = Tone::Warn;
-                    }
-                    Vec::new()
+                    let record = self.update_check.record_success(
+                        current_unix_timestamp(),
+                        outdated_count,
+                        checked_count,
+                    );
+                    let (status, tone) = self.update_check.status_summary();
+                    self.status = status;
+                    self.status_tone = tone;
+                    vec![Effect::PersistUpdateCheck(record)]
                 }
                 JobOutcome::Doctor(report) => {
                     let issue_count = report.issues.len() + report.missing_bins.len();
@@ -2106,6 +2137,9 @@ impl ManagerState {
         if !self.marks.is_empty() {
             footer_parts.push(format!("{} marked", self.marks.len()));
         }
+        if let Some(check_summary) = self.update_check.footer_summary() {
+            footer_parts.push(check_summary);
+        }
         let footer = footer_parts.join(" · ");
 
         let mut hints = vec![
@@ -2402,6 +2436,9 @@ impl ManagerState {
                 value: item.deps.join(", "),
                 tone: Tone::Muted,
             });
+        }
+        if let Some(obs) = self.observability.get(&item.id) {
+            items.extend(obs.detail_items());
         }
 
         let mut extra_lines = Vec::new();

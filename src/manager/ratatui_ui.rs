@@ -1,4 +1,5 @@
 use crate::commands::RuntimePaths;
+use crate::manager::inspection::{load_update_check, save_update_check};
 use crate::manager::jobs::JobDispatcher;
 use crate::manager::state::{Effect, JobEvent, ManagerState, Viewport};
 use crate::manager::view::{EmptyState, KeyHint, LogLine, Node, SplitFocus, TableRow, Tone};
@@ -182,6 +183,9 @@ pub fn run_terminal(paths: &RuntimePaths) -> io::Result<()> {
     let (job_tx, job_rx) = mpsc::sync_channel::<JobEvent>(128);
     let dispatcher = JobDispatcher::new(paths.clone(), job_tx);
     let mut state = ManagerState::new(paths.config_readonly(), paths.lockfile_readonly());
+    if let Some(record) = load_update_check(&paths.data_dir) {
+        state.set_last_update_check(record);
+    }
 
     let size = terminal.size()?;
     let init_effects = state.init(
@@ -191,7 +195,7 @@ pub fn run_terminal(paths: &RuntimePaths) -> io::Result<()> {
         },
         None,
     );
-    apply_effects(init_effects, &dispatcher);
+    apply_effects(init_effects, &dispatcher, &paths.data_dir);
 
     let mut hit = TableHit::default();
     let mut running = true;
@@ -199,7 +203,7 @@ pub fn run_terminal(paths: &RuntimePaths) -> io::Result<()> {
     while running {
         for job_ev in job_rx.try_iter().take(64) {
             let effects = state.on_job_event(job_ev);
-            if apply_effects(effects, &dispatcher) {
+            if apply_effects(effects, &dispatcher, &paths.data_dir) {
                 running = false;
             }
         }
@@ -252,7 +256,7 @@ pub fn run_terminal(paths: &RuntimePaths) -> io::Result<()> {
                 },
                 _ => Vec::new(),
             };
-            if apply_effects(effects, &dispatcher) {
+            if apply_effects(effects, &dispatcher, &paths.data_dir) {
                 running = false;
             }
         }
@@ -263,7 +267,11 @@ pub fn run_terminal(paths: &RuntimePaths) -> io::Result<()> {
     Ok(())
 }
 
-fn apply_effects(effects: Vec<Effect>, dispatcher: &JobDispatcher) -> bool {
+fn apply_effects(
+    effects: Vec<Effect>,
+    dispatcher: &JobDispatcher,
+    data_dir: &std::path::Path,
+) -> bool {
     let mut should_close = false;
     for effect in effects {
         match effect {
@@ -271,6 +279,9 @@ fn apply_effects(effects: Vec<Effect>, dispatcher: &JobDispatcher) -> bool {
             Effect::StartWrite(id, req) => dispatcher.start_write(id, req),
             Effect::CancelQuery(id) => dispatcher.cancel_query(id),
             Effect::PersistState(_) => {}
+            Effect::PersistUpdateCheck(record) => {
+                let _ = save_update_check(data_dir, &record);
+            }
             Effect::Close => should_close = true,
         }
     }

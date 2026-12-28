@@ -242,7 +242,7 @@ echo done-building
         screen('not installed')
         cfg.write_text(config)
         key('o')
-        screen('current')
+        screen('No updates')
         upload = root / 'delay-upload'
         upload.write_text(f'#!/bin/sh\necho $$ > "{root}/upload.pid"\nexec sleep 10\n')
         upload.chmod(0o700)

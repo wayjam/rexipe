@@ -1,4 +1,5 @@
 use crate::commands::RuntimePaths;
+use crate::manager::inspection::{load_update_check, save_update_check};
 use crate::manager::jobs::JobDispatcher;
 use crate::manager::state::{Effect, JobEvent, ManagerState, PersistedState, ViewMode, Viewport};
 use crate::manager::view::Node;
@@ -270,6 +271,9 @@ pub fn run_stdio(paths: &RuntimePaths) -> io::Result<()> {
     });
     let dispatcher = JobDispatcher::new(paths.clone(), job_tx);
     let mut state = ManagerState::new(paths.config_readonly(), paths.lockfile_readonly());
+    if let Some(record) = load_update_check(&paths.data_dir) {
+        state.set_last_update_check(record);
+    }
     let mut pending = None;
     let mut revision = 0;
     let mut writing = false;
@@ -284,6 +288,9 @@ pub fn run_stdio(paths: &RuntimePaths) -> io::Result<()> {
                     Effect::StartWrite(id, req) => dispatcher.start_write(id, req),
                     Effect::CancelQuery(id) => dispatcher.cancel_query(id),
                     Effect::PersistState(p) => pending = Some(p),
+                    Effect::PersistUpdateCheck(record) => {
+                        let _ = save_update_check(&paths.data_dir, &record);
+                    }
                     Effect::Close => break 'session ServerMsg::Close,
                 }
             }

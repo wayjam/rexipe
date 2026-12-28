@@ -51,6 +51,37 @@ local function copy_ids(ids)
   return copy
 end
 
+local function read_clock()
+  if type(rex) == "table" and type(rex.time) == "table" and type(rex.time.monotonic) == "function" then
+    local ok, value = pcall(rex.time.monotonic)
+    if ok and type(value) == "number" then
+      return value, "rex_monotonic"
+    end
+  end
+  if type(os) == "table" and type(os.clock) == "function" then
+    local ok, value = pcall(os.clock)
+    if ok and type(value) == "number" then
+      return value, "lua_cpu"
+    end
+  end
+  return nil, nil
+end
+
+local function elapsed_ms(started, start_source)
+  if type(started) ~= "number" or not start_source then
+    return nil, nil
+  end
+  local finished, finish_source = read_clock()
+  if type(finished) ~= "number" or finish_source ~= start_source then
+    return nil, nil
+  end
+  local delta = finished - started
+  if delta < 0 then
+    delta = 0
+  end
+  return delta * 1000, start_source
+end
+
 function api.info(id)
   local record = runtime.records[id]
   if not record then
@@ -66,6 +97,10 @@ function api.info(id)
   end
   return {
     id = id, state = record.state, error = record.error,
+    load_phase = record.load_phase,
+    load_ms = record.load_ms,
+    timing_source = record.timing_source,
+    actions = copy_ids(record.actions),
     version = p.version, entry = p.entry, adapter = p.adapter,
     plugin_dir = p.plugin_dir, data_dir = p.data_dir,
     dependencies = copy_ids(p.dependencies), optional = copy_ids(p.optional),
@@ -225,57 +260,119 @@ local function skip_binding(record, key, b)
     (owner or b.source or "config"))
 end
 
-local function with_bindings(record, fn, ...)
+local function is_valid_action_spec(spec)
+  if type(spec) ~= "table" then return false end
+  local name, title, run = spec.name, spec.title, spec.run
+  if type(name) ~= "string" or not name:match("^[a-z0-9_]+$") then
+    return false
+  end
+  if type(title) ~= "string" or title == "" then
+    return false
+  end
+  if type(run) ~= "function" then
+    return false
+  end
+  return true
+end
+
+local function record_action(record, name)
+  record.actions = record.actions or {}
+  record.action_set = record.action_set or {}
+  if not record.action_set[name] then
+    record.action_set[name] = true
+    table.insert(record.actions, name)
+  end
+end
+
+local function with_host_hooks(record, track_actions, fn, ...)
   local host = rex
-  if type(host) ~= "table" or type(host.bind) ~= "function" or type(host.bindings) ~= "function" then
+  if type(host) ~= "table" then
     return pcall(fn, ...)
   end
+
+  local wrap_bindings = type(host.bind) == "function" and type(host.bindings) == "function"
+  local wrap_actions = track_actions and type(host.action) == "function"
+  if not wrap_bindings and not wrap_actions then
+    return pcall(fn, ...)
+  end
+
   local bind, unbind, bindings = host.bind, host.unbind, host.bindings
-  host.bind = function(key, ...)
-    if type(key) ~= "string" then return bind(key, ...) end
-    local existing = find_binding(bindings, key)
-    if existing then
-      skip_binding(record, key, existing)
-      return false
+  local wrapped_bind, wrapped_unbind
+  if wrap_bindings then
+    wrapped_bind = function(key, ...)
+      if type(key) ~= "string" then return bind(key, ...) end
+      local existing = find_binding(bindings, key)
+      if existing then
+        skip_binding(record, key, existing)
+        return false
+      end
+      bind(key, ...)
+      local b = find_binding(bindings, key)
+      if b then
+        record.bindings = record.bindings or {}
+        record.bindings[binding_id(b)] = b
+      end
     end
-    bind(key, ...)
-    local b = find_binding(bindings, key)
-    if b then
-      record.bindings = record.bindings or {}
-      record.bindings[binding_id(b)] = b
-    end
-  end
-  if type(unbind) == "function" then
-    host.unbind = function(key, action)
-      local count = 0
-      local function remove(b)
-        if b and owns(record, b) and (action == nil or action == b.action or action == b.fn) then
-          local id = binding_id(b)
-          count = count + unbind(record.bindings[id])
-          record.bindings[id] = nil
+    host.bind = wrapped_bind
+    if type(unbind) == "function" then
+      wrapped_unbind = function(key, action)
+        local count = 0
+        local function remove(b)
+          if b and owns(record, b) and (action == nil or action == b.action or action == b.fn) then
+            local id = binding_id(b)
+            count = count + unbind(record.bindings[id])
+            record.bindings[id] = nil
+          end
         end
+        if type(key) == "string" then
+          remove(find_binding(bindings, key))
+        elseif type(key) == "table" and key.key then
+          remove(key)
+        elseif type(key) == "table" and key.mode then
+          for _, b in ipairs(bindings { mode = key.mode }) do remove(b) end
+        else
+          return unbind(key, action)
+        end
+        return count
       end
-      if type(key) == "string" then
-        remove(find_binding(bindings, key))
-      elseif type(key) == "table" and key.key then
-        remove(key)
-      elseif type(key) == "table" and key.mode then
-        for _, b in ipairs(bindings { mode = key.mode }) do remove(b) end
-      else
-        return unbind(key, action)
-      end
-      return count
+      host.unbind = wrapped_unbind
     end
   end
+
+  local active = true
+  local prev_action, wrapped_action
+  if wrap_actions then
+    prev_action = host.action
+    local function handle_action(name, ...)
+      if active and name then
+        record_action(record, name)
+      end
+      return ...
+    end
+    wrapped_action = function(spec, ...)
+      local name = active and is_valid_action_spec(spec) and spec.name or nil
+      return handle_action(name, prev_action(spec, ...))
+    end
+    host.action = wrapped_action
+  end
+
   local ok, err = pcall(fn, ...)
-  host.bind, host.unbind = bind, unbind
+  active = false
+
+  if wrap_bindings then
+    if host.bind == wrapped_bind then host.bind = bind end
+    if wrapped_unbind and host.unbind == wrapped_unbind then host.unbind = unbind end
+  end
+  if wrap_actions and host.action == wrapped_action then
+    host.action = prev_action
+  end
   return ok, err
 end
 
 local function unload(record)
   local mod = record.mod
   if type(mod) == "table" and type(mod.teardown) == "function" then
-    local ok, err = with_bindings(record, mod.teardown, record.ctx)
+    local ok, err = with_host_hooks(record, false, mod.teardown, record.ctx)
     if not ok then
       log_error("teardown failed for '" .. record.plugin.id .. "': " .. tostring(err))
     end
@@ -317,7 +414,7 @@ local function register(manifest)
   end
   local records = {}
   for id, state in pairs(manifest.inactive or {}) do
-    records[id] = { state = state, plugin = { id = id } }
+    records[id] = { state = state, load_phase = state, plugin = { id = id } }
   end
   for _, plugin in ipairs(manifest.plugins) do
     if records[plugin.id] then error("duplicate plugin '" .. plugin.id .. "'") end
@@ -332,7 +429,10 @@ local function register(manifest)
       end
       owners[prefix] = plugin.id
     end
-    records[plugin.id] = { plugin = plugin, state = "registered", prefixes = prefixes, paths = {} }
+    records[plugin.id] = {
+      plugin = plugin, state = "registered", load_phase = "registered",
+      prefixes = prefixes, paths = {},
+    }
   end
   runtime.records = records
   package.loaded.rexipe = api
@@ -372,6 +472,7 @@ local function load_single_plugin(record)
 
   local mod = nil
   if adapter == "raw" and plugin.entry == "init" and type(plugin.plugin_dir) == "string" and #plugin.plugin_dir > 0 then
+    record.load_phase = "require"
     local init_file = plugin.plugin_dir .. "/init.lua"
     local chunk, load_err = loadfile(init_file)
     if not chunk then
@@ -379,11 +480,16 @@ local function load_single_plugin(record)
     end
     mod = chunk(ctx, opts)
   elseif adapter ~= "script" and type(plugin.entry) == "string" and #plugin.entry > 0 then
+    record.load_phase = "require"
     mod = require(plugin.entry)
   end
   record.mod, record.ctx = mod, ctx
+  record.load_phase = "setup"
   shim(mod, ctx, opts)
 
+  if #(plugin.blocks or {}) > 0 then
+    record.load_phase = "blocks"
+  end
   for _, block in ipairs(plugin.blocks or {}) do
     if block.kind == "binary" then
       if type(rex) ~= "table" or (type(rex.plugin) ~= "function" and type(rex.plugin) ~= "table") then
@@ -408,6 +514,7 @@ local function load_single_plugin(record)
   end
 
   if type(plugin.config_file) == "string" and #plugin.config_file > 0 then
+    record.load_phase = "config_file"
     local chunk, err = loadfile(plugin.config_file)
     if not chunk then error("config_file: " .. tostring(err), 0) end
     local result = chunk(ctx, opts, mod)
@@ -420,14 +527,18 @@ local function initialize(record)
     local state, reason = api.status(id)
     if state ~= "loaded" then
       record.state = "blocked"
+      record.load_phase = "blocked"
       record.error = "dependency '" .. id .. "': " .. (reason or state or "missing")
       return
     end
   end
   record.state = "loading"
-  local ok, err = with_bindings(record, load_single_plugin, record)
+  local started, source = read_clock()
+  local ok, err = with_host_hooks(record, true, load_single_plugin, record)
+  record.load_ms, record.timing_source = elapsed_ms(started, source)
   if ok then
     record.state = "loaded"
+    record.load_phase = "loaded"
     table.insert(runtime.loaded, record)
   else
     record.state, record.error = "failed", tostring(err)
