@@ -43,7 +43,7 @@ jobs:
         run: |
           nix shell nixpkgs#lua5_1 -c sh tests/lua/runtime.sh "$PWD/target/debug/rexipe" lua
           nix shell nixpkgs#lua5_1 -c lua tests/loader_explicit.lua lua/loader.lua "$(mktemp -d)"
-      - run: nix flake check --no-update-lock-file
+      - run: nix flake check --no-update-lock-file path:$PWD
 
   rex-compatibility:
     strategy:
