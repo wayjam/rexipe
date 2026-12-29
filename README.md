@@ -30,7 +30,7 @@ rexipe init
 Or configure manually:
 
 1. Declare plugins in `~/.config/rex/plugins.toml`.
-2. Run `rexipe sync` to fetch Git repositories, resolve adapters, verify `plugins.lock`, and generate `manifest.lua`, `loader.lua`, and `ui.lua` under `$XDG_DATA_HOME/rex/rexipe`.
+2. Run `rexipe sync` to fetch Git repositories, apply the declared adapter or recipe, verify `plugins.lock`, and generate `manifest.lua`, `loader.lua`, and `ui.lua` under `$XDG_DATA_HOME/rex/rexipe`.
 3. Load the generated loader from `~/.config/rex/init.lua`:
 
 ```lua
@@ -61,11 +61,14 @@ schema = 1
 
 [plugins.smart-splits]
 source = "github:rawnly/smart-splits-backend-rex"
+adapter = "module"
+main = "smart-splits-rex"
 version = "^0.2"
 opts = { resize_amount = 3 }
 
 [plugins.hello-rex]
 source = "path:~/Code/rexipe/examples/hello-rex"
+adapter = "native"
 opts = { greeting = "Welcome to Rex!" }
 ```
 
@@ -105,7 +108,7 @@ Under `--locked`, `rexipe` never writes to `plugins.toml` or `plugins.lock`. Mis
 | `rexipe update [id] [--no-reload]` | Fetch upstream changes, resolve semver tags or branches, download updated release assets, skip `pin = true` plugins, preserve transitive dependencies |
 | `rexipe rollback [--no-reload]` | Restore the previous `manifest.lua`, `plugins.lock`, and locked Git checkouts |
 | `rexipe build [id,...] [--force] [--plan] [--yes --expect-plan HASH]` | Preview commands with `--plan` or execute the approved plan. Interactive use also accepts `--yes` alone. |
-| `rexipe add <source> [--id <id>] [--version <ver> \| --branch <name>] [--build <cmd>]` | Add a declaration to `plugins.toml`, preserving comments, and sync. A failed sync restores the original declaration file. |
+| `rexipe add <source> [--id <id>] [--version <ver> \| --branch <name>] [--build <cmd>] [--adapter <name>] [--main <module>] [--entry <file>] [--init <protocol>] [--recipe <ref>] [--plan] [--yes --expect-plan HASH]` | Probe the checkout and add an explicit declaration. A native plugin can be added without confirmation. Any other adapter or a recipe requires `y`, or `--yes --expect-plan HASH` from `add --plan`. A failed sync restores the original declaration file. |
 | `rexipe remove <id>...` | Transactionally remove one or more plugins from `plugins.toml` or their included fragment files and `plugins.lock`, sync, and disable installed service units if present |
 | `rexipe enable\|disable\|pin\|unpin <id>` | Transactionally toggle `enabled` or `pin` in `plugins.toml` (or its fragment) and sync |
 | `rexipe list` | Show declared and transitive plugins with version and status tags (`dev`, `transitive`, `pinned`, `needs-build`, `block`, `service`, `disabled`); `--json` also includes `blocks`, `build_cmd`, and `has_service` |
@@ -127,16 +130,21 @@ source = "github:owner/example"
 build = ["cargo build --release", "npm ci", "npm run build"]
 ```
 
-A native `rex-plugin.toml` accepts the same list in `[build].cmd`. Each step starts a fresh shell in the plugin checkout. Files created by one step are available to the next. If a step fails, later steps do not run. Changing the commands or their order requires a new approval.
+A native `rexipe.toml` accepts the same list in `[build].cmd`. Each step starts a fresh shell in the plugin checkout. Files created by one step are available to the next. If a step fails, later steps do not run. Changing the commands or their order requires a new approval.
 
 ## Adapters
 
-`rexipe` normalizes external plugin ecosystems into one internal representation via an ordered adapter chain:
+Every plugin declaration names exactly one of `adapter` or `recipe`. `sync`, `update`, `lock`, and the loader do not guess a loading method from the checkout.
 
-1. `native` reads `rex-plugin.toml` and calls `M.setup(ctx, opts)` plus optional `M.teardown(ctx)`. It also supports `[[blocks]]` (Rex 1.1+ `rex.block_type` Lua blocks and `rex.plugin` binary blocks), opt-in `[service]` / `[events]`, `[release.assets."<os>-<arch>"]` (SHA-256 verified prebuilt binaries under `$BIN_DIR/`), and transitive `[dependencies.<id>]`.
-2. `amber` resolves the Lua module tree in Amber order: `rex/lua/`, then `lua/`, then `rex/` for single-file `rex/<main>.lua` plugins (never falling back from `rex/lua/` to `lua/`). It calls `M.setup(opts, ctx)` with `ctx.name`, `ctx.dir`, `ctx.module_dir`, `ctx.commit`, and `ctx.data_dir`.
-3. `raw` loads root `init.lua` or a configured `main` module.
-4. `script` manages buildable or `bin/` repositories with no Lua module entry.
+1. `native` reads `rexipe.toml`. If the manifest names a Lua entry, the default call is `M.setup(ctx, opts)` unless `[lua].init` says otherwise. It also supports `[[blocks]]` (Rex 1.1+ `rex.block_type` Lua blocks and `rex.plugin` binary blocks), opt-in `[service]` / `[events]`, `[release.assets."<os>-<arch>"]` (SHA-256 verified prebuilt binaries under `$BIN_DIR/`), and transitive `[dependencies.<id>]`. Each dependency must also name `adapter` or `recipe`.
+2. `module` requires `main` and resolves that module in Amber order: `rex/lua/`, then `lua/`, then `rex/` for single-file `rex/<main>.lua` plugins. It calls `M.setup(opts, ctx)`.
+3. `package` loads root `init.lua` as `plugins.<id>` and calls `M.setup(opts)`.
+4. `file` requires `entry` and loads that Lua file with `loadfile`.
+5. `script` manages a build-only checkout and loads no Lua.
+
+A recipe uses the same schema as `rexipe.toml` and lives outside the plugin checkout. `recipe = "builtin:germsvel/rex-reviewer"` selects the built-in recipe. `recipe = "path:recipes/name.toml"` selects a file under the config directory. The lockfile records the recipe content hash.
+
+`rexipe add` probes the checkout and writes the chosen declaration. Probe does not execute plugin Lua or build commands.
 
 Config files support splitting via `include = ["plugins.d/*.toml"]`, and `config` hooks receive `(ctx, opts, mod)` with `ctx.bin_dir` and `ctx.rexipe` available.
 
@@ -146,7 +154,7 @@ Translate each `amber.setup({ plugins = { ... } })` entry into a `[plugins.<id>]
 
 | Amber field | rexipe field | Notes |
 | :--- | :--- | :--- |
-| `"owner/repo"` | `source = "github:owner/repo"` | Choose a lowercase `[a-z0-9._-]` plugin `<id>` |
+| `"owner/repo"` | `source = "github:owner/repo"` and `adapter = "module"` | Choose a lowercase `[a-z0-9._-]` plugin `<id>` and set `main` |
 | `subdir = "panes/picker"` | `source = "github:owner/repo@panes/picker"` | Set `main` when the module name differs from the directory name; `ctx.dir` points to the checkout root and `ctx.module_dir` points to the subdirectory |
 | `path = "/abs/path"` | `source = "path:/abs/path"` | Local plugins are never locked or built |
 | `main = "foo"` | `main = "foo"` | Supports dotted modules and single-file `rex/<main>.lua` plugins |
@@ -173,11 +181,14 @@ schema = 1
 
 [plugins.rex-annotation]
 source = "github:arrokh/rex-annotation"
+adapter = "module"
+main = "rex-annotation"
 version = "<40-char commit from amber-lock.json>"
 opts = { key = "ctrl+h>r" }
 
 [plugins.agent-roadmap]
 source = "github:me/mono-rex@panes/roadmap"
+adapter = "module"
 main = "agent-roadmap"
 version = "^1.2.0"
 ```
@@ -208,11 +219,11 @@ return M
 ```
 
 Author contract:
-- Declare required plugin IDs under `[requires] plugins = [...]` or auto-installed Git dependencies under `[dependencies.<id>]` in `rex-plugin.toml`. If a required dependency fails, dependent plugins enter `"blocked"` instead of loading.
+- Declare required plugin IDs under `[requires] plugins = [...]` or auto-installed Git dependencies under `[dependencies.<id>]` in `rexipe.toml` or a recipe. Each dependency names `adapter` or `recipe`. If a required dependency fails, dependent plugins enter `"blocked"` instead of loading.
 - Declare optional plugin IDs under `[optional] plugins = [...]`. Present optional plugins load before their consumers, and cycles through present optional plugins fail sync. Missing or disabled optional plugins do not block loading.
-- Query runtime state with `has(id)`, `is_loaded(id)`, `get(id)`, `require(id)`, `status(id)` (returns `state, err`, or `nil` for an unknown ID), `info(id)` (returns a snapshot with `id`, `state`, `error`, `version` from native `rex-plugin.toml`, `entry`, `adapter`, `dependencies`, `optional`, `plugin_dir`, and `data_dir`), and `list()`.
+- Query runtime state with `has(id)`, `is_loaded(id)`, `get(id)`, `require(id)`, `status(id)` (returns `state, err`, or `nil` for an unknown ID), `info(id)` (returns a snapshot with `id`, `state`, `error`, `version` from native `rexipe.toml` or a recipe, `entry`, `adapter`, `dependencies`, `optional`, `plugin_dir`, and `data_dir`), and `list()`.
 - Registry states are `"registered"`, `"loading"`, `"loaded"`, `"failed"`, `"blocked"`, `"disabled"`, and `"pending_build"`. `pm.teardown()` unloads plugins in reverse load order and clears the registry.
-- Keep each plugin's first dot-separated Lua module component unique (excluding `raw` root `init.lua`). `loader.lua` rejects namespace collisions before running any plugin `setup`.
+- Keep each plugin's first dot-separated Lua module component unique. `package` plugins load as `plugins.<id>` and `file` plugins load with `loadfile`. `loader.lua` rejects namespace collisions before running any plugin `setup`.
 
 Try [the example plugins](examples/README.md) with a temporary Rex configuration.
 

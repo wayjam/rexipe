@@ -3,7 +3,11 @@ use super::paths::{is_config_readonly, read_optional, RuntimePaths};
 use super::sync::{sync_inner, SyncReport};
 use super::transaction::{find_plugin_declaration_file, GenerationBackup};
 use crate::config_edit::{
-    add_plugin_to_toml_with_target, remove_plugin_from_toml, set_plugin_bool_field,
+    add_plugin_declaration, remove_plugin_from_toml,
+    set_plugin_bool_field, PluginDeclaration,
+};
+use crate::discovery::{
+    declaration_from_plan, probe_add, AddOverrides, AddPlan, ProbeInput,
 };
 use crate::error::{CleanupFailure, PostCommitFailure, RexipeError};
 use crate::fs_util::ProcessLock;
@@ -16,7 +20,159 @@ use crate::service::disable_service;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default)]
+pub struct AddOptions<'a> {
+    pub id_override: Option<&'a str>,
+    pub version_raw: Option<&'a str>,
+    pub branch_raw: Option<&'a str>,
+    pub build_raw: Option<&'a str>,
+    pub overrides: AddOverrides,
+    pub approve: bool,
+    pub expect_plan: Option<&'a str>,
+    pub no_reload: bool,
+}
+
+pub fn cmd_add_plan(
+    paths: &RuntimePaths,
+    source_raw: &str,
+    options: &AddOptions<'_>,
+) -> Result<AddPlan, RexipeError> {
+    let source: PluginSource = source_raw.parse()?;
+    let id = match options.id_override {
+        Some(raw) => PluginId::new(raw)?,
+        None => source.infer_plugin_id()?,
+    };
+    let version = match options.version_raw {
+        Some(v) => Some(VersionSpec::parse(v)?),
+        None => None,
+    };
+    if version.is_some() && options.branch_raw.is_some() {
+        return Err(RexipeError::Config(
+            "--version and --branch are mutually exclusive".to_string(),
+        ));
+    }
+    let branch = match options.branch_raw {
+        Some(raw) => Some(validate_branch_name(raw)?),
+        None => None,
+    };
+    let target = VersionTarget::from_fields(version.as_ref(), branch.as_deref())?;
+
+    let existing = read_optional(&paths.config_path)?.unwrap_or_else(|| "schema = 1\n".to_string());
+    let lockfile_text = read_optional(&paths.lockfile_path)?;
+    let input = ProbeInput {
+        id: &id,
+        source: &source,
+        target: &target,
+        build: options.build_raw,
+        overrides: &options.overrides,
+        config_dir: &paths.config_dir(),
+        data_dir: &paths.data_dir,
+        existing_config: &existing,
+        lockfile_text: lockfile_text.as_deref(),
+    };
+    probe_add(&input)
+}
+
+pub fn cmd_add_apply(
+    paths: &RuntimePaths,
+    source_raw: &str,
+    options: &AddOptions<'_>,
+) -> Result<SyncReport, RexipeError> {
+    let _lock = ProcessLock::acquire(&paths.data_dir)?;
+    if is_config_readonly(&paths.config_path) {
+        return Err(RexipeError::Config(format!(
+            "cannot add plugin: {} is read-only or a symlink",
+            paths.config_path.display()
+        )));
+    }
+    let plan = cmd_add_plan(paths, source_raw, options)?;
+    if let Some(expected) = options.expect_plan {
+        if expected != plan.plan_hash {
+            return Err(RexipeError::PlanChanged {
+                expected: expected.to_string(),
+                actual: plan.plan_hash,
+            });
+        }
+    }
+    if plan.requires_confirmation && !options.approve {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Err(RexipeError::Config(format!(
+                "plugin '{}' uses non-native adapter '{:?}'; inspect with `rexipe add {} --plan` and apply with `--yes --expect-plan {}`",
+                plan.id,
+                plan.adapter.unwrap(),
+                source_raw,
+                plan.plan_hash
+            )));
+        }
+        let confirmed = prompt_confirmation(&plan)?;
+        if !confirmed {
+            return Err(RexipeError::Config("add cancelled by user".into()));
+        }
+    }
+    let declaration = declaration_from_plan(&plan)?;
+    let source: PluginSource = source_raw.parse()?;
+    let id = PluginId::new(&plan.id)?;
+    let version = match options.version_raw {
+        Some(v) => Some(VersionSpec::parse(v)?),
+        None => None,
+    };
+    let branch = match options.branch_raw {
+        Some(raw) => Some(validate_branch_name(raw)?),
+        None => None,
+    };
+    let target = VersionTarget::from_fields(version.as_ref(), branch.as_deref())?;
+
+    let existing = read_optional(&paths.config_path)?.unwrap_or_else(|| "schema = 1\n".to_string());
+    let updated = add_plugin_declaration(
+        &existing,
+        &id,
+        &source,
+        &target,
+        options.build_raw,
+        &declaration,
+    )?;
+    GenerationBackup::run(|backup| {
+        backup.replace(paths.config_path.clone(), Some(&updated), None)?;
+        sync_inner(
+            paths,
+            false,
+            options.no_reload,
+            &[],
+            backup,
+            HistoryOperation::Add,
+            Some(format!("add {id}")),
+        )
+    })
+}
+
+fn prompt_confirmation(plan: &AddPlan) -> Result<bool, RexipeError> {
+    use std::io::Write;
+    eprintln!("Add non-native plugin '{}':", plan.id);
+    if let Some(adapter) = plan.adapter {
+        eprintln!("  adapter: {adapter}");
+    }
+    if let Some(main) = &plan.main {
+        eprintln!("  main:    {main}");
+    }
+    if let Some(entry) = &plan.entry {
+        eprintln!("  entry:   {entry}");
+    }
+    if let Some(init) = plan.init {
+        eprintln!("  init:    {init}");
+    }
+    eprint!("Proceed? [y/N]: ");
+    std::io::stderr().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|source| RexipeError::Io {
+        path: PathBuf::from("stdin"),
+        source,
+    })?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
 
 pub fn cmd_add(
     paths: &RuntimePaths,
@@ -46,47 +202,46 @@ pub fn cmd_add_with_options(
     build_raw: Option<&str>,
     no_reload: bool,
 ) -> Result<SyncReport, RexipeError> {
-    let _lock = ProcessLock::acquire(&paths.data_dir)?;
-    if is_config_readonly(&paths.config_path) {
-        return Err(RexipeError::Config(format!(
-            "cannot add plugin: {} is read-only or a symlink",
-            paths.config_path.display()
-        )));
-    }
-    let source: PluginSource = source_raw.parse()?;
-    let id = match id_override {
-        Some(raw) => PluginId::new(raw)?,
-        None => source.infer_plugin_id()?,
+    let options = AddOptions {
+        id_override,
+        version_raw,
+        branch_raw,
+        build_raw,
+        overrides: AddOverrides::default(),
+        approve: false,
+        expect_plan: None,
+        no_reload,
     };
-    let version = match version_raw {
-        Some(v) => Some(VersionSpec::parse(v)?),
-        None => None,
-    };
-    if version.is_some() && branch_raw.is_some() {
-        return Err(RexipeError::Config(
-            "--version and --branch are mutually exclusive".to_string(),
-        ));
-    }
-    let branch = match branch_raw {
-        Some(raw) => Some(validate_branch_name(raw)?),
-        None => None,
-    };
-    let target = VersionTarget::from_fields(version.as_ref(), branch.as_deref())?;
+    cmd_add_apply(paths, source_raw, &options)
+}
 
-    let existing = read_optional(&paths.config_path)?.unwrap_or_else(|| "schema = 1\n".to_string());
-    let updated = add_plugin_to_toml_with_target(&existing, &id, &source, &target, build_raw)?;
-    GenerationBackup::run(|backup| {
-        backup.replace(paths.config_path.clone(), Some(&updated), None)?;
-        sync_inner(
-            paths,
-            false,
-            no_reload,
-            &[],
-            backup,
-            HistoryOperation::Add,
-            Some(format!("add {id}")),
-        )
-    })
+pub fn cmd_add_declared(
+    paths: &RuntimePaths,
+    source_raw: &str,
+    id_override: Option<&str>,
+    version_raw: Option<&str>,
+    branch_raw: Option<&str>,
+    build_raw: Option<&str>,
+    declaration: &PluginDeclaration,
+    no_reload: bool,
+) -> Result<SyncReport, RexipeError> {
+    let options = AddOptions {
+        id_override,
+        version_raw,
+        branch_raw,
+        build_raw,
+        overrides: AddOverrides {
+            adapter: declaration.adapter,
+            recipe: declaration.recipe.clone(),
+            main: declaration.main.clone(),
+            entry: declaration.entry.clone(),
+            init: declaration.init,
+        },
+        approve: true,
+        expect_plan: None,
+        no_reload,
+    };
+    cmd_add_apply(paths, source_raw, &options)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

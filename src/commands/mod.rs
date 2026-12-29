@@ -25,8 +25,9 @@ pub use inspect::{
     PluginListItem,
 };
 pub use mutate::{
-    cmd_add, cmd_add_with_options, cmd_init, cmd_remove, cmd_remove_many, cmd_set_plugin_flag,
-    InitLuaStatus, InitReport, PluginBoolField,
+    cmd_add, cmd_add_apply, cmd_add_declared, cmd_add_plan, cmd_add_with_options, cmd_init,
+    cmd_remove, cmd_remove_many, cmd_set_plugin_flag, AddOptions, InitLuaStatus, InitReport,
+    PluginBoolField,
 };
 pub use paths::{load_lockfile, load_user_config, RuntimePaths};
 pub use service::{

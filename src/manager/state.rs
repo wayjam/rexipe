@@ -129,6 +129,67 @@ pub enum VersionTarget {
     Branch(String),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddAlternative {
+    pub adapter: String,
+    #[serde(default)]
+    pub main: Option<String>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddPlan {
+    pub id: String,
+    pub source: String,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub adapter: Option<String>,
+    #[serde(default)]
+    pub recipe: Option<String>,
+    #[serde(default)]
+    pub main: Option<String>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub init: Option<String>,
+    pub selection: String,
+    pub requires_confirmation: bool,
+    #[serde(default)]
+    pub alternatives: Vec<AddAlternative>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub plan_hash: String,
+}
+
+impl AddPlan {
+    pub fn can_apply(&self) -> bool {
+        !self.plan_hash.is_empty()
+            && matches!(
+                self.selection.as_str(),
+                "explicit" | "builtin" | "discovered"
+            )
+            && (self.adapter.is_some() || self.recipe.is_some())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobRequest {
     List,
@@ -190,8 +251,16 @@ pub enum JobRequest {
     Remove {
         ids: Vec<String>,
     },
+    PreviewAdd {
+        source: String,
+        version: Option<String>,
+        choice: AddChoice,
+    },
     Add {
         source: String,
+        version: Option<String>,
+        choice: AddChoice,
+        plan_hash: String,
     },
     Clean {
         expected_dirs: Vec<PathBuf>,
@@ -214,6 +283,7 @@ impl JobRequest {
                 | Self::UpdateDiff { .. }
                 | Self::PreviewVersion { .. }
                 | Self::PreviewRestore { .. }
+                | Self::PreviewAdd { .. }
         )
     }
 
@@ -262,7 +332,8 @@ impl JobRequest {
                 if *enabled { "enable" } else { "disable" }
             ),
             Self::Remove { ids } => format!("remove {}", ids.join(" ")),
-            Self::Add { source } => format!("add {source}"),
+            Self::PreviewAdd { source, .. } => format!("add plan {source}"),
+            Self::Add { source, .. } => format!("add {source}"),
             Self::Clean { .. } => "clean".into(),
             Self::Rollback => "rollback".into(),
         }
@@ -333,7 +404,10 @@ impl JobRequest {
                 if *enabled { "enable" } else { "disable" }
             ),
             Self::Remove { ids } => format!("rexipe remove {}", ids.join(" ")),
-            Self::Add { source } => format!("rexipe add {source}"),
+            Self::PreviewAdd { source, .. } => format!("rexipe add {source} --plan"),
+            Self::Add { source, plan_hash, .. } => {
+                format!("rexipe add {source} --yes --expect-plan {plan_hash}")
+            }
             Self::Clean { .. } => "rexipe clean".into(),
             Self::Rollback => "rexipe rollback".into(),
         }
@@ -366,6 +440,7 @@ pub enum JobOutcome {
         ids: Vec<String>,
         report: SyncReport,
     },
+    AddPreview(Box<AddPlan>),
     Added {
         source: String,
         report: SyncReport,
@@ -589,6 +664,11 @@ pub enum ViewMode {
         scroll: usize,
     },
     Prompt(PromptState),
+    AddChoice {
+        plan: Box<AddPlan>,
+        version: Option<String>,
+        selected: usize,
+    },
     Confirm(ConfirmState),
     PatchDiff(Box<PatchDiffState>),
 }
@@ -1064,6 +1144,22 @@ impl ManagerState {
                 }
                 Vec::new()
             }
+            "add" => {
+                if let Some(reason) = self.action_unavailable("a", None) {
+                    self.status = reason.into();
+                    self.status_tone = Tone::Warn;
+                    self.dirty = true;
+                    return Vec::new();
+                }
+                let Some(source) = args.get("source").and_then(|v| v.as_str()) else {
+                    return Vec::new();
+                };
+                self.start_query(JobRequest::PreviewAdd {
+                    source: source.trim().to_string(),
+                    version: None,
+                    choice: AddChoice::default(),
+                })
+            }
             _ => Vec::new(),
         }
     }
@@ -1189,7 +1285,7 @@ impl ManagerState {
                 self.dirty = true;
                 Vec::new()
             }
-            ViewMode::Prompt(_) => Vec::new(),
+            ViewMode::Prompt(_) | ViewMode::AddChoice { .. } => Vec::new(),
         }
     }
 
@@ -1228,6 +1324,7 @@ impl ManagerState {
         }
         match &self.mode {
             ViewMode::Prompt(_) => self.handle_prompt_key(&normalized, text),
+            ViewMode::AddChoice { .. } => self.handle_add_choice_key(&normalized),
             ViewMode::Confirm(_) => self.handle_confirm_key(&normalized),
             ViewMode::PatchDiff(_) => self.handle_patch_diff_key(&normalized),
             ViewMode::Log => self.handle_log_key(&normalized),
@@ -1284,16 +1381,11 @@ impl ManagerState {
                             self.status_tone = Tone::Muted;
                             return Vec::new();
                         }
-                        self.open_confirm(
-                            format!("Add {source}"),
-                            None,
-                            vec![
-                                format!("Source: {source}"),
-                                "Adds this plugin to plugins.toml and syncs.".into(),
-                            ],
-                            JobRequest::Add { source },
-                        );
-                        Vec::new()
+                        self.start_query(JobRequest::PreviewAdd {
+                            source,
+                            version: None,
+                            choice: AddChoice::default(),
+                        })
                     }
                     PromptKind::VersionTarget(id) => match parse_version_target(&prompt.value) {
                         Ok(target) => self.start_query(JobRequest::PreviewVersion { id, target }),
@@ -2735,6 +2827,20 @@ impl ManagerState {
                     }
                     Vec::new()
                 }
+                JobOutcome::AddPreview(plan) => {
+                    if !matches!(self.mode, ViewMode::List) {
+                        return Vec::new();
+                    }
+                    let JobRequest::PreviewAdd {
+                        source,
+                        version,
+                        choice,
+                    } = request
+                    else {
+                        return Vec::new();
+                    };
+                    self.present_add_plan(*plan, source, version, choice)
+                }
                 JobOutcome::VersionPreview(plan) => {
                     if !matches!(self.mode, ViewMode::List) {
                         return Vec::new();
@@ -2781,6 +2887,149 @@ impl ManagerState {
                 }
                 _ => Vec::new(),
             },
+        }
+    }
+
+    fn present_add_plan(
+        &mut self,
+        plan: AddPlan,
+        source: String,
+        version: Option<String>,
+        choice: AddChoice,
+    ) -> Vec<Effect> {
+        let requested = source
+            .parse::<crate::model::source::PluginSource>()
+            .map(|parsed| parsed.canonical_string())
+            .unwrap_or_else(|_| source.clone());
+        if plan.source != requested {
+            self.status = "add plan: plan source does not match the requested source".into();
+            self.status_tone = Tone::Danger;
+            self.dirty = true;
+            return Vec::new();
+        }
+        if plan.selection == "ambiguous" && !plan.alternatives.is_empty() {
+            self.mode = ViewMode::AddChoice {
+                plan: Box::new(plan),
+                version,
+                selected: 0,
+            };
+            self.status = "Choose how to load this plugin".into();
+            self.status_tone = Tone::Warn;
+            self.dirty = true;
+            return Vec::new();
+        }
+        if !plan.can_apply() {
+            self.status = if plan.warnings.is_empty() {
+                format!("Cannot add {source}: no loadable adapter")
+            } else {
+                plan.warnings.join("; ")
+            };
+            self.status_tone = Tone::Danger;
+            self.dirty = true;
+            return Vec::new();
+        }
+        let warning = plan
+            .requires_confirmation
+            .then(|| "This plugin is not native. Confirm the adapter before it is added.".into());
+        let mut lines = vec![
+            format!("Plugin: {}", plan.id),
+            format!("Source: {}", plan.source),
+            format!(
+                "Revision: {}",
+                plan.revision.as_deref().unwrap_or("local")
+            ),
+            format!(
+                "Adapter: {}",
+                plan.adapter.as_deref().unwrap_or("-")
+            ),
+        ];
+        if let Some(recipe) = &plan.recipe {
+            lines.push(format!("Recipe: {recipe}"));
+        }
+        if let Some(main) = &plan.main {
+            lines.push(format!("Main: {main}"));
+        }
+        if let Some(entry) = &plan.entry {
+            lines.push(format!("Entry: {entry}"));
+        }
+        if let Some(init) = &plan.init {
+            lines.push(format!("Init: {init}"));
+        }
+        lines.push(format!("Selection: {}", plan.selection));
+        if let Some(version) = &version {
+            lines.push(format!("Version: {version}"));
+        }
+        for warning_line in &plan.warnings {
+            lines.push(format!("Warning: {warning_line}"));
+        }
+        lines.push(format!("Plan: {}", plan.plan_hash));
+        lines.push("Adds this plugin to plugins.toml and syncs.".into());
+        let plan_hash = plan.plan_hash.clone();
+        let id = plan.id.clone();
+        self.open_confirm(
+            format!("Add {id}"),
+            warning,
+            lines,
+            JobRequest::Add {
+                source,
+                version,
+                choice,
+                plan_hash,
+            },
+        );
+        Vec::new()
+    }
+
+    fn handle_add_choice_key(&mut self, key: &str) -> Vec<Effect> {
+        let ViewMode::AddChoice {
+            plan,
+            version,
+            selected,
+        } = &mut self.mode
+        else {
+            return Vec::new();
+        };
+        match key {
+            "esc" | "n" => {
+                self.mode = ViewMode::List;
+                self.status = "Cancelled".into();
+                self.status_tone = Tone::Muted;
+                self.dirty = true;
+                Vec::new()
+            }
+            "j" | "down" => {
+                if *selected + 1 < plan.alternatives.len() {
+                    *selected += 1;
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            "k" | "up" => {
+                *selected = selected.saturating_sub(1);
+                self.dirty = true;
+                Vec::new()
+            }
+            "enter" => {
+                let Some(alt) = plan.alternatives.get(*selected) else {
+                    return Vec::new();
+                };
+                let source = plan.source.clone();
+                let choice = AddChoice {
+                    adapter: Some(alt.adapter.clone()),
+                    recipe: None,
+                    main: alt.main.clone(),
+                    entry: alt.entry.clone(),
+                    init: None,
+                };
+                let version = version.clone();
+                self.mode = ViewMode::List;
+                self.start_query(JobRequest::PreviewAdd {
+                    source,
+                    version,
+                    choice,
+                })
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -2986,6 +3235,56 @@ impl ManagerState {
                     format!(" /{}▌", p.value),
                     vec![
                         KeyHint::new("Enter", "Apply"),
+                        KeyHint::new("Esc", "Cancel"),
+                    ],
+                )
+            }
+            ViewMode::AddChoice {
+                plan,
+                selected,
+                ..
+            } => {
+                let rows = plan
+                    .alternatives
+                    .iter()
+                    .enumerate()
+                    .map(|(index, alt)| {
+                        let detail = alt
+                            .entry
+                            .as_deref()
+                            .or(alt.main.as_deref())
+                            .unwrap_or("");
+                        TableRow {
+                            id: index.to_string(),
+                            selected: index == *selected,
+                            marked: false,
+                            cells: vec![
+                                StyledSpan {
+                                    text: alt.adapter.clone(),
+                                    tone: Tone::Strong,
+                                },
+                                StyledSpan {
+                                    text: detail.to_string(),
+                                    tone: Tone::Default,
+                                },
+                                StyledSpan {
+                                    text: alt.reason.clone(),
+                                    tone: Tone::Muted,
+                                },
+                            ],
+                        }
+                    })
+                    .collect();
+                (
+                    Node::Table {
+                        summary: format!("Choose adapter for {}", plan.id),
+                        headers: "  ADAPTER  TARGET  REASON".into(),
+                        rows,
+                        empty: None,
+                    },
+                    "Ambiguous plugin layout".into(),
+                    vec![
+                        KeyHint::new("Enter", "Use adapter"),
                         KeyHint::new("Esc", "Cancel"),
                     ],
                 )
@@ -4696,5 +4995,126 @@ mod tests {
             parse_version_target("branch:"),
             Err("Branch name required after branch:")
         );
+    }
+
+    fn sample_plan(selection: &str, adapter: Option<&str>, confirm: bool) -> AddPlan {
+        AddPlan {
+            id: "added".into(),
+            source: "github:example/added".into(),
+            revision: Some("abc123".into()),
+            adapter: adapter.map(str::to_string),
+            recipe: None,
+            main: None,
+            entry: adapter.filter(|kind| *kind == "file").map(|_| "init.lua".into()),
+            init: None,
+            selection: selection.into(),
+            requires_confirmation: confirm,
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+            plan_hash: "sha256:addplan".into(),
+        }
+    }
+
+    fn preview_job(effects: &[Effect]) -> JobId {
+        match effects {
+            [Effect::StartQuery(id, JobRequest::PreviewAdd { .. })] => *id,
+            other => panic!("expected add plan query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_probes_then_confirms_the_plan_hash_before_writing() {
+        let mut state = ManagerState::new(false, false);
+        state.resize(120, 24);
+        state.handle_key("a", None);
+        state.handle_key("", Some("github:example/added"));
+        let effects = state.handle_key("enter", None);
+        let job_id = preview_job(&effects);
+        assert!(!JobRequest::PreviewAdd {
+            source: "github:example/added".into(),
+            version: None,
+            choice: AddChoice::default(),
+        }
+        .is_write());
+
+        state.on_job_event(JobEvent::Finished {
+            job_id,
+            result: Ok(JobOutcome::AddPreview(Box::new(sample_plan(
+                "discovered",
+                Some("native"),
+                false,
+            )))),
+        });
+        let Node::Page { body, .. } = state.render_view() else {
+            panic!("missing page")
+        };
+        let Node::Confirm { title, lines } = *body else {
+            panic!("expected add confirmation")
+        };
+        assert_eq!(title, "Add added");
+        assert!(lines.iter().any(|line| line.contains("sha256:addplan")));
+        assert!(state.handle_key("n", None).is_empty());
+        assert_eq!(state.status, "Cancelled");
+
+        let effects = state.handle_call(
+            "add",
+            &serde_json::json!({"source": "github:example/added"}),
+        );
+        let job_id = preview_job(&effects);
+        state.on_job_event(JobEvent::Finished {
+            job_id,
+            result: Ok(JobOutcome::AddPreview(Box::new(sample_plan(
+                "discovered",
+                Some("file"),
+                true,
+            )))),
+        });
+        let write = state.handle_key("y", None);
+        assert!(matches!(
+            write.as_slice(),
+            [Effect::StartWrite(_, JobRequest::Add { plan_hash, choice, .. })]
+                if plan_hash == "sha256:addplan" && choice.adapter.is_none()
+        ));
+    }
+
+    #[test]
+    fn ambiguous_add_plan_requires_choosing_an_alternative() {
+        let mut state = ManagerState::new(false, false);
+        state.resize(120, 24);
+        let effects = state.handle_call(
+            "add",
+            &serde_json::json!({"source": "path:/tmp/mixed"}),
+        );
+        let job_id = preview_job(&effects);
+        let mut plan = sample_plan("ambiguous", None, true);
+        plan.source = "path:/tmp/mixed".into();
+        plan.alternatives = vec![
+            AddAlternative {
+                adapter: "file".into(),
+                main: None,
+                entry: Some("init.lua".into()),
+                reason: "root init.lua".into(),
+            },
+            AddAlternative {
+                adapter: "module".into(),
+                main: Some("plugin".into()),
+                entry: None,
+                reason: "module entry".into(),
+            },
+        ];
+        state.on_job_event(JobEvent::Finished {
+            job_id,
+            result: Ok(JobOutcome::AddPreview(Box::new(plan))),
+        });
+        assert!(matches!(state.mode, ViewMode::AddChoice { .. }));
+        assert!(state.handle_key("y", None).is_empty());
+        state.handle_key("j", None);
+        let effects = state.handle_key("enter", None);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::StartQuery(_, JobRequest::PreviewAdd { choice, .. })]
+                if choice.adapter.as_deref() == Some("module")
+                    && choice.main.as_deref() == Some("plugin")
+        ));
     }
 }

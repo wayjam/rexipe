@@ -377,6 +377,9 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                             }
                             if !is_dev && !spec.source.is_local() {
                                 if let Some(entry) = lock.find(id) {
+                                    if let Err(err) = entry.check_loading(&resolved) {
+                                        issues.push(format!("{err}; run 'rexipe sync'"));
+                                    }
                                     if !resolved.release_asset_hashes.is_empty()
                                         && entry.release_assets != resolved.release_asset_hashes
                                     {

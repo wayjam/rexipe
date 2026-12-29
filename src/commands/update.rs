@@ -302,6 +302,7 @@ pub(super) fn update(
                         let detail;
                         resolved.checkout_dir = repo_dir.clone();
                         if let Some(entry) = &locked_entry {
+                            entry.check_loading(&resolved)?;
                             resolved.commit = Some(entry.rev.clone());
                             let readiness = evaluate_build_readiness(
                                 &resolved,
@@ -324,6 +325,7 @@ pub(super) fn update(
                                 source: spec.source.clone(),
                                 subdir: spec.source.subdir().unwrap_or("").to_string(),
                                 adapter: resolved.adapter,
+recipe_hash: resolved.recipe_hash.clone(),
                                 resolved_version: label.clone(),
                                 rev: rev.clone(),
                                 tree_hash: tree_hash.clone(),
@@ -413,6 +415,7 @@ pub(super) fn update(
                             source: spec.source.clone(),
                             subdir: spec.source.subdir().unwrap_or("").to_string(),
                             adapter: resolved.adapter,
+recipe_hash: resolved.recipe_hash.clone(),
                             resolved_version: resolved_version.clone(),
                             rev: new_rev.clone(),
                             tree_hash: tree_hash.clone(),

@@ -221,6 +221,9 @@ pub(crate) fn render_generation(
             "      adapter = {},",
             escape_lua_string(plugin.adapter.as_str())
         );
+        if let Some(init) = plugin.init {
+            let _ = writeln!(out, "      init = {},", escape_lua_string(init.as_str()));
+        }
 
         let lua_paths: Vec<String> = plugin.lua_paths.iter().map(|p| path_to_lua(p)).collect();
         let _ = writeln!(out, "      lua_paths = {{ {} }},", lua_paths.join(", "));

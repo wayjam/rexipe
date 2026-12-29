@@ -16,6 +16,8 @@ pub struct LockedPlugin {
     #[serde(default)]
     pub subdir: String,
     pub adapter: AdapterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_hash: Option<String>,
     #[serde(default)]
     pub resolved_version: String,
     pub rev: String,
@@ -31,6 +33,17 @@ pub struct LockedPlugin {
     /// Declared target used to resolve this lock entry. `None` only for legacy locks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<VersionTarget>,
+}
+
+impl LockedPlugin {
+    pub(crate) fn check_loading(&self, plugin: &crate::model::ir::ResolvedPlugin) -> Result<(), crate::error::RexipeError> {
+        if self.adapter != plugin.adapter || self.recipe_hash != plugin.recipe_hash {
+            return Err(crate::error::RexipeError::Drift(format!(
+                "adapter or recipe hash mismatch for plugin '{}'", self.id
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -201,6 +201,7 @@ fn prepare(
                             entry.rev
                         )));
                     }
+                    entry.check_loading(&plugin)?;
                     let readiness =
                         evaluate_build_readiness(&plugin, Some(entry), Some(&head), false)?;
                     let pending = readiness.needs_build();

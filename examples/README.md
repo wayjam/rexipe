@@ -1,6 +1,6 @@
 # Rex plugin examples
 
-Start with [hello-rex](hello-rex/). Its plugin manifest declares a Lua entry, and [hello-rex.toml](hello-rex.toml) passes a custom greeting to the plugin. The plugin registers the **Hello Rex** action.
+Start with [hello-rex](hello-rex/). Its `rexipe.toml` declares a Lua entry, and [hello-rex.toml](hello-rex.toml) selects `adapter = "native"` and passes a custom greeting. The plugin registers the **Hello Rex** action.
 
 The [runtime configuration](runtime.toml) loads [rex-utils](rex-utils/) and [rex-dashboard](rex-dashboard/). The dashboard calls the library, imports its `rex_utils.format` submodule, and loads with `rex-notify` absent. The **Dashboard: Status** action returns `[dashboard:plain] [runtime] Hello, Rex!` and the library version `0.1.0`.
 

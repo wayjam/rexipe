@@ -57,7 +57,7 @@ fn two_data_dirs_shared_readonly_lock_and_legacy_built_rev() {
     fs::create_dir_all(upstream.path().join("src/widget")).unwrap();
     fs::write(upstream.path().join(".gitignore"), "dist/\nnode_modules/\n").unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         r#"
 schema = 1
 name = "widget"
@@ -99,7 +99,7 @@ outputs = [
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.widget]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.widget]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -295,7 +295,7 @@ fn deleting_artifact_changing_commit_or_command_and_overrides_invalidate_readine
     fs::create_dir_all(upstream.path().join("src/tool")).unwrap();
     fs::write(upstream.path().join(".gitignore"), "out/\n").unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         r#"
 schema = 1
 name = "tool"
@@ -328,7 +328,7 @@ outputs = [
         fs::write(
             &cfg_path,
             format!(
-                "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\n{extra}",
+                "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\nadapter = \"native\"\n{extra}",
                 upstream.path().display()
             ),
         )
@@ -500,7 +500,7 @@ fn build_output_boundary_validation_rejects_unsafe_paths() {
             "manifest should reject bad output '{bad}'"
         );
         let cfg = format!(
-            "schema = 1\n[plugins.bad]\nsource = \"git:/tmp/repo\"\nbuild_outputs = [\"{}\"]\n",
+            "schema = 1\n[plugins.bad]\nsource = \"git:/tmp/repo\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild_outputs = [\"{}\"]\n",
             bad.replace('\\', "\\\\")
         );
         assert!(
@@ -537,7 +537,7 @@ fn failed_build_missing_outputs_force_invalidation_and_transactional_receipt_rol
     fs::create_dir_all(upstream.path().join("src/flaky")).unwrap();
     fs::write(upstream.path().join(".gitignore"), "artifact.txt\n").unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         r#"
 schema = 1
 name = "flaky"
@@ -566,7 +566,7 @@ outputs = ["artifact.txt"]
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.flaky]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.flaky]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -656,7 +656,7 @@ fn rollback_refuses_stale_ready_manifest_after_newer_build() {
     fs::create_dir_all(upstream.path().join("src/app")).unwrap();
     fs::write(upstream.path().join(".gitignore"), "built.out\n").unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         r#"
 schema = 1
 name = "app"
@@ -683,7 +683,7 @@ outputs = ["built.out"]
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -757,7 +757,7 @@ fn release_asset_sha256_verification_with_readonly_lock_and_doctor_tamper_detect
     let upstream = TempDir::new().unwrap();
     init_local_git_repo(upstream.path());
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         format!(
             r#"
 schema = 1
@@ -785,7 +785,7 @@ dest = "bin/reltool"
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.reltool]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.reltool]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -834,7 +834,7 @@ fn cli_json_shapes_expose_build_status_missing_outputs_and_plan_outputs() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/legacy")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         r#"
 schema = 1
 name = "legacy"
@@ -855,7 +855,7 @@ cmd = "echo built > \"$REXIPE_DATA_DIR/done\""
     fs::create_dir_all(declared_repo.path().join("src/declared")).unwrap();
     fs::write(declared_repo.path().join(".gitignore"), "dist/\n").unwrap();
     fs::write(
-        declared_repo.path().join("rex-plugin.toml"),
+        declared_repo.path().join("rexipe.toml"),
         r#"
 schema = 1
 name = "declared"
@@ -879,7 +879,7 @@ outputs = ["dist/app.js"]
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.legacy]\nsource = \"git:{}\"\n[plugins.declared]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.legacy]\nsource = \"git:{}\"\nadapter = \"native\"\n[plugins.declared]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display(),
             declared_repo.path().display()
         ),

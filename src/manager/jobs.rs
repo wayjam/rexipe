@@ -4,7 +4,9 @@ use crate::commands::{
     ServiceToggleReport, SyncReport, UpdateDiff, UpdatePlan, UpdateReport, VersionPlan,
 };
 use crate::manager::runtime;
-use crate::manager::state::{JobEvent, JobFailure, JobId, JobOutcome, JobRequest, VersionTarget};
+use crate::manager::state::{
+    AddChoice, AddPlan, JobEvent, JobFailure, JobId, JobOutcome, JobRequest, VersionTarget,
+};
 use crate::progress::ProgressEvent;
 use serde::Deserialize;
 use serde_json::Value;
@@ -376,8 +378,28 @@ fn build_subcommand_args(paths: &RuntimePaths, req: &JobRequest) -> Vec<OsString
             }
             args.extend(ids.iter().map(OsString::from));
         }
-        JobRequest::Add { source } => {
+        JobRequest::PreviewAdd {
+            source,
+            version,
+            choice,
+        } => {
             args.push("add".into());
+            args.push("--plan".into());
+            push_add_options(&mut args, version.as_deref(), choice);
+            args.push("--".into());
+            args.push(source.into());
+        }
+        JobRequest::Add {
+            source,
+            version,
+            choice,
+            plan_hash,
+        } => {
+            args.push("add".into());
+            args.push("--yes".into());
+            args.push("--expect-plan".into());
+            args.push(plan_hash.into());
+            push_add_options(&mut args, version.as_deref(), choice);
             args.push("--".into());
             args.push(source.into());
         }
@@ -391,6 +413,25 @@ fn build_subcommand_args(paths: &RuntimePaths, req: &JobRequest) -> Vec<OsString
         JobRequest::Rollback => args.push("rollback".into()),
     }
     args
+}
+
+fn push_add_options(args: &mut Vec<OsString>, version: Option<&str>, choice: &AddChoice) {
+    if let Some(version) = version.filter(|value| !value.is_empty()) {
+        args.push("--version".into());
+        args.push(version.into());
+    }
+    for (flag, value) in [
+        ("--adapter", choice.adapter.as_deref()),
+        ("--recipe", choice.recipe.as_deref()),
+        ("--main", choice.main.as_deref()),
+        ("--entry", choice.entry.as_deref()),
+        ("--init", choice.init.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            args.push(flag.into());
+            args.push(value.into());
+        }
+    }
 }
 
 fn push_plugin_id(args: &mut Vec<OsString>, id: &str) {
@@ -798,7 +839,10 @@ fn decode_outcome(req: &JobRequest, val: Value) -> Result<JobOutcome, String> {
                 report,
             })
             .map_err(|e| format!("invalid remove result: {e}")),
-        JobRequest::Add { source } => serde_json::from_value::<SyncReport>(val)
+        JobRequest::PreviewAdd { .. } => serde_json::from_value::<AddPlan>(val)
+            .map(|plan| JobOutcome::AddPreview(Box::new(plan)))
+            .map_err(|e| format!("invalid add plan result: {e}")),
+        JobRequest::Add { source, .. } => serde_json::from_value::<SyncReport>(val)
             .map(|report| JobOutcome::Added {
                 source: source.clone(),
                 report,
@@ -872,6 +916,7 @@ fn exit_signal(_status: &ExitStatus) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manager::state::AddChoice;
     use std::path::PathBuf;
     use std::sync::mpsc;
 
@@ -943,9 +988,42 @@ mod tests {
             &paths,
             &JobRequest::Add {
                 source: "-leading-dash".into(),
+                version: None,
+                choice: AddChoice {
+                    adapter: Some("file".into()),
+                    entry: Some("init.lua".into()),
+                    ..AddChoice::default()
+                },
+                plan_hash: "sha256:addplan".into(),
             },
         ));
-        assert_eq!(&add[7..], &["add", "--", "-leading-dash"]);
+        assert_eq!(
+            &add[7..],
+            &[
+                "add",
+                "--yes",
+                "--expect-plan",
+                "sha256:addplan",
+                "--adapter",
+                "file",
+                "--entry",
+                "init.lua",
+                "--",
+                "-leading-dash"
+            ]
+        );
+        let plan = as_strings(build_subcommand_args(
+            &paths,
+            &JobRequest::PreviewAdd {
+                source: "github:example/added".into(),
+                version: Some("^1.0".into()),
+                choice: AddChoice::default(),
+            },
+        ));
+        assert_eq!(
+            &plan[7..],
+            &["add", "--plan", "--version", "^1.0", "--", "github:example/added"]
+        );
 
         let preview = as_strings(build_subcommand_args(
             &paths,

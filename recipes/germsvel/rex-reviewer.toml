@@ -1,0 +1,7 @@
+schema = 1
+name = "rex-reviewer"
+
+[lua]
+entry = "rex_reviewer/init.lua"
+paths = ["."]
+init = "setup-options"

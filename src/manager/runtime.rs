@@ -216,13 +216,18 @@ mod tests {
         let plugin = work.path().join("plugin");
         fs::create_dir(&plugin).unwrap();
         fs::write(plugin.join("init.lua"), "return {}").unwrap();
+        fs::write(
+            plugin.join("rexipe.toml"),
+            "schema = 1\nname = \"sample\"\n[lua]\nentry = \"init.lua\"\n",
+        )
+        .unwrap();
         let paths = RuntimePaths {
             config_path: work.path().join("plugins.toml"),
             lockfile_path: work.path().join("plugins.lock"),
             data_dir: work.path().join("data"),
         };
         let config = format!(
-            "schema = 1\n[plugins.sample]\nsource = \"path:{}\"\n",
+            "schema = 1\n[plugins.sample]\nsource = \"path:{}\"\nadapter = \"native\"\n",
             plugin.display()
         );
         fs::write(&paths.config_path, &config).unwrap();

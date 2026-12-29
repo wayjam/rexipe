@@ -24,7 +24,9 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
     ResolvedPlugin {
         id: PluginId::new(id).unwrap(),
         name: id.to_string(),
-        adapter: AdapterKind::Raw,
+        adapter: AdapterKind::File,
+        init: None,
+        recipe_hash: None,
         lua_paths: vec![PathBuf::from(format!("/tmp/{id}"))],
         entry: Some(id.to_string()),
         module_prefixes: vec![id.to_string()],
@@ -57,7 +59,7 @@ fn e2e_build_safety_gate_and_manifest_readiness() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/builder")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         "schema = 1\nname = \"builder\"\n[lua]\nentry = \"src/builder/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"touch \\\"$REXIPE_DATA_DIR/built.marker\\\"\"\n",
     )
     .unwrap();
@@ -77,7 +79,7 @@ fn e2e_build_safety_gate_and_manifest_readiness() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.builder]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.builder]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -229,7 +231,7 @@ fn e2e_sync_merges_manifest_and_user_deps_into_manifest_load_order() {
     fs::create_dir_all(consumer_dir.join("src")).unwrap();
     fs::write(consumer_dir.join("src/init.lua"), "return {}\n").unwrap();
     fs::write(
-        consumer_dir.join("rex-plugin.toml"),
+        consumer_dir.join("rexipe.toml"),
         "schema = 1\nname = \"a-consumer\"\n[lua]\nentry = \"src/init.lua\"\npaths = [\"src\"]\n[requires]\nplugins = [\"z-base\"]\n",
     )
     .unwrap();
@@ -244,12 +246,17 @@ fn e2e_sync_merges_manifest_and_user_deps_into_manifest_load_order() {
             "schema = 1\n\
              [plugins.a-consumer]\n\
              source = \"path:{}\"\n\
+             adapter = \"native\"\n\
              deps = [\"m-middle\"]\n\
              [plugins.m-middle]\n\
              source = \"path:{}\"\n\
+             adapter = \"file\"\n\
+             entry = \"init.lua\"\n\
              deps = [\"z-base\"]\n\
              [plugins.z-base]\n\
-             source = \"path:{}\"\n",
+             source = \"path:{}\"\n\
+             adapter = \"file\"\n\
+             entry = \"init.lua\"\n",
             consumer_dir.display(),
             middle_dir.display(),
             base_dir.display(),
@@ -287,7 +294,7 @@ fn sync_emits_ui_lua_and_runtime_meta_with_readonly_detection() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[settings]\nui_actions = false\n[plugins.demo]\nsource = \"path:{}\"\n",
+            "schema = 1\n[settings]\nui_actions = false\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             plugin_dir.display()
         ),
     )
@@ -318,7 +325,7 @@ fn sync_emits_ui_lua_and_runtime_meta_with_readonly_detection() {
         fs::write(
             &target_cfg,
             format!(
-                "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\n",
+                "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
                 plugin_dir.display()
             ),
         )
@@ -344,7 +351,7 @@ fn cmd_list_returns_enriched_ui_metadata_for_picker() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/app")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[requires]\nplugins = [\"base\"]\n[build]\ncmd = \"echo build\"\n[service]\ncommand = [\"echo\", \"serve\"]\n",
     )
     .unwrap();
@@ -364,7 +371,7 @@ fn cmd_list_returns_enriched_ui_metadata_for_picker() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.base]\nsource = \"path:{}\"\n[plugins.app]\nsource = \"git:{}\"\nversion = \"^1.0.0\"\n",
+            "schema = 1\n[plugins.base]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\nversion = \"^1.0.0\"\n",
             base_dir.display(),
             upstream.path().display()
         ),
@@ -410,7 +417,7 @@ fn strict_setting_emits_true_in_manifest_runtime() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[settings]\nstrict = true\n[plugins.demo]\nsource = \"path:{}\"\n",
+            "schema = 1\n[settings]\nstrict = true\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             plugin_dir.display()
         ),
     )
@@ -452,7 +459,7 @@ fn build_override_gitignored_artifacts_do_not_drift_locked_sync() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\nadapter = \"module\"\nmain = \"node-plugin\"\n",
             upstream.path().display()
         ),
     )
@@ -468,7 +475,7 @@ fn build_override_gitignored_artifacts_do_not_drift_locked_sync() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\nbuild = \"mkdir -p node_modules && touch node_modules/.ok\"\n",
+            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\nadapter = \"module\"\nmain = \"node-plugin\"\nbuild = \"mkdir -p node_modules && touch node_modules/.ok\"\n",
             upstream.path().display()
         ),
     )
@@ -626,7 +633,7 @@ fn dev_override_bypasses_lockfile_and_points_manifest_to_local_checkout() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/tool")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         "schema = 1\nname = \"tool\"\n[lua]\nentry = \"src/tool/init.lua\"\npaths = [\"src\"]\n",
     )
     .unwrap();
@@ -642,7 +649,7 @@ fn dev_override_bypasses_lockfile_and_points_manifest_to_local_checkout() {
     let dev_plugin = dev_root.path().join("tool");
     fs::create_dir_all(dev_plugin.join("src/tool")).unwrap();
     fs::write(
-        dev_plugin.join("rex-plugin.toml"),
+        dev_plugin.join("rexipe.toml"),
         "schema = 1\nname = \"tool\"\n[lua]\nentry = \"src/tool/init.lua\"\npaths = [\"src\"]\n",
     )
     .unwrap();
@@ -661,7 +668,7 @@ fn dev_override_bypasses_lockfile_and_points_manifest_to_local_checkout() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[settings]\ndev_dir = \"{}\"\n[plugins.tool]\nsource = \"git:{}\"\n",
+            "schema = 1\n[settings]\ndev_dir = \"{}\"\n[plugins.tool]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             dev_root.path().display(),
             upstream.path().display()
         ),
@@ -674,7 +681,7 @@ fn dev_override_bypasses_lockfile_and_points_manifest_to_local_checkout() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[settings]\ndev_dir = \"{}\"\n[plugins.tool]\nsource = \"git:{}\"\ndev = true\n",
+            "schema = 1\n[settings]\ndev_dir = \"{}\"\n[plugins.tool]\nsource = \"git:{}\"\nadapter = \"native\"\ndev = true\n",
             dev_root.path().display(),
             upstream.path().display()
         ),
@@ -697,7 +704,7 @@ fn transitive_dependencies_sync_lock_order_and_detect_conflicts() {
     init_local_git_repo(dep_repo.path());
     fs::create_dir_all(dep_repo.path().join("src/core-lib")).unwrap();
     fs::write(
-        dep_repo.path().join("rex-plugin.toml"),
+        dep_repo.path().join("rexipe.toml"),
         "schema = 1\nname = \"core-lib\"\n[lua]\nentry = \"src/core-lib/init.lua\"\npaths = [\"src\"]\n",
     )
     .unwrap();
@@ -709,9 +716,9 @@ fn transitive_dependencies_sync_lock_order_and_detect_conflicts() {
     init_local_git_repo(app_repo.path());
     fs::create_dir_all(app_repo.path().join("src/app")).unwrap();
     fs::write(
-        app_repo.path().join("rex-plugin.toml"),
+        app_repo.path().join("rexipe.toml"),
         format!(
-            "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[dependencies.core-lib]\nsource = \"git:{}\"\n",
+            "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[dependencies.core-lib]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             dep_repo.path().display()
         ),
     )
@@ -731,7 +738,7 @@ fn transitive_dependencies_sync_lock_order_and_detect_conflicts() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             app_repo.path().display()
         ),
     )
@@ -752,7 +759,7 @@ fn transitive_dependencies_sync_lock_order_and_detect_conflicts() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n[plugins.core-lib]\nsource = \"github:other/core-lib\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\n[plugins.core-lib]\nsource = \"github:other/core-lib\"\nadapter = \"native\"\n",
             app_repo.path().display()
         ),
     )
@@ -774,7 +781,7 @@ fn prebuilt_release_asset_verifies_sha256_and_expands_bin_dir() {
     let plugin_dir = work.path().join("rel-plugin");
     fs::create_dir_all(&plugin_dir).unwrap();
     fs::write(
-        plugin_dir.join("rex-plugin.toml"),
+        plugin_dir.join("rexipe.toml"),
         format!(
             r#"
 schema = 1
@@ -804,7 +811,7 @@ dest = "bin/my-block"
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.rel-plugin]\nsource = \"path:{}\"\n",
+            "schema = 1\n[plugins.rel-plugin]\nsource = \"path:{}\"\nadapter = \"native\"\n",
             plugin_dir.display()
         ),
     )
@@ -823,7 +830,7 @@ dest = "bin/my-block"
     let bad_plugin = work.path().join("bad-rel");
     fs::create_dir_all(&bad_plugin).unwrap();
     fs::write(
-        bad_plugin.join("rex-plugin.toml"),
+        bad_plugin.join("rexipe.toml"),
         format!(
             r#"
 schema = 1
@@ -842,7 +849,7 @@ dest = "bin/bad-bin"
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.bad-rel]\nsource = \"path:{}\"\n",
+            "schema = 1\n[plugins.bad-rel]\nsource = \"path:{}\"\nadapter = \"native\"\n",
             bad_plugin.display()
         ),
     )
@@ -863,7 +870,7 @@ fn transitive_deps_survive_clean_and_pass_doctor_list_and_update() {
     init_local_git_repo(dep_repo.path());
     fs::create_dir_all(dep_repo.path().join("src/core-lib")).unwrap();
     fs::write(
-        dep_repo.path().join("rex-plugin.toml"),
+        dep_repo.path().join("rexipe.toml"),
         "schema = 1\nname = \"core-lib\"\n[lua]\nentry = \"src/core-lib/init.lua\"\npaths = [\"src\"]\n",
     )
     .unwrap();
@@ -875,9 +882,9 @@ fn transitive_deps_survive_clean_and_pass_doctor_list_and_update() {
     init_local_git_repo(app_repo.path());
     fs::create_dir_all(app_repo.path().join("src/app")).unwrap();
     fs::write(
-        app_repo.path().join("rex-plugin.toml"),
+        app_repo.path().join("rexipe.toml"),
         format!(
-            "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[dependencies.core-lib]\nsource = \"git:{}\"\n",
+            "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[dependencies.core-lib]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             dep_repo.path().display()
         ),
     )
@@ -897,7 +904,7 @@ fn transitive_deps_survive_clean_and_pass_doctor_list_and_update() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             app_repo.path().display()
         ),
     )
@@ -931,10 +938,10 @@ fn transitive_deps_survive_clean_and_pass_doctor_list_and_update() {
     for damaged in [false, true] {
         if damaged {
             fs::rename(&parked, &app).unwrap();
-            fs::write(app.join("rex-plugin.toml"), "[broken").unwrap();
+            fs::write(app.join("rexipe.toml"), "[broken").unwrap();
         }
         assert!(cmd_clean(&paths, true, false, &[]).is_err());
-        assert!(paths.store_dir().join("core-lib/rex-plugin.toml").is_file());
+        assert!(paths.store_dir().join("core-lib/rexipe.toml").is_file());
         assert_eq!(fs::read(&lock_path).unwrap(), lock);
         assert!(cmd_list(&paths)
             .unwrap()
@@ -954,7 +961,7 @@ fn build_preserves_and_builds_transitive_dependencies() {
     init_local_git_repo(dep_repo.path());
     fs::create_dir_all(dep_repo.path().join("src/core-lib")).unwrap();
     fs::write(
-        dep_repo.path().join("rex-plugin.toml"),
+        dep_repo.path().join("rexipe.toml"),
         "schema = 1\nname = \"core-lib\"\n[lua]\nentry = \"src/core-lib/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"echo built > built.txt\"\n",
     )
     .unwrap();
@@ -966,9 +973,9 @@ fn build_preserves_and_builds_transitive_dependencies() {
     init_local_git_repo(app_repo.path());
     fs::create_dir_all(app_repo.path().join("src/app")).unwrap();
     fs::write(
-        app_repo.path().join("rex-plugin.toml"),
+        app_repo.path().join("rexipe.toml"),
         format!(
-            "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"echo app > app.txt\"\n[dependencies.core-lib]\nsource = \"git:{}\"\n",
+            "schema = 1\nname = \"app\"\n[lua]\nentry = \"src/app/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"echo app > app.txt\"\n[dependencies.core-lib]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             dep_repo.path().display()
         ),
     )
@@ -987,7 +994,7 @@ fn build_preserves_and_builds_transitive_dependencies() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             app_repo.path().display()
         ),
     )
@@ -1020,7 +1027,7 @@ fn transitive_dependency_semver_conflicts_and_intersections() {
     init_local_git_repo(lib_repo.path());
     fs::create_dir_all(lib_repo.path().join("src/lib")).unwrap();
     fs::write(
-        lib_repo.path().join("rex-plugin.toml"),
+        lib_repo.path().join("rexipe.toml"),
         "schema = 1\nname = \"lib\"\n[lua]\nentry = \"src/lib/init.lua\"\npaths = [\"src\"]\n",
     )
     .unwrap();
@@ -1040,9 +1047,9 @@ fn transitive_dependency_semver_conflicts_and_intersections() {
         init_local_git_repo(repo.path());
         fs::create_dir_all(repo.path().join(format!("src/{name}"))).unwrap();
         fs::write(
-            repo.path().join("rex-plugin.toml"),
+            repo.path().join("rexipe.toml"),
             format!(
-                "schema = 1\nname = \"{name}\"\n[lua]\nentry = \"src/{name}/init.lua\"\npaths = [\"src\"]\n[dependencies.lib]\nsource = \"git:{}\"\nversion = \"{ver}\"\n",
+                "schema = 1\nname = \"{name}\"\n[lua]\nentry = \"src/{name}/init.lua\"\npaths = [\"src\"]\n[dependencies.lib]\nsource = \"git:{}\"\nversion = \"{ver}\"\nadapter = \"native\"\n",
                 lib_repo.path().display()
             ),
         )
@@ -1074,7 +1081,7 @@ fn transitive_dependency_semver_conflicts_and_intersections() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.app-a]\nsource = \"git:{}\"\n[plugins.app-b]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.app-a]\nsource = \"git:{}\"\nadapter = \"native\"\n[plugins.app-b]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             app_a.path().display(),
             app_b.path().display()
         ),
@@ -1093,7 +1100,7 @@ fn transitive_dependency_semver_conflicts_and_intersections() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.app-a]\nsource = \"git:{}\"\n[plugins.app-c]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.app-a]\nsource = \"git:{}\"\nadapter = \"native\"\n[plugins.app-c]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             app_a.path().display(),
             app_c.path().display()
         ),
@@ -1125,7 +1132,7 @@ fn outdated_dry_run_and_flag_toggles_work_without_side_effects() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.demo]\nsource = \"git:{}\"\nversion = \"^1.0\"\n",
+            "schema = 1\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nversion = \"^1.0\"\n",
             upstream.path().display()
         ),
     )
@@ -1235,6 +1242,7 @@ fn lockfile_round_trip_and_build_gating() {
         source: "github:alice/fast-tool".parse().unwrap(),
         subdir: String::new(),
         adapter: AdapterKind::Native,
+        recipe_hash: None,
         resolved_version: "1.0.0".to_string(),
         rev: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         tree_hash: "sha256:1234".to_string(),

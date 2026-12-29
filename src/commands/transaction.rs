@@ -12,7 +12,7 @@ use crate::fs_util::ProcessLock;
 use crate::git::GitRunner;
 use crate::manifest_gen::{render_generation, ManifestRuntimeMeta};
 use crate::model::config::{
-    AdapterPreference, PluginFragment, TargetOs, UserConfig, UserPluginSpec,
+    PluginFragment, TargetOs, UserConfig, UserPluginSpec,
 };
 use crate::model::history::HistoryOperation;
 use crate::model::ir::ResolvedPlugin;
@@ -508,6 +508,9 @@ pub fn cmd_rollback(paths: &RuntimePaths, no_reload: bool) -> Result<RollbackRep
                 let resolved =
                     registry.resolve(id, spec, &root, &paths.plugin_data_dir(id), &config_dir)?;
                 let locked_entry = lock.as_ref().and_then(|l| l.find(id));
+                if let Some(entry) = locked_entry {
+                    entry.check_loading(&resolved)?;
+                }
                 let head = GitRunner::rev_parse_head(&paths.store_dir().join(id.as_str())).ok();
                 let readiness =
                     evaluate_build_readiness(&resolved, locked_entry, head.as_deref(), false)?;
@@ -598,6 +601,17 @@ pub(super) fn merge_transitive_deps(
     resolved_versions: &BTreeMap<PluginId, String>,
 ) -> Result<(), RexipeError> {
     for (dep_id, dep_spec) in deps {
+        if let Some(existing) = effective_specs.get(dep_id).or_else(|| {
+            next_discovered.iter().find(|(id, _)| id == dep_id).map(|(_, spec)| spec)
+        }) {
+            if existing.adapter != dep_spec.adapter || existing.recipe != dep_spec.recipe
+                || existing.main != dep_spec.main || existing.entry != dep_spec.entry
+                || existing.init != dep_spec.init {
+                return Err(RexipeError::Config(format!(
+                    "dependency conflict for '{dep_id}': incompatible loading declarations (required by '{requester_id}')"
+                )));
+            }
+        }
         if let Some(existing_spec) = effective_specs.get_mut(dep_id) {
             if existing_spec.source != dep_spec.source {
                 return Err(RexipeError::Config(format!(
@@ -654,13 +668,22 @@ pub(super) fn merge_transitive_deps(
     Ok(())
 }
 
-pub(super) fn check_locked_release_assets(
+pub(super) fn reconcile_plugin_lock(
     id: &PluginId,
     locked: bool,
     entry: &mut LockedPlugin,
-    resolved_hashes: &BTreeMap<String, String>,
+    resolved: &ResolvedPlugin,
     lock_dirty: &mut bool,
 ) -> Result<(), RexipeError> {
+    if let Err(drift) = entry.check_loading(resolved) {
+        if locked {
+            return Err(drift);
+        }
+        entry.adapter = resolved.adapter;
+        entry.recipe_hash.clone_from(&resolved.recipe_hash);
+        *lock_dirty = true;
+    }
+    let resolved_hashes = &resolved.release_asset_hashes;
     if resolved_hashes.is_empty() {
         if locked && !entry.release_assets.is_empty() {
             return Err(RexipeError::Drift(format!(
@@ -694,12 +717,15 @@ fn transitive_dep_to_user_spec(
         source: dep_spec.source.clone(),
         version: dep_spec.version.clone(),
         branch: None,
-        adapter: AdapterPreference::Auto,
+        adapter: dep_spec.adapter,
+        recipe: dep_spec.recipe.clone(),
+        entry: dep_spec.entry.clone(),
+        init: dep_spec.init,
         enabled: true,
         pin: false,
         dev: None,
         os: None,
-        main: None,
+        main: dep_spec.main.clone(),
         config: None,
         build: None,
         build_outputs: None,

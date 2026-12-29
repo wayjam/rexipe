@@ -344,8 +344,8 @@ fn parse_manifest_at_rev(
         .map(|s| s.trim_matches('/'))
         .filter(|s| !s.is_empty());
     let manifest_rel = match clean_sub {
-        Some(sub) => format!("{sub}/rex-plugin.toml"),
-        None => "rex-plugin.toml".to_string(),
+        Some(sub) => format!("{sub}/rexipe.toml"),
+        None => "rexipe.toml".to_string(),
     };
     let Some(raw) = GitRunner::show_file_optional(repo, rev, &manifest_rel)? else {
         return Ok(None);
@@ -747,8 +747,17 @@ fn build_and_validate_restore(
         )));
     }
 
-    let target_manifest =
-        parse_manifest_at_rev(&repo, &target_lock.rev, spec.source.subdir(), plugin_id)?;
+    let (target_manifest, recipe_hash) = if let Some(reference) = &spec.recipe {
+        let (manifest, hash) = crate::recipe::load(reference, &paths.config_dir()).map_err(RexipeError::Config)?;
+        (Some(manifest), Some(hash))
+    } else if spec.adapter == Some(crate::model::ir::AdapterKind::Native) {
+        (parse_manifest_at_rev(&repo, &target_lock.rev, spec.source.subdir(), plugin_id)?, None)
+    } else {
+        (None, None)
+    };
+    if recipe_hash != target_lock.recipe_hash || spec.adapter.is_some_and(|a| a != target_lock.adapter) {
+        return Err(RexipeError::Drift(format!("cannot restore '{plugin_id}': adapter or recipe changed")));
+    }
 
     // Validate rex_api at target commit if present.
     if let Some(manifest) = &target_manifest {

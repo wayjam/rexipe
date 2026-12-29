@@ -4,14 +4,16 @@ use clap::{Parser, Subcommand};
 use output::Output;
 use rexipe::build_state::BuildStatus;
 use rexipe::commands::{
-    apply_restore, apply_update, apply_version, cmd_add_with_options, cmd_build_plan,
+    apply_restore, apply_update, apply_version, cmd_add_apply, cmd_add_plan, cmd_build_plan,
     cmd_build_with_sink, cmd_clean, cmd_doctor, cmd_history, cmd_init, cmd_list,
     cmd_outdated_with_sink, cmd_remove_many, cmd_rollback, cmd_service_disable,
     cmd_service_enable, cmd_service_run, cmd_service_status, cmd_set_plugin_flag, cmd_sync,
     cmd_sync_with_sink, cmd_update_with_sink, diff_update, load_user_config, preview_restore,
-    preview_update, preview_version, BuildOptions, InitLuaStatus, PluginBoolField, RestorePlan,
-    RuntimePaths, VersionPlan,
+    preview_update, preview_version, AddOptions, BuildOptions, InitLuaStatus, PluginBoolField,
+    RestorePlan, RuntimePaths, VersionPlan,
 };
+use rexipe::discovery::AddOverrides;
+use rexipe::model::ir::{AdapterKind, InitProtocol};
 use rexipe::error::RexipeError;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -97,6 +99,22 @@ enum Commands {
         branch: Option<String>,
         #[arg(long)]
         build: Option<String>,
+        #[arg(long, conflicts_with = "recipe", value_parser = parse_adapter_kind)]
+        adapter: Option<AdapterKind>,
+        #[arg(long, conflicts_with = "adapter")]
+        recipe: Option<String>,
+        #[arg(long)]
+        main: Option<String>,
+        #[arg(long)]
+        entry: Option<String>,
+        #[arg(long, value_parser = parse_init_protocol)]
+        init: Option<InitProtocol>,
+        #[arg(long, conflicts_with_all = ["yes", "expect_plan"])]
+        plan: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, requires = "yes", value_name = "HASH")]
+        expect_plan: Option<String>,
         #[arg(long)]
         no_reload: bool,
     },
@@ -214,6 +232,32 @@ fn short_rev(rev: &str) -> &str {
         &rev[..8]
     } else {
         rev
+    }
+}
+
+fn parse_adapter_kind(s: &str) -> Result<AdapterKind, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "native" => Ok(AdapterKind::Native),
+        "module" => Ok(AdapterKind::Module),
+        "package" => Ok(AdapterKind::Package),
+        "file" => Ok(AdapterKind::File),
+        "script" => Ok(AdapterKind::Script),
+        other => Err(format!(
+            "unknown adapter '{other}', expected native, module, package, file, or script"
+        )),
+    }
+}
+
+fn parse_init_protocol(s: &str) -> Result<InitProtocol, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "setup-options" => Ok(InitProtocol::SetupOptions),
+        "setup-options-context" => Ok(InitProtocol::SetupOptionsContext),
+        "setup-context-options" => Ok(InitProtocol::SetupContextOptions),
+        "factory" => Ok(InitProtocol::Factory),
+        "execute-only" => Ok(InitProtocol::ExecuteOnly),
+        other => Err(format!(
+            "unknown init protocol '{other}', expected setup-options, setup-options-context, setup-context-options, factory, or execute-only"
+        )),
     }
 }
 
@@ -398,17 +442,65 @@ fn run(cli: Cli, output: &mut Output) -> Result<ExitCode, RexipeError> {
             version,
             branch,
             build,
+            adapter,
+            recipe,
+            main,
+            entry,
+            init,
+            plan,
+            yes,
+            expect_plan,
             no_reload,
         } => {
-            let report = cmd_add_with_options(
-                &paths,
-                &source,
-                id.as_deref(),
-                version.as_deref(),
-                branch.as_deref(),
-                build.as_deref(),
+            let options = AddOptions {
+                id_override: id.as_deref(),
+                version_raw: version.as_deref(),
+                branch_raw: branch.as_deref(),
+                build_raw: build.as_deref(),
+                overrides: AddOverrides {
+                    adapter,
+                    recipe,
+                    main,
+                    entry,
+                    init,
+                },
+                approve: yes,
+                expect_plan: expect_plan.as_deref(),
                 no_reload,
-            )?;
+            };
+            if plan {
+                let add_plan = cmd_add_plan(&paths, &source, &options)?;
+                if output.human(&add_plan) {
+                    println!("id:      {}", add_plan.id);
+                    println!("source:  {}", add_plan.source);
+                    if let Some(rev) = &add_plan.revision {
+                        println!("rev:     {}", short_rev(rev));
+                    }
+                    if let Some(a) = add_plan.adapter {
+                        println!("adapter: {a}");
+                    }
+                    if let Some(r) = &add_plan.recipe {
+                        println!("recipe:  {r}");
+                    }
+                    if let Some(m) = &add_plan.main {
+                        println!("main:    {m}");
+                    }
+                    if let Some(e) = &add_plan.entry {
+                        println!("entry:   {e}");
+                    }
+                    if let Some(i) = add_plan.init {
+                        println!("init:    {i}");
+                    }
+                    println!("plan:    {}", add_plan.plan_hash);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if cli.json_events && yes && expect_plan.is_none() {
+                return Err(RexipeError::Config(
+                    "--json-events add --yes requires --expect-plan from add --plan".into(),
+                ));
+            }
+            let report = cmd_add_apply(&paths, &source, &options)?;
             if output.human(&report) {
                 println!("added plugin; synced {} plugin(s)", report.synced.len());
             }

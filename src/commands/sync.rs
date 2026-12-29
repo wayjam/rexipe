@@ -3,7 +3,7 @@ use super::paths::{
     run_git_tasks_parallel, skipped_plugin_ids, RuntimePaths, MAX_PARALLEL_GIT_WORKERS,
 };
 use super::transaction::{
-    check_locked_release_assets, commit_generation_and_reload, merge_transitive_deps,
+    reconcile_plugin_lock, commit_generation_and_reload, merge_transitive_deps,
     GenerationBackup,
 };
 use crate::adapter::AdapterRegistry;
@@ -432,11 +432,11 @@ fn sync_dry_run(
                         }
                         let mut cloned_entry = entry.clone();
                         let mut dummy_dirty = false;
-                        check_locked_release_assets(
+                        reconcile_plugin_lock(
                             &id,
                             locked,
                             &mut cloned_entry,
-                            &resolved.release_asset_hashes,
+                            &resolved,
                             &mut dummy_dirty,
                         )?;
                         let readiness = evaluate_build_readiness(
@@ -776,6 +776,7 @@ fn sync_inner_with_sink(
                                 source: spec.source.clone(),
                                 subdir: spec.source.subdir().unwrap_or("").to_string(),
                                 adapter: resolved.adapter,
+recipe_hash: resolved.recipe_hash.clone(),
                                 resolved_version: resolved_version_label.clone(),
                                 rev: rev.clone(),
                                 tree_hash: tree_hash.clone(),
@@ -799,11 +800,11 @@ fn sync_inner_with_sink(
                             lock_dirty = true;
                         } else {
                             let mut entry_dirty = false;
-                            check_locked_release_assets(
+                            reconcile_plugin_lock(
                                 &id,
                                 locked,
                                 &mut entry,
-                                &resolved.release_asset_hashes,
+                                &resolved,
                                 &mut entry_dirty,
                             )?;
                             if !locked && entry.build_cmd_hash != build_hash {
@@ -837,6 +838,7 @@ fn sync_inner_with_sink(
                             source: spec.source.clone(),
                             subdir: spec.source.subdir().unwrap_or("").to_string(),
                             adapter: resolved.adapter,
+recipe_hash: resolved.recipe_hash.clone(),
                             resolved_version: resolved_version_label.clone(),
                             rev: rev.clone(),
                             tree_hash: tree_hash.clone(),

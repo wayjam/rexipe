@@ -1,5 +1,7 @@
 use rexipe::commands::{cmd_remove, cmd_sync, load_user_config, RuntimePaths};
-use rexipe::config_edit::{add_plugin_to_toml, remove_plugin_from_toml};
+use rexipe::config_edit::{add_plugin_declaration, remove_plugin_from_toml, PluginDeclaration};
+use rexipe::model::ir::AdapterKind;
+use rexipe::model::source::VersionTarget;
 use rexipe::error::RexipeError;
 use rexipe::model::config::UserConfig;
 use rexipe::model::source::{PluginId, PluginSource, SourceError, VersionSpec};
@@ -53,7 +55,21 @@ fn toml_edit_preserves_comments_on_add_and_remove() {
     let src: PluginSource = "github:alice/demo".parse().unwrap();
     let ver = VersionSpec::parse("^1.0").unwrap();
 
-    let added = add_plugin_to_toml(initial, &id, &src, Some(&ver), Some("npm ci")).unwrap();
+    let added = add_plugin_declaration(
+        initial,
+        &id,
+        &src,
+        &VersionTarget::Version(ver),
+        Some("npm ci"),
+        &PluginDeclaration {
+            adapter: Some(AdapterKind::File),
+            recipe: None,
+            main: None,
+            entry: Some("init.lua".into()),
+            init: None,
+        },
+    )
+    .unwrap();
     assert!(added.contains("# Top comment"));
     assert!(added.contains("# Plugins section"));
     let parsed = UserConfig::parse_toml(&added).unwrap();
@@ -75,12 +91,12 @@ fn include_fragments_merge_deterministically_and_reject_duplicates() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("10-alpha.toml"),
-        "[plugins.alpha]\nsource = \"github:alice/alpha\"\n",
+        "[plugins.alpha]\nsource = \"github:alice/alpha\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
     )
     .unwrap();
     fs::write(
         dir.join("20-beta.toml"),
-        "[plugins.beta]\nsource = \"github:alice/beta\"\n",
+        "[plugins.beta]\nsource = \"github:alice/beta\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
     )
     .unwrap();
 
@@ -93,7 +109,7 @@ fn include_fragments_merge_deterministically_and_reject_duplicates() {
     // Duplicate ID across fragment and main config must fail.
     fs::write(
         &cfg_path,
-        "schema = 1\ninclude = [\"plugins.d/*.toml\"]\n[plugins.alpha]\nsource = \"github:bob/alpha\"\n",
+        "schema = 1\ninclude = [\"plugins.d/*.toml\"]\n[plugins.alpha]\nsource = \"github:bob/alpha\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
     )
     .unwrap();
     assert!(matches!(
@@ -115,7 +131,7 @@ fn remove_edits_included_fragment_file_and_rejects_readonly() {
     fs::write(
         &frag_path,
         format!(
-            "# keep comment\nschema = 1\n\n[plugins.beta]\nsource = \"path:{}\"\n",
+            "# keep comment\nschema = 1\n\n[plugins.beta]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             beta_dir.display()
         ),
     )
@@ -140,7 +156,7 @@ fn remove_edits_included_fragment_file_and_rejects_readonly() {
         fs::write(
             &store_frag,
             format!(
-                "[plugins.gamma]\nsource = \"path:{}\"\n",
+                "[plugins.gamma]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
                 beta_dir.display()
             ),
         )

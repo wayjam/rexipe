@@ -64,7 +64,9 @@ fn resolve_plugin_for_service(
     let is_local = is_dev || spec.source.is_local();
     if !is_local {
         let lock = load_lockfile(&paths.lockfile_path)?.unwrap_or_default();
-        let readiness = evaluate_build_readiness(&resolved, lock.find(&id), None, false)?;
+        let entry = lock.find(&id).ok_or_else(|| RexipeError::Drift(format!("plugin '{id}' has no lock entry; run 'rexipe sync'")))?;
+        entry.check_loading(&resolved)?;
+        let readiness = evaluate_build_readiness(&resolved, Some(entry), None, false)?;
         if readiness.needs_build() {
             return Err(RexipeError::Drift(format!(
                 "plugin '{id}' requires build before enabling service: run 'rexipe build {id} --yes'"
@@ -81,7 +83,7 @@ pub fn cmd_service_enable(
     let (id, resolved) = resolve_plugin_for_service(paths, id_raw)?;
     let svc = resolved.service.ok_or_else(|| {
         RexipeError::Config(format!(
-            "plugin '{id}' does not declare [service] or [events] in rex-plugin.toml"
+            "plugin '{id}' does not declare [service] or [events] in rexipe.toml or its recipe"
         ))
     })?;
     let rex_bin = find_rex_binary();
@@ -160,7 +162,7 @@ pub fn cmd_service_run(paths: &RuntimePaths, id_raw: &str) -> Result<i32, Rexipe
     let (id, resolved) = resolve_plugin_for_service(paths, id_raw)?;
     let svc = resolved.service.ok_or_else(|| {
         RexipeError::Config(format!(
-            "plugin '{id}' does not declare [service] or [events] in rex-plugin.toml"
+            "plugin '{id}' does not declare [service] or [events] in rexipe.toml or its recipe"
         ))
     })?;
     let rex_bin = find_rex_binary();

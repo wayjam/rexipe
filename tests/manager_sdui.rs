@@ -197,7 +197,7 @@ fn marked_update_requires_reading_the_full_preview_before_apply() {
         "entries": [{
             "id":"alpha", "source":"github:example/alpha", "target":"branch:main",
             "old_head":"a".repeat(40), "new_head":"b".repeat(40), "resolved_version":"main",
-            "old_lock":{"id":"alpha", "source":"github:example/alpha", "adapter":"raw", "rev":"a".repeat(40), "tree_hash":"tree"},
+            "old_lock":{"id":"alpha", "source":"github:example/alpha", "adapter":"file", "rev":"a".repeat(40), "tree_hash":"tree"},
             "non_fast_forward":true, "commits":["abc change"], "stat":"2 files changed"
         }]
     })).unwrap();
@@ -779,7 +779,31 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
 
     state.handle_key("a", None);
     state.handle_key("", Some("github:example/added"));
-    state.handle_key("enter", None);
+    let plan_eff = state.handle_key("enter", None);
+    let Effect::StartQuery(plan_id, JobRequest::PreviewAdd { .. }) = plan_eff[0] else {
+        panic!("expected add plan")
+    };
+    state.on_job_event(JobEvent::Finished {
+        job_id: plan_id,
+        result: Ok(JobOutcome::AddPreview(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "added",
+                "source": "github:example/added",
+                "revision": "abc123",
+                "adapter": "native",
+                "recipe": null,
+                "main": null,
+                "entry": null,
+                "init": null,
+                "selection": "discovered",
+                "requires_confirmation": false,
+                "alternatives": [],
+                "warnings": [],
+                "plan_hash": "sha256:addplan"
+            }))
+            .unwrap(),
+        ))),
+    });
     let add_eff = state.handle_key("y", None);
     let Effect::StartWrite(add_id, JobRequest::Add { .. }) = add_eff[0] else {
         panic!("expected Add write")
@@ -1028,7 +1052,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
         "entries": [{
             "id":"existing", "source":"github:example/existing", "target":"branch:main",
             "old_head":"1111111111111111", "new_head":"2222222222222222", "resolved_version":"v2.0.0",
-            "old_lock":{"id":"existing", "source":"github:example/existing", "adapter":"raw", "rev":"1111111111111111", "tree_hash":"tree"},
+            "old_lock":{"id":"existing", "source":"github:example/existing", "adapter":"file", "rev":"1111111111111111", "tree_hash":"tree"},
             "non_fast_forward":false, "commits":["feat: change"], "stat":"1 file changed"
         }]
     })).unwrap();
@@ -1287,7 +1311,8 @@ fn history_view_details_and_targeted_restore_confirm_flow() {
         id: PluginId::new("alpha").unwrap(),
         source: PluginSource::from_str("github:example/alpha").unwrap(),
         subdir: String::new(),
-        adapter: AdapterKind::Raw,
+        adapter: AdapterKind::File,
+        recipe_hash: None,
         resolved_version: "1.0.0".into(),
         rev: "1111111111111111111111111111111111111111".into(),
         tree_hash: "sha256:aaa".into(),

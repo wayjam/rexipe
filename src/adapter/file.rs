@@ -1,21 +1,21 @@
 use crate::adapter::{
-    effective_build_outputs, effective_build_steps, merge_deps, module_prefix_from_entry,
-    plugin_context_name, resolve_config_file, AdapterError, PluginAdapter,
+    effective_build_outputs, effective_build_steps, merge_deps, plugin_context_name,
+    resolve_config_file, AdapterError, PluginAdapter,
 };
 use crate::model::config::UserPluginSpec;
 use crate::model::ir::{AdapterKind, ResolvedPlugin};
 use crate::model::source::PluginId;
-use std::path::Path;
+use std::path::{Component, Path};
 
-pub struct RawLuaAdapter;
+pub struct FileAdapter;
 
-impl PluginAdapter for RawLuaAdapter {
+impl PluginAdapter for FileAdapter {
     fn kind(&self) -> AdapterKind {
-        AdapterKind::Raw
+        AdapterKind::File
     }
 
-    fn detect(&self, root: &Path) -> bool {
-        root.join("init.lua").is_file()
+    fn detect(&self, _root: &Path) -> bool {
+        false
     }
 
     fn resolve(
@@ -26,36 +26,45 @@ impl PluginAdapter for RawLuaAdapter {
         data_dir: &Path,
         config_dir: &Path,
     ) -> Result<ResolvedPlugin, AdapterError> {
-        let entry = if let Some(main) = &spec.main {
-            let rel = main.replace('.', "/");
-            if root.join(format!("{rel}.lua")).is_file()
-                || root.join(&rel).join("init.lua").is_file()
-            {
-                main.clone()
-            } else {
-                return Err(AdapterError::ResolutionFailed {
-                    id: id.clone(),
-                    adapter: AdapterKind::Raw,
-                    root: root.to_path_buf(),
-                    reason: format!("configured main module '{main}' not found"),
-                });
-            }
-        } else if root.join("init.lua").is_file() {
-            "init".to_string()
-        } else {
+        let entry = spec
+            .entry
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AdapterError::ResolutionFailed {
+                id: id.clone(),
+                adapter: AdapterKind::File,
+                root: root.to_path_buf(),
+                reason: "adapter = \"file\" requires entry".to_string(),
+            })?;
+        let path = Path::new(entry);
+        if path.is_absolute()
+            || entry.contains('\\')
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            || !entry.ends_with(".lua")
+        {
             return Err(AdapterError::ResolutionFailed {
                 id: id.clone(),
-                adapter: AdapterKind::Raw,
+                adapter: AdapterKind::File,
                 root: root.to_path_buf(),
-                reason: "root init.lua not found and no main module configured".to_string(),
+                reason: format!("entry must be a relative .lua path without '..': '{entry}'"),
             });
-        };
+        }
+        if !root.join(entry).is_file() {
+            return Err(AdapterError::ResolutionFailed {
+                id: id.clone(),
+                adapter: AdapterKind::File,
+                root: root.to_path_buf(),
+                reason: format!("entry '{entry}' not found"),
+            });
+        }
 
-        let prefix = module_prefix_from_entry(&entry);
         let build_steps = effective_build_steps(spec, None);
         let build_outputs = effective_build_outputs(
             id,
-            AdapterKind::Raw,
+            AdapterKind::File,
             spec,
             root,
             data_dir,
@@ -66,10 +75,12 @@ impl PluginAdapter for RawLuaAdapter {
         Ok(ResolvedPlugin {
             id: id.clone(),
             name: plugin_context_name(id, spec),
-            adapter: AdapterKind::Raw,
+            adapter: AdapterKind::File,
+            init: spec.init,
+            recipe_hash: None,
             lua_paths: vec![root.to_path_buf()],
-            entry: Some(entry),
-            module_prefixes: vec![prefix],
+            entry: Some(entry.to_string()),
+            module_prefixes: Vec::new(),
             opts: spec.opts.clone(),
             config_file: resolve_config_file(spec, config_dir),
             checkout_dir: root.to_path_buf(),

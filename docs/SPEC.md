@@ -22,12 +22,15 @@ history_limit = 200
 [plugins.<id>]
 source = "github:<owner>/<repo>[@<subdir>]"
 version = "^1.0.0"
-adapter = "auto"
+adapter = "native" # or module, package, file, script. Mutually exclusive with recipe.
+recipe = "builtin:owner/repo" # or path:relative-file. Mutually exclusive with adapter.
 enabled = true
 pin = false
 dev = false # or true (uses dev_dir/<id>) or "/abs/or/tilde/path"
 os = ["macos", "linux"]
 main = "optional_module"
+entry = "optional.lua"
+init = "setup-options" # setup-options, setup-options-context, setup-context-options, factory, execute-only
 config = "hooks/optional.lua"
 build = "optional shell override"
 build_outputs = ["$BIN_DIR/tool", "dist/index.js", "node_modules/"] # optional artifact override
@@ -42,6 +45,8 @@ Validation rules:
 - A Git source can declare `version` for a Git ref or SemVer expression, or `branch` for an exact remote branch name. The fields are mutually exclusive. `branch` resolves only `refs/remotes/origin/<name>`. Omit both fields to follow the default branch.
 - `build` accepts a shell command or a nonempty array of shell commands. An array cannot contain blank commands. The declaration overrides the plugin's build commands. Use `build = ""` to disable them.
 - `path:` sources never enter `plugins.lock` and never execute `build`.
+- Each plugin names exactly one of `adapter` or `recipe`. `module` requires `main`. `file` requires `entry`. `sync` does not infer these fields from the checkout.
+- `recipe` is `builtin:owner/repo` or `path:` plus a file relative to the config directory. The path must stay inside that directory.
 
 ## 2. Lockfile (`plugins.lock`)
 
@@ -52,7 +57,7 @@ schema = 1
 id = "smart-splits"
 source = "github:rawnly/smart-splits-backend-rex"
 subdir = ""
-adapter = "amber"
+adapter = "module"
 target = "version:^0.2"
 resolved_version = "0.2.4"
 rev = "a1b2c3d4e5f6789012345678901234567890abcd"
@@ -69,12 +74,13 @@ Invariants:
 - `tree_hash` hashes sorted Git-tracked relative paths and file contents (via `git ls-files -z`), so untracked or gitignored build artifacts such as `node_modules/` created by `build = "npm ci"` do not trigger drift under `--locked`.
 - `build_cmd_hash` hashes the ordered, trimmed commands with SHA-256 and a NUL separator between steps. A single command keeps its previous hash.
 - `built_rev` is retained as a legacy advisory field for older lockfile readers and never grants local build readiness in a fresh data directory.
-- `release_assets` records normalized `sha256:<hex>` digests declared in `rex-plugin.toml`; `--locked` sync and `doctor` flag drift if manifest asset hashes diverge from the lockfile, and `doctor` verifies existing asset files against their declared SHA-256 digest.
+- `release_assets` records normalized `sha256:<hex>` digests declared in `rexipe.toml` or a recipe. `--locked` sync and `doctor` flag drift if manifest asset hashes diverge from the lockfile, and `doctor` verifies existing asset files against their declared SHA-256 digest.
+- `recipe_hash` records the SHA-256 of the recipe text used to resolve the plugin. `--locked` sync, `doctor`, `build`, and service start reject a changed recipe hash. A normal sync updates the hash.
 - Local build readiness is stored per data directory in `<data_dir>/data/<id>/build-receipt.toml` (`schema = 1`, `id`, `rev`, `build_cmd_hash`, `platform`, `outputs_hash`, `verified_outputs`). A plugin with an effective build command is ready only when its local receipt matches the current commit, trimmed command hash, `<os>-<arch>` platform, and declared build outputs hash, and every declared build output exists with matching type inside its owning root.
 - `rexipe build --yes` writes local receipts and `manifest.lua` transactionally without mutating `plugins.lock`, so approved local builds succeed even when `plugins.lock` is read-only or symlinked. Starting a build invalidates any pre-existing local receipt for that plugin so a failed rebuild at the same commit cannot keep stale readiness.
 - Unbuilt plugins stay out of `manifest.plugins` until `rexipe build --yes` succeeds, and appear in `manifest.inactive` with state `"pending_build"`. `rexipe service enable` / `run` also require local build readiness. `rexipe rollback` refuses to restore a previous manifest that marks a built plugin ready when the local receipt does not match the restored commit or declared outputs.
 
-## 3. Native plugin manifest (`rex-plugin.toml`)
+## 3. Native plugin manifest (`rexipe.toml`)
 
 ```toml
 schema = 1
@@ -85,6 +91,7 @@ rex_api = ">=24"
 [lua]
 entry = "src/hello_rex/init.lua"
 paths = ["src"]
+init = "setup-context-options"
 
 [events]
 entry = "events/main.lua"
@@ -133,13 +140,13 @@ source = "github:owner/base-plugin"
 version = "^1.0"
 ```
 
-Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.teardown(ctx)`. The `ctx` table provides `id`, `name`, `adapter`, `dir`, `module_dir`, `plugin_dir`, `commit`, `data_dir`, `bin_dir`, `rex`, and `rexipe`. User `config` hooks run via `loadfile` with `(ctx, opts, mod)`. If the file returns a function, the loader calls that function with `(ctx, opts, mod)`.
+If `[lua].init` is omitted, the loader calls `M.setup(ctx, opts)` when `setup` exists and otherwise leaves the module as returned. An explicit `init` requires the named protocol. The `ctx` table provides `id`, `name`, `adapter`, `dir`, `module_dir`, `plugin_dir`, `commit`, `data_dir`, `bin_dir`, `rex`, and `rexipe`. User `config` hooks run via `loadfile` with `(ctx, opts, mod)`. If the file returns a function, the loader calls that function with `(ctx, opts, mod)`.
 
 - `rex_api` constraints (for example `>=24` or `>=24, <60`) are checked against `api: revision N` from `rex version` during `sync`, `update`, and `doctor`.
 - `[[blocks]]` with `command` declares a binary plugin via `rex.plugin{ name, command, env, enabled }`. Paths may be relative or use `$BIN_DIR/` or `$DATA_DIR/`.
 - `[[blocks]]` with `script` declares a Lua module via `rex.plugin{ name, module }`. Use a `.lua` filename without extra dots. Hyphens are valid. Avoid `;` and `?` in the path because Lua interprets them in `package.path`. The module runs in a separate Rex plugin process and calls `rex.block_type{ name = "com.example.my-panel", title = "Panel", draw = function(self, frame) frame:print(1, 1, "Panel") end }`. Keep the declared `flavor` in sync with that name. The loader skips Lua blocks with a warning if the Rex CLI detected during generation reports an API below 69 or is absent. Block plugin names and declared flavors must be unique across the generation. Rexipe reserves plugin name `com.rexipe` and flavor `com.rexipe.manager`.
 - `[release.assets."<os>-<arch>"]` downloads `https://` or `file://` binaries, verifies SHA-256 before moving into place, and marks them executable.
-- `[dependencies.<id>]` resolves transitive Git dependencies across sync, update, and build waves, rejects conflicting source URLs or incompatible version constraints, locks them, and orders them before dependents in `manifest.lua`.
+- `[dependencies.<id>]` resolves transitive Git dependencies across sync, update, and build waves, rejects conflicting source URLs, loading declarations, or incompatible version constraints, locks them, and orders them before dependents in `manifest.lua`. Each dependency names exactly one of `adapter` or `recipe`.
 - `[optional]` lists optional plugin IDs in `plugins = [...]`. When an optional plugin is enabled and present in the resolved graph, `rexipe` orders it before its consumer and rejects cycles formed through present optional dependencies. Missing, disabled, or OS-skipped optional plugins do not fail sync or block consumer loading.
 - `[build].cmd` accepts a string or a sequence. Each command runs in its own `sh -c` process in the plugin checkout. Every process gets `REXIPE_PLUGIN_ID`, `REXIPE_PLUGIN_DIR`, `REXIPE_DATA_DIR`, and `REXIPE_BIN_DIR`. A failed step stops the sequence and prevents a success receipt. Optional `outputs` entries reject absolute paths, `..` segments, `\`, and unknown `$VAR` prefixes. Readiness checks type and canonical root containment. Setting `build_outputs` in `plugins.toml` replaces manifest `outputs`. Use `build_outputs = []` to clear them.
 - `[service]` (and legacy `[events]`) are opt-in and never start automatically; use `rexipe service enable/disable/status/run <id>`.
@@ -151,7 +158,7 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 `manifest.lua` includes:
 - `runtime`: `rexipe_bin`, `config_path`, `lockfile_path`, `data_dir`, `config_readonly`, `ui_actions`, and `strict`.
 - `inactive`: map from plugin ID to `"disabled"` (for `enabled = false` or OS-skipped plugins) or `"pending_build"` (for plugins awaiting `rexipe build`).
-- `plugins`: topologically sorted array of ready plugin records. Each record carries `id`, `name`, optional `version` (from native `rex-plugin.toml` `version` only), optional `commit` (locked Git commit SHA, `nil` for local and `dev` plugins), `dependencies`, `optional`, `adapter`, `lua_paths`, `entry`, `module_prefixes`, `opts`, `config_file`, `blocks`, `checkout_dir`, `plugin_dir`, `module_dir`, `data_dir`, and `bin_dir`.
+- `plugins`: topologically sorted array of ready plugin records. Each record carries `id`, `name`, optional `version` (from native `rexipe.toml` or recipe `version` only), optional `commit` (locked Git commit SHA, `nil` for local and `dev` plugins), `dependencies`, `optional`, `adapter`, `lua_paths`, `entry`, `module_prefixes`, `opts`, `config_file`, `blocks`, `checkout_dir`, `plugin_dir`, `module_dir`, `data_dir`, and `bin_dir`.
 
 `loader.lua` and `ui.lua` guarantee:
 - Pure Lua 5.1 compatibility.
@@ -159,10 +166,10 @@ Native Lua modules return a table `M` with `M.setup(ctx, opts)` and optional `M.
 - During initialization and teardown, `rex.unbind` can remove only bindings the plugin registered. After teardown or failed initialization, the loader removes the plugin's remaining bindings when `rex.unbind` is available. The loader restores the native functions after each call, including on error. Later callbacks run outside this protection.
 - `script_dir()` handles both `@<path>` and Rex Lua VM paths without a leading `@`.
 - Runtime registry state persists in `_G.__rexipe_runtime` across `dofile` reloads so `pm.teardown()` runs on `rex config reload`.
-- Before any plugin loads, registration rejects duplicate plugin IDs and top-level Lua module namespace collisions. Registration compares the first dot-separated component of each plugin entry (stored in `module_prefixes`) against `"rexipe"`, other plugins' prefixes, `package.loaded`, and `package.preload`. `raw` plugins with root `init.lua` load via `loadfile` and do not claim a `package.loaded` namespace.
+- Before any plugin loads, registration rejects duplicate plugin IDs and top-level Lua module namespace collisions. Registration compares the first dot-separated component of each plugin entry (stored in `module_prefixes`) against `"rexipe"`, other plugins' prefixes, `package.loaded`, and `package.preload`. `file` plugins load via `loadfile` and do not claim a `package.loaded` namespace. `package` plugins load as `plugins.<id>`.
 - `pm.teardown()` unloads loaded plugins in reverse load order, invokes `M.teardown(ctx)` inside `pcall`, clears each plugin's `module_prefixes` from `package.loaded`, removes only the `package.path` entries that `loader.lua` added, clears the runtime registry, and removes `package.loaded.rexipe` when it still points to the loader API table.
 - Each plugin `ctx` provides `id`, `name` (`owner/repo` or `owner/repo@subdir` for GitHub sources, otherwise `id`), `adapter`, `dir` (repository checkout root), `module_dir` (plugin root, which equals `<checkout_dir>/<subdir>` for `@subdir` sources), `plugin_dir` (alias of `module_dir`), `commit` (locked Git commit SHA, or `nil` for local and `dev` plugins), `data_dir`, `bin_dir`, `rex`, and `rexipe`.
-- `amber` adapter module tree resolution matches Amber's order inside `module_dir`: `rex/lua/` if that directory exists (never falling back to `lua/`), otherwise `lua/` if that directory exists, otherwise `rex/` for single-file `rex/<main>.lua` plugins.
+- `module` adapter resolution matches Amber's order inside `module_dir`: `rex/lua/` if that directory exists (never falling back to `lua/`), otherwise `lua/` if that directory exists, otherwise `rex/` for single-file `rex/<main>.lua` plugins.
 - Each plugin load (including `require` or `loadfile`, adapter setup, `blocks`, and `config_file`) runs inside `pcall`. If a required dependency in `dependencies` is not `"loaded"`, the dependent plugin transitions to `"blocked"` without running. If a plugin fails during loading, the loader sets its state to `"failed"`, records its error message, and cleans up its loaded modules and added paths.
 - When `runtime.strict` is `false` (default), load failures log via `rex.log("error", ...)` and `pm.load()` returns `false` without aborting `init.lua`. When `runtime.strict` is `true` or `pm.load(path, { strict = true })` is called, failures raise an error so `rex config check` and `rex config reload` report them.
 - When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers Command Palette actions (`rexipe_open`, `rexipe_sync`, `rexipe_doctor`, plus `rexipe_add` and `rexipe_update` when `config_readonly` is false). `rexipe_open` opens `com.rexipe.manager` when the creator is available, otherwise it runs `rexipe manager` in a floating terminal. The native Block and terminal Manager share a Rust state machine. The Block exchanges view snapshots with `rexipe manager --stdio` over a separate versioned NDJSON protocol. Both managers run confirmed writes in separate Unix process groups.
@@ -175,7 +182,7 @@ During `pm.load()`, `loader.lua` registers the Runtime API v1 table as `package.
 
 Plugins can consume other plugins in two ways:
 - Standard Lua `require("<module>")` and `require("<module>.<submodule>")` for plugins that expose Lua modules under `lua_paths`.
-- Runtime API lookup by plugin ID via `require("rexipe")` or `ctx.rexipe`, which works across all adapters including `raw` root `init.lua` plugins and plugins whose ID differs from their Lua module name.
+- Runtime API lookup by plugin ID via `require("rexipe")` or `ctx.rexipe`, which works across all adapters including `file` plugins and plugins whose ID differs from their Lua module name.
 
 Plugin states reported by the registry:
 - `"registered"`: declared in `manifest.plugins` and queued to load.
@@ -198,7 +205,7 @@ Public fields and functions on `rexipe`:
 | `rexipe.get(id)` | `any \| nil` | Returns the loaded plugin's exported Lua module, or `nil` if the plugin is not `"loaded"` or exported no module. |
 | `rexipe.require(id)` | `any` | Returns `get(id)` when non-`nil`. Otherwise raises an error naming `id` and the failure reason, state, `"no Lua export"`, or `"unknown"`. |
 | `rexipe.status(id)` | `string \| nil, string \| nil` | Returns `state, err` for a registered plugin, or `nil` for an unknown `id`. |
-| `rexipe.info(id)` | `table \| nil` | Returns a fresh snapshot table for `id`, or `nil` if unknown. The snapshot contains `id`, `state`, `error`, `version`, `entry`, `adapter`, `dependencies`, `optional`, `plugin_dir`, `data_dir`, and `binding_conflicts`. `dependencies`, `optional`, and `binding_conflicts` are copied arrays. `version` comes only from native `rex-plugin.toml` `version`, and is `nil` otherwise. Inactive records have `nil` for manifest metadata fields and empty arrays. |
+| `rexipe.info(id)` | `table \| nil` | Returns a fresh snapshot table for `id`, or `nil` if unknown. The snapshot contains `id`, `state`, `error`, `version`, `entry`, `adapter`, `dependencies`, `optional`, `plugin_dir`, `data_dir`, and `binding_conflicts`. `dependencies`, `optional`, and `binding_conflicts` are copied arrays. `version` comes only from native `rexipe.toml` or recipe `version`, and is `nil` otherwise. Inactive records have `nil` for manifest metadata fields and empty arrays. |
 | `rexipe.list()` | `table` | Returns an array of `info(id)` snapshots sorted by `id`. |
 
 `binding_conflicts` lists skipped calls in order. Each entry contains the requested `key` including any mode prefix, the normalized `existing_key` without a prefix, and the `mode` or `nil` for a global binding. `action` and `source` describe the existing binding as reported by Rex. Function bindings have no `action`. `owner` is the earlier plugin ID when known, otherwise `nil`.

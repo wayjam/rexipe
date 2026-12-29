@@ -4,7 +4,8 @@ use crate::adapter::{
 };
 use crate::model::config::UserPluginSpec;
 use crate::model::ir::{
-    AdapterKind, BlockRuntime, ResolvedBlock, ResolvedPlugin, ResolvedReleaseAsset, ResolvedService,
+    AdapterKind, BlockRuntime, ResolvedBlock, ResolvedPlugin, ResolvedReleaseAsset,
+    ResolvedService,
 };
 use crate::model::plugin_manifest::{BlockKind, NativePluginManifest, ServiceKind};
 use crate::model::source::PluginId;
@@ -15,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub struct NativeAdapter;
 
-const MANIFEST_FILE: &str = "rex-plugin.toml";
+const MANIFEST_FILE: &str = "rexipe.toml";
 
 fn resolve_plugin_path(
     root: &Path,
@@ -89,18 +90,31 @@ impl PluginAdapter for NativeAdapter {
         data_dir: &Path,
         config_dir: &Path,
     ) -> Result<ResolvedPlugin, AdapterError> {
-        let manifest_path = root.join(MANIFEST_FILE);
-        let raw = fs::read_to_string(&manifest_path).map_err(|source| AdapterError::Io {
-            id: id.clone(),
-            path: manifest_path.clone(),
-            source,
-        })?;
-        let manifest = NativePluginManifest::parse_toml(&raw).map_err(|source| {
-            AdapterError::ManifestInvalid {
+        let (manifest, recipe_hash) = if let Some(reference) = spec.recipe.as_deref() {
+            let (manifest, hash) = crate::recipe::load(reference, config_dir).map_err(|reason| {
+                AdapterError::ResolutionFailed {
+                    id: id.clone(),
+                    adapter: AdapterKind::Native,
+                    root: root.to_path_buf(),
+                    reason,
+                }
+            })?;
+            (manifest, Some(hash))
+        } else {
+            let manifest_path = root.join(MANIFEST_FILE);
+            let raw = fs::read_to_string(&manifest_path).map_err(|source| AdapterError::Io {
                 id: id.clone(),
+                path: manifest_path.clone(),
                 source,
-            }
-        })?;
+            })?;
+            let manifest = NativePluginManifest::parse_toml(&raw).map_err(|source| {
+                AdapterError::ManifestInvalid {
+                    id: id.clone(),
+                    source,
+                }
+            })?;
+            (manifest, None)
+        };
 
         let lua_paths: Vec<PathBuf> = if manifest.lua.paths.is_empty() {
             let default_src = root.join("src");
@@ -120,6 +134,7 @@ impl PluginAdapter for NativeAdapter {
                 .as_deref()
                 .map(|e| entry_to_module_name(e, &manifest.lua.paths))
         });
+        let init = spec.init.or(manifest.lua.init);
 
         let module_prefixes = entry
             .as_deref()
@@ -432,6 +447,8 @@ impl PluginAdapter for NativeAdapter {
             id: id.clone(),
             name: plugin_context_name(id, spec),
             adapter: AdapterKind::Native,
+            init,
+            recipe_hash,
             lua_paths,
             entry,
             module_prefixes,

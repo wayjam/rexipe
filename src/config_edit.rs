@@ -1,31 +1,38 @@
 use crate::error::RexipeError;
+use crate::model::ir::{validate_plugin_loading, AdapterKind, InitProtocol};
 use crate::model::source::{
-    validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
+    validate_branch_name, PluginId, PluginSource, VersionTarget,
 };
 use std::path::{Path, PathBuf};
 use toml_edit::{value, DocumentMut, Item, Table};
 
-pub fn add_plugin_to_toml(
-    raw: &str,
-    id: &PluginId,
-    source: &PluginSource,
-    version: Option<&VersionSpec>,
-    build: Option<&str>,
-) -> Result<String, RexipeError> {
-    let target = match version {
-        Some(version) => VersionTarget::Version(version.clone()),
-        None => VersionTarget::Default,
-    };
-    add_plugin_to_toml_with_target(raw, id, source, &target, build)
+/// Loading fields written by add. Exactly one of adapter or recipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginDeclaration {
+    pub adapter: Option<AdapterKind>,
+    pub recipe: Option<String>,
+    pub main: Option<String>,
+    pub entry: Option<String>,
+    pub init: Option<InitProtocol>,
 }
 
-pub fn add_plugin_to_toml_with_target(
+pub fn add_plugin_declaration(
     raw: &str,
     id: &PluginId,
     source: &PluginSource,
     target: &VersionTarget,
     build: Option<&str>,
+    declaration: &PluginDeclaration,
 ) -> Result<String, RexipeError> {
+    validate_plugin_loading(
+        declaration.adapter,
+        declaration.recipe.as_deref(),
+        declaration.main.as_deref(),
+        declaration.entry.as_deref(),
+        declaration.init,
+    )
+    .map_err(RexipeError::Config)?;
+
     let mut doc: DocumentMut = raw
         .parse()
         .map_err(|e| RexipeError::Config(format!("failed to parse plugins.toml: {e}")))?;
@@ -64,6 +71,21 @@ pub fn add_plugin_to_toml_with_target(
     }
     if let Some(cmd) = build.map(str::trim).filter(|c| !c.is_empty()) {
         entry["build"] = value(cmd);
+    }
+    if let Some(adapter) = declaration.adapter {
+        entry["adapter"] = value(adapter.as_str());
+    }
+    if let Some(recipe) = declaration.recipe.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        entry["recipe"] = value(recipe);
+    }
+    if let Some(main) = declaration.main.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        entry["main"] = value(main);
+    }
+    if let Some(file) = declaration.entry.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        entry["entry"] = value(file);
+    }
+    if let Some(init) = declaration.init {
+        entry["init"] = value(init.as_str());
     }
     plugins.insert(id.as_str(), Item::Table(entry));
 

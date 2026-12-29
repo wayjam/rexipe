@@ -1,5 +1,5 @@
 use rexipe::commands::{
-    cmd_add, cmd_build, cmd_build_plan, cmd_build_with_sink, cmd_sync, cmd_update, BuildOptions,
+    cmd_add_declared, cmd_build, cmd_build_plan, cmd_build_with_sink, cmd_sync, cmd_update, BuildOptions,
     RuntimePaths,
 };
 use rexipe::error::RexipeError;
@@ -42,7 +42,7 @@ fn build_plan_computes_deterministic_hash_and_gates_execution() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/plugin_a")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         "schema = 1\nname = \"plugin_a\"\n[lua]\nentry = \"src/plugin_a/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"echo 'built_a' > built.txt\"\n",
     )
     .unwrap();
@@ -62,7 +62,7 @@ fn build_plan_computes_deterministic_hash_and_gates_execution() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.plugin_a]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.plugin_a]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -142,7 +142,7 @@ fn build_requires_approval_for_new_git_rev() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/plugin_b")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         "schema = 1\nname = \"plugin_b\"\n[lua]\nentry = \"src/plugin_b/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"echo built > \\\"$REXIPE_DATA_DIR/built.marker\\\"\"\n",
     )
     .unwrap();
@@ -160,7 +160,7 @@ fn build_requires_approval_for_new_git_rev() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.plugin_b]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.plugin_b]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -196,7 +196,7 @@ fn build_streams_output_lines_concurrently_bounded() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/plugin_c")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         "schema = 1\nname = \"plugin_c\"\n[lua]\nentry = \"src/plugin_c/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"echo 'out1'; echo 'err1' >&2; echo 'out2'\"\n",
     )
     .unwrap();
@@ -213,7 +213,7 @@ fn build_streams_output_lines_concurrently_bounded() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.plugin_c]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.plugin_c]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -266,7 +266,7 @@ fn build_drains_stdout_and_stderr_without_deadlock() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/plugin_d")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         "schema = 1\nname = \"plugin_d\"\n[lua]\nentry = \"src/plugin_d/init.lua\"\npaths = [\"src\"]\n[build]\ncmd = \"i=0; while [ $i -lt 20000 ]; do echo stdout-$i; echo stderr-$i >&2; i=$((i+1)); done\"\n",
     )
     .unwrap();
@@ -283,7 +283,7 @@ fn build_drains_stdout_and_stderr_without_deadlock() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.plugin_d]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.plugin_d]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             upstream.path().display()
         ),
     )
@@ -338,7 +338,7 @@ fn add_sync_update_and_failed_build_report_pending_builds_and_command() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nbuild = \"echo built-a\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = \"echo built-a\"\n",
             upstream_a.path().display()
         ),
     )
@@ -347,12 +347,20 @@ fn add_sync_update_and_failed_build_report_pending_builds_and_command() {
     let synced = cmd_sync(&paths, false, true).unwrap();
     assert_eq!(synced.pending_builds, vec!["alpha"]);
 
-    let added = cmd_add(
+    let added = cmd_add_declared(
         &paths,
         &format!("git:{}", upstream_b.path().display()),
         Some("beta"),
         None,
+        None,
         Some("echo failing-step >&2; exit 7"),
+        &rexipe::config_edit::PluginDeclaration {
+            adapter: Some(rexipe::model::ir::AdapterKind::File),
+            recipe: None,
+            main: None,
+            entry: Some("init.lua".into()),
+            init: None,
+        },
         true,
     )
     .unwrap();
@@ -377,11 +385,11 @@ fn build_command_validation_rejects_empty_and_blank_step_lists() {
     use rexipe::model::plugin_manifest::NativePluginManifest;
 
     for bad_toml in [
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = []\n",
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = [\"\"]\n",
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = [\"echo ok\", \"   \"]\n",
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = [\"echo ok\", \"bad\\u0000cmd\"]\n",
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = \"bad\\u0000cmd\"\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = []\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = [\"\"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = [\"echo ok\", \"   \"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = [\"echo ok\", \"bad\\u0000cmd\"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = \"bad\\u0000cmd\"\n",
     ] {
         assert!(UserConfig::parse_toml(bad_toml).is_err(), "{bad_toml}");
         assert!(PluginFragment::parse_toml(bad_toml).is_err(), "{bad_toml}");
@@ -400,11 +408,11 @@ fn build_command_validation_rejects_empty_and_blank_step_lists() {
     }
 
     assert!(UserConfig::parse_toml(
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = \"\"\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = \"\"\n",
     )
     .is_ok());
     assert!(UserConfig::parse_toml(
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nbuild = [\"cargo build\", \"npm ci\"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = [\"cargo build\", \"npm ci\"]\n",
     )
     .is_ok());
     assert!(NativePluginManifest::parse_toml(
@@ -430,7 +438,7 @@ fn ordered_build_steps_reject_stale_reorder_and_stop_at_middle_failure() {
     )
     .unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         r#"
 schema = 1
 name = "multi"
@@ -467,7 +475,7 @@ outputs = ["final.txt"]
         fs::write(
             &paths.config_path,
             format!(
-                "schema = 1\n[plugins.multi]\nsource = \"git:{}\"\n{extra}",
+                "schema = 1\n[plugins.multi]\nsource = \"git:{}\"\nadapter = \"native\"\n{extra}",
                 upstream.path().display()
             ),
         )

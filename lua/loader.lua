@@ -202,29 +202,58 @@ local function clear_module_prefixes(prefixes)
   end
 end
 
-local SHIMS = {
-  native = function(mod, ctx, opts)
-    if type(mod) == "table" and type(mod.setup) == "function" then
-      mod.setup(ctx, opts)
+local function call_setup(mod, protocol, ctx, opts, required)
+  if type(mod) ~= "table" or type(mod.setup) ~= "function" then
+    if required then
+      error("init '" .. protocol .. "' requires setup")
     end
-  end,
-  amber = function(mod, ctx, opts)
-    if type(mod) == "table" and type(mod.setup) == "function" then
-      mod.setup(opts, ctx)
+    return
+  end
+  if protocol == "setup-options" then
+    mod.setup(opts)
+  elseif protocol == "setup-options-context" then
+    mod.setup(opts, ctx)
+  elseif protocol == "setup-context-options" then
+    mod.setup(ctx, opts)
+  else
+    error("unknown init '" .. tostring(protocol) .. "'")
+  end
+end
+
+local function apply_init(plugin, mod, ctx, opts)
+  local init = plugin.init
+  if init == "execute-only" then
+    return
+  end
+  if init == "factory" then
+    if type(mod) ~= "function" then
+      error("init 'factory' requires a function")
     end
-  end,
-  raw = function(mod, ctx, opts)
+    mod(opts, ctx)
+    return
+  end
+  if init ~= nil then
+    call_setup(mod, init, ctx, opts, true)
+    return
+  end
+  local adapter = plugin.adapter
+  if adapter == "native" then
+    call_setup(mod, "setup-context-options", ctx, opts, false)
+  elseif adapter == "module" then
+    call_setup(mod, "setup-options-context", ctx, opts, false)
+  elseif adapter == "package" then
+    call_setup(mod, "setup-options", ctx, opts, false)
+  elseif adapter == "file" then
     if type(mod) == "function" then
       mod(opts, ctx)
     elseif type(mod) == "table" and type(mod.setup) == "function" then
       mod.setup(opts)
     end
-  end,
-  script = function(_mod, _ctx, _opts)
-  end,
-}
+  elseif adapter ~= "script" then
+    error("unknown adapter '" .. tostring(adapter) .. "'")
+  end
+end
 
-M.SHIMS = SHIMS
 
 -- Rex parses modifiers and key aliases. Its key filter spans all modes.
 local function find_binding(bindings, key)
@@ -369,6 +398,8 @@ local function with_host_hooks(record, track_actions, fn, ...)
   return ok, err
 end
 
+local remove_package_searcher
+
 local function unload(record)
   local mod = record.mod
   if type(mod) == "table" and type(mod.teardown) == "function" then
@@ -386,6 +417,8 @@ local function unload(record)
   end
   clear_module_prefixes(record.prefixes)
   remove_paths(record.paths)
+  remove_package_searcher(record.package_searcher)
+  record.package_searcher = nil
   record.mod, record.ctx = nil, nil
 end
 
@@ -419,8 +452,7 @@ local function register(manifest)
   local block_modules = { rexipe_manager = "com.rexipe" }
   for _, plugin in ipairs(manifest.plugins) do
     if records[plugin.id] then error("duplicate plugin '" .. plugin.id .. "'") end
-    local raw_init = plugin.adapter == "raw" and plugin.entry == "init"
-    local prefixes = raw_init and {} or plugin.module_prefixes or {}
+    local prefixes = plugin.module_prefixes or {}
     for _, prefix in ipairs(prefixes) do
       if owners[prefix] then
         error("module conflict '" .. prefix .. "' between '" .. owners[prefix] .. "' and '" .. plugin.id .. "'")
@@ -460,12 +492,49 @@ local function declare_module(name, script, settings)
   if not ok then error(err) end
 end
 
+local function install_package_searcher(plugin)
+  local prefix = "plugins." .. plugin.id
+  local root = plugin.plugin_dir
+  local function searcher(name)
+    if name ~= prefix and name:sub(1, #prefix + 1) ~= prefix .. "." then
+      return nil
+    end
+    local rel = name == prefix and "init" or name:sub(#prefix + 2):gsub("%.", "/")
+    local file = root .. "/" .. rel .. ".lua"
+    local chunk = loadfile(file)
+    if not chunk then
+      file = root .. "/" .. rel .. "/init.lua"
+      chunk = loadfile(file)
+    end
+    if not chunk then
+      return "\n\tno package module '" .. name .. "'"
+    end
+    return chunk
+  end
+  local loaders = package.loaders or package.searchers
+  table.insert(loaders, 1, searcher)
+  return searcher
+end
+
+function remove_package_searcher(searcher)
+  if not searcher then return end
+  local loaders = package.loaders or package.searchers
+  for i, loader in ipairs(loaders) do
+    if loader == searcher then
+      table.remove(loaders, i)
+      return
+    end
+  end
+end
+
 local function load_single_plugin(record)
   local plugin = record.plugin
   add_lua_paths(plugin.lua_paths, record.paths)
-  local adapter = plugin.adapter or "raw"
-  local shim = SHIMS[adapter]
-  if not shim then
+  if plugin.adapter == "package" then
+    record.package_searcher = install_package_searcher(plugin)
+  end
+  local adapter = plugin.adapter
+  if adapter ~= "native" and adapter ~= "module" and adapter ~= "package" and adapter ~= "file" and adapter ~= "script" then
     error("unknown adapter '" .. tostring(adapter) .. "'")
   end
 
@@ -488,21 +557,27 @@ local function load_single_plugin(record)
   local opts = plugin.opts or {}
 
   local mod = nil
-  if adapter == "raw" and plugin.entry == "init" and type(plugin.plugin_dir) == "string" and #plugin.plugin_dir > 0 then
+  if adapter == "file" then
+    if type(plugin.entry) ~= "string" or #plugin.entry == 0 or type(plugin.plugin_dir) ~= "string" then
+      error("file adapter requires entry")
+    end
     record.load_phase = "require"
-    local init_file = plugin.plugin_dir .. "/init.lua"
+    local init_file = plugin.plugin_dir .. "/" .. plugin.entry
     local chunk, load_err = loadfile(init_file)
     if not chunk then
       error("failed to load '" .. init_file .. "': " .. tostring(load_err))
     end
     mod = chunk(ctx, opts)
+  elseif adapter == "package" then
+    record.load_phase = "require"
+    mod = require(plugin.entry)
   elseif adapter ~= "script" and type(plugin.entry) == "string" and #plugin.entry > 0 then
     record.load_phase = "require"
     mod = require(plugin.entry)
   end
   record.mod, record.ctx = mod, ctx
   record.load_phase = "setup"
-  shim(mod, ctx, opts)
+  apply_init(plugin, mod, ctx, opts)
 
   if #(plugin.blocks or {}) > 0 then
     record.load_phase = "blocks"

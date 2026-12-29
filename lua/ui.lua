@@ -115,6 +115,118 @@ local function run_sync(runtime)
   return run_in_layer(runtime, { "sync" })
 end
 
+local function add_subargs(source, version, choice, plan_hash)
+  local subargs = { "add" }
+  if plan_hash then
+    table.insert(subargs, "--yes")
+    table.insert(subargs, "--expect-plan")
+    table.insert(subargs, plan_hash)
+  else
+    table.insert(subargs, "--plan")
+  end
+  if version and #version > 0 then
+    table.insert(subargs, "--version")
+    table.insert(subargs, version)
+  end
+  for _, flag in ipairs({ "adapter", "recipe", "main", "entry", "init" }) do
+    local value = choice and choice[flag]
+    if type(value) == "string" and #value > 0 then
+      table.insert(subargs, "--" .. flag)
+      table.insert(subargs, value)
+    end
+  end
+  table.insert(subargs, "--")
+  table.insert(subargs, source)
+  return subargs
+end
+
+local function probe_add(runtime, source, version, choice)
+  local argv = build_argv(runtime, { "--json" })
+  for _, arg in ipairs(add_subargs(source, version, choice, nil)) do
+    table.insert(argv, arg)
+  end
+  local stdout, stderr, code = rex.exec(argv)
+  if code ~= 0 then
+    local detail = trim(tostring(stderr or stdout or "add plan failed"))
+    error(detail ~= "" and detail or "add plan failed", 0)
+  end
+  local ok, plan = pcall(rex.json.decode, stdout or "")
+  if not ok or type(plan) ~= "table" or type(plan.plan_hash) ~= "string" then
+    error("add plan returned invalid JSON", 0)
+  end
+  return plan
+end
+
+local function plan_summary(plan)
+  local lines = {
+    "Plugin: " .. tostring(plan.id),
+    "Source: " .. tostring(plan.source),
+    "Revision: " .. tostring(plan.revision or "local"),
+    "Adapter: " .. tostring(plan.adapter or "-"),
+  }
+  if plan.recipe then table.insert(lines, "Recipe: " .. plan.recipe) end
+  if plan.main then table.insert(lines, "Main: " .. plan.main) end
+  if plan.entry then table.insert(lines, "Entry: " .. plan.entry) end
+  if plan.init then table.insert(lines, "Init: " .. plan.init) end
+  table.insert(lines, "Selection: " .. tostring(plan.selection))
+  for _, warning in ipairs(plan.warnings or {}) do
+    table.insert(lines, "Warning: " .. tostring(warning))
+  end
+  table.insert(lines, "Plan: " .. tostring(plan.plan_hash))
+  return table.concat(lines, "\n")
+end
+
+local function confirm_add(plan)
+  if not plan.requires_confirmation then
+    return true
+  end
+  local picked = rex.ui.pick{
+    title = "Add " .. tostring(plan.id) .. "?",
+    confirm = "Add",
+    items = {
+      { id = "no", title = "Do not add", subtitle = plan_summary(plan), detail = "default" },
+      { id = "yes", title = "Add this plugin" },
+    },
+  }
+  if type(picked) == "table" then
+    picked = picked.id or picked[1]
+  end
+  return picked == "yes"
+end
+
+local function choose_alternative(plan)
+  local items = {}
+  for index, alt in ipairs(plan.alternatives or {}) do
+    items[index] = {
+      id = tostring(index),
+      title = tostring(alt.adapter),
+      subtitle = alt.entry or alt.main or "",
+      detail = alt.reason or "",
+    }
+  end
+  if #items == 0 then
+    return nil
+  end
+  local picked = rex.ui.pick{
+    title = "Choose how to load " .. tostring(plan.id),
+    confirm = "Use",
+    items = items,
+  }
+  if type(picked) == "table" then
+    picked = picked.id or picked[1]
+  end
+  local index = tonumber(picked)
+  local alt = index and plan.alternatives[index]
+  if not alt then
+    return nil
+  end
+  return {
+    adapter = alt.adapter,
+    main = alt.main,
+    entry = alt.entry,
+  }
+end
+
 local function run_add(runtime, args)
   local source = type(args) == "table" and trim(args.source) or ""
   if #source == 0 then
@@ -133,19 +245,37 @@ local function run_add(runtime, args)
     version = prompt_input{
       title = "Version Constraint (optional)",
       placeholder = "^1.0, main, or leave empty for default",
-      confirm = "Install",
+      confirm = "Next",
     }
     if version == nil then
       return
     end
   end
 
-  local subargs = { "add", source }
-  if #version > 0 then
-    table.insert(subargs, "--version")
-    table.insert(subargs, version)
+  local choice = {}
+  if type(args) == "table" then
+    for _, flag in ipairs({ "adapter", "recipe", "main", "entry", "init" }) do
+      if type(args[flag]) == "string" and #trim(args[flag]) > 0 then
+        choice[flag] = trim(args[flag])
+      end
+    end
   end
-  return run_in_layer(runtime, subargs)
+
+  local plan = probe_add(runtime, source, version, choice)
+  if plan.selection == "ambiguous" then
+    choice = choose_alternative(plan)
+    if not choice then
+      return
+    end
+    plan = probe_add(runtime, source, version, choice)
+  end
+  if plan.selection ~= "explicit" and plan.selection ~= "builtin" and plan.selection ~= "discovered" then
+    error("Cannot add " .. source .. ": no loadable adapter", 0)
+  end
+  if not confirm_add(plan) then
+    return
+  end
+  return run_in_layer(runtime, add_subargs(source, version, choice, plan.plan_hash))
 end
 
 local function run_update(runtime, args)

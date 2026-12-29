@@ -1,6 +1,7 @@
-pub mod amber;
+pub mod file;
+pub mod module;
 pub mod native;
-pub mod raw;
+pub mod package;
 pub mod script;
 
 use crate::build_state::{resolve_build_outputs, ResolvedBuildOutput};
@@ -11,15 +12,16 @@ use crate::model::source::{expand_tilde, PluginId};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub use amber::AmberAdapter;
+pub use file::FileAdapter;
+pub use module::ModuleAdapter;
 pub use native::NativeAdapter;
-pub use raw::RawLuaAdapter;
+pub use package::PackageAdapter;
 pub use script::ScriptAdapter;
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
-    #[error("no adapter matched plugin '{id}' at {}", root.display())]
-    NoMatchingAdapter { id: PluginId, root: PathBuf },
+    #[error("plugin '{id}' declares neither adapter nor recipe")]
+    MissingAdapter { id: PluginId },
 
     #[error("explicit adapter '{adapter}' is not registered")]
     AdapterNotFound { adapter: AdapterKind },
@@ -32,7 +34,7 @@ pub enum AdapterError {
         reason: String,
     },
 
-    #[error("invalid rex-plugin.toml for plugin '{id}': {source}")]
+    #[error("invalid rexipe.toml for plugin '{id}': {source}")]
     ManifestInvalid {
         id: PluginId,
         #[source]
@@ -70,8 +72,9 @@ impl Default for AdapterRegistry {
         Self {
             adapters: vec![
                 Box::new(NativeAdapter),
-                Box::new(AmberAdapter),
-                Box::new(RawLuaAdapter),
+                Box::new(ModuleAdapter),
+                Box::new(PackageAdapter),
+                Box::new(FileAdapter),
                 Box::new(ScriptAdapter),
             ],
         }
@@ -87,25 +90,17 @@ impl AdapterRegistry {
         data_dir: &Path,
         config_dir: &Path,
     ) -> Result<ResolvedPlugin, AdapterError> {
-        if let Some(explicit) = spec.adapter.explicit_kind() {
-            let adapter = self
-                .adapters
-                .iter()
-                .find(|a| a.kind() == explicit)
-                .ok_or(AdapterError::AdapterNotFound { adapter: explicit })?;
-            return adapter.resolve(id, spec, root, data_dir, config_dir);
-        }
-
-        for adapter in &self.adapters {
-            if adapter.detect(root) {
-                return adapter.resolve(id, spec, root, data_dir, config_dir);
-            }
-        }
-
-        Err(AdapterError::NoMatchingAdapter {
-            id: id.clone(),
-            root: root.to_path_buf(),
-        })
+        let kind = if spec.recipe.is_some() {
+            AdapterKind::Native
+        } else {
+            spec.adapter.ok_or_else(|| AdapterError::MissingAdapter { id: id.clone() })?
+        };
+        let adapter = self
+            .adapters
+            .iter()
+            .find(|candidate| candidate.kind() == kind)
+            .ok_or(AdapterError::AdapterNotFound { adapter: kind })?;
+        adapter.resolve(id, spec, root, data_dir, config_dir)
     }
 }
 

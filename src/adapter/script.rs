@@ -52,6 +52,8 @@ impl PluginAdapter for ScriptAdapter {
             id: id.clone(),
             name: plugin_context_name(id, spec),
             adapter: AdapterKind::Script,
+            init: None,
+            recipe_hash: None,
             lua_paths: Vec::new(),
             entry: None,
             module_prefixes: Vec::new(),

@@ -7,5 +7,6 @@ strict = true
 
 [plugins.hello-rex]
 source = "path:./examples/hello-rex"
+adapter = "native"
 enabled = true
 opts = { greeting = "Welcome to Rex!" }

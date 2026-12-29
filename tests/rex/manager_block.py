@@ -141,9 +141,9 @@ def exercise(root, binary):
 
     plugin = root / 'example'
     plugin.mkdir()
-    (plugin / 'rex-plugin.toml').write_text('schema=1\nname="sample"\n[[blocks]]\n'
-                                            'name="sample"\nscript="my-panel.lua"\n'
-                                            'flavor="com.example.sample"\n')
+    (plugin / 'rexipe.toml').write_text('schema=1\nname="sample"\n[[blocks]]\n'
+                                        'name="sample"\nscript="my-panel.lua"\n'
+                                        'flavor="com.example.sample"\n')
     (plugin / 'my-panel.lua').write_text('rex.block_type{name="com.example.sample",title="Sample",draw=function() end}\n')
     raw = root / 'raw'
     raw.mkdir()
@@ -170,7 +170,8 @@ echo done-building
     run('git', '-C', raw, 'add', '.')
     run('git', '-C', raw, '-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial')
     build = "sh staged.sh && printf '%s' '" + "构建" * 40 + " reviewed-tail' >/dev/null"
-    config = (f'schema=1\n[plugins.alpha]\nsource="path:{plugin}"\n[plugins.beta]\nsource="git:{raw}"\n'
+    config = (f'schema=1\n[plugins.alpha]\nsource="path:{plugin}"\nadapter="native"\n'
+              f'[plugins.beta]\nsource="git:{raw}"\nadapter="file"\nentry="init.lua"\n'
               f'build={json.dumps(build, ensure_ascii=False)}\n')
     cfg.write_text(config)
     sync('--no-reload')
@@ -243,7 +244,7 @@ echo done-building
         key('up')
         key('d')
         screen('No issues found')
-        cfg.write_text(config + '[plugins.extra]\nsource="path:/no-such-rexipe-example"\n')
+        cfg.write_text(config + '[plugins.extra]\nsource="path:/no-such-rexipe-example"\nadapter="file"\nentry="init.lua"\n')
         key('d')
         screen('not installed')
         cfg.write_text(config)
@@ -391,20 +392,45 @@ echo done-building
         screen('>     alpha')
         key('esc')
         assert_closed()
+        added = root / 'added'
+        added.mkdir()
+        (added / 'init.lua').write_text('return {}\n')
+        (added / 'rexipe.toml').write_text('schema=1\nname="added"\n[lua]\nentry="init.lua"\n')
+        manager = open_manager()
+        resize(120, 24)
+        screen('>     alpha')
+        before = cfg.read_text()
+        assert json.loads(rex('block', 'call', '-b', manager, 'add',
+                              json.dumps({'source': f'path:{added}'})))['queued']
+        screen('Add added')
+        key('n')
+        screen('Cancelled')
+        assert cfg.read_text() == before
+        assert json.loads(rex('block', 'call', '-b', manager, 'add',
+                              json.dumps({'source': f'path:{added}'})))['queued']
+        screen('y Confirm')
+        key('y')
+        screen('added path:')
+        written = cfg.read_text()
+        assert 'adapter = "native"' in written, written
+        key('q')
+        assert_closed()
         init.write_text(f'local ui = dofile("{data}/ui.lua")\n'
                         f'ui.register(dofile("{data}/manifest.lua").runtime)\n')
         rex('config', 'reload')
         manager = open_manager(from_inactive_window=True)
         assert json.loads(rex('block', 'inspect', manager, '--json'))['block']['flavor'] == 'com.superlogical.terminal.shell'
         resize(88, 21)
+        screen('>     added')
+        key('down')
         screen('>     alpha')
         for _ in range(3):
             key('f')
-        frame = screen('1/2 plugins · Pinned')
+        frame = screen('1/3 plugins · Pinned')
         assert '>     beta' in frame and 'q Close' in frame
         key('q')
         assert_closed()
-        print('PASS native manager, invoking window, selection, search, details, multi-select, diagnostics, action menu, sync, update, toggle, activity, cancellation, close during write, reload, restart, anchored fallback')
+        print('PASS native manager, invoking window, selection, search, details, multi-select, diagnostics, action menu, sync, update, toggle, activity, cancellation, close during write, reload, restart, add cancel and confirm, anchored fallback')
     finally:
         rex('server', 'stop')
 

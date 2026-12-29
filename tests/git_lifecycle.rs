@@ -71,7 +71,7 @@ fn doctor_reports_git_plugin_without_lock_entry() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.raw-one]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.raw-one]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             upstream.path().display()
         ),
     )
@@ -96,7 +96,7 @@ fn e2e_local_git_sync_locked_and_semver_update() {
     init_local_git_repo(upstream.path());
     fs::create_dir_all(upstream.path().join("src/hello")).unwrap();
     fs::write(
-        upstream.path().join("rex-plugin.toml"),
+        upstream.path().join("rexipe.toml"),
         "schema = 1\nname = \"hello\"\n[lua]\nentry = \"src/hello/init.lua\"\npaths = [\"src\"]\n",
     )
     .unwrap();
@@ -117,7 +117,7 @@ fn e2e_local_git_sync_locked_and_semver_update() {
     let repo_url = format!("git:{}", upstream.path().display());
     fs::write(
         &cfg_path,
-        format!("schema = 1\n[plugins.hello]\nsource = \"{repo_url}\"\nversion = \"^0.1.0\"\n"),
+        format!("schema = 1\n[plugins.hello]\nsource = \"{repo_url}\"\nadapter = \"native\"\nversion = \"^0.1.0\"\n"),
     )
     .unwrap();
 
@@ -168,7 +168,7 @@ fn e2e_local_git_sync_locked_and_semver_update() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.hello]\nsource = \"{repo_url}\"\nversion = \"^0.2.0\"\npin = true\n"
+            "schema = 1\n[plugins.hello]\nsource = \"{repo_url}\"\nadapter = \"native\"\nversion = \"^0.2.0\"\npin = true\n"
         ),
     )
     .unwrap();
@@ -207,7 +207,7 @@ fn sync_applies_changed_target_and_update_tracks_explicit_branch() {
         fs::write(
             &paths.config_path,
             format!(
-                "schema = 1\n[plugins.sample]\nsource = \"git:{}\"\n{target}\n",
+                "schema = 1\n[plugins.sample]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n{target}\n",
                 upstream.path().display()
             ),
         )
@@ -285,7 +285,7 @@ fn concurrent_sync_and_update_across_multiple_git_plugins() {
         run_git(repo.path(), &["add", "."]);
         run_git(repo.path(), &["commit", "-m", "init"]);
         cfg.push_str(&format!(
-            "[plugins.{name}]\nsource = \"git:{}\"\n",
+            "[plugins.{name}]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ));
         repos.push(repo);
@@ -320,7 +320,7 @@ fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
     let tool_repo = TempDir::new().unwrap();
     init_local_git_repo(tool_repo.path());
     fs::write(
-        tool_repo.path().join("rex-plugin.toml"),
+        tool_repo.path().join("rexipe.toml"),
         format!(
             "schema = 1\nname = \"tool\"\n[[blocks]]\nname = \"tool\"\ncommand = [\"$BIN_DIR/tool\"]\nenabled = false\n[release.assets.\"{platform}\"]\nurl = \"file://{}\"\nsha256 = \"sha256:{sha_v1}\"\ndest = \"bin/tool\"\n",
             asset_v1.display()
@@ -346,7 +346,7 @@ fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             tool_repo.path().display()
         ),
     )
@@ -386,7 +386,7 @@ fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
 
     // Publish v2 asset and add an uncloned sibling, then run targeted update on tool.
     fs::write(
-        tool_repo.path().join("rex-plugin.toml"),
+        tool_repo.path().join("rexipe.toml"),
         format!(
             "schema = 1\nname = \"tool\"\n[[blocks]]\nname = \"tool\"\ncommand = [\"$BIN_DIR/tool\"]\nenabled = false\n[release.assets.\"{platform}\"]\nurl = \"file://{}\"\nsha256 = \"sha256:{sha_v2}\"\ndest = \"bin/tool\"\n",
             asset_v2.display()
@@ -399,7 +399,7 @@ fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\n[plugins.sibling]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\nadapter = \"native\"\n[plugins.sibling]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             tool_repo.path().display(),
             sibling_repo.path().display()
         ),
@@ -447,7 +447,7 @@ fn outdated_fetches_each_checkout_at_most_once_and_preserves_head() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\n[plugins.beta]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             up_a.display(),
             up_b.display(),
         ),

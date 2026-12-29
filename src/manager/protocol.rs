@@ -157,6 +157,14 @@ fn input_effects(
                 "refresh" | "outdated" | "doctor" | "services" | "history" => {
                     args.is_null() || args.as_object().is_some_and(|a| a.is_empty())
                 }
+                "add" => args.as_object().is_some_and(|a| {
+                    a.len() == 1
+                        && a.get("source").and_then(|v| v.as_str()).is_some_and(|value| {
+                            value.len() <= 4096
+                                && !value.bytes().any(|b| b.is_ascii_control())
+                                && !value.trim().is_empty()
+                        })
+                }),
                 "select" | "filter" => {
                     let field = if method == "select" { "id" } else { "query" };
                     args.as_object().is_some_and(|a| a.len() == 1)
@@ -445,7 +453,7 @@ mod tests {
                 "old_lock": {
                     "id": "alpha",
                     "source": "github:example/alpha",
-                    "adapter": "raw",
+                    "adapter": "file",
                     "rev": from,
                     "tree_hash": "t1"
                 },

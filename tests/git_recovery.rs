@@ -141,7 +141,7 @@ fn interrupted_clone_leaves_no_partial_checkout_and_retry_succeeds() {
     let ssh_url = format!("ssh://localhost{}", upstream.path().display());
     fs::write(
         &paths.config_path,
-        format!("schema = 1\n[plugins.demo]\nsource = \"git:{ssh_url}\"\n"),
+        format!("schema = 1\n[plugins.demo]\nsource = \"git:{ssh_url}\"\nadapter = \"file\"\nentry = \"init.lua\"\n"),
     )
     .unwrap();
 
@@ -273,7 +273,7 @@ fn non_git_user_directory_is_preserved_and_never_overwritten_or_marked_installed
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.demo]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             upstream.path().display()
         ),
     )
@@ -355,7 +355,7 @@ fn git_network_timeout_kills_stubborn_descendant_and_retries_cleanly() {
     let ssh_url = format!("ssh://localhost{}", upstream.path().display());
     fs::write(
         &paths.config_path,
-        format!("schema = 1\n[plugins.slow]\nsource = \"git:{ssh_url}\"\n"),
+        format!("schema = 1\n[plugins.slow]\nsource = \"git:{ssh_url}\"\nadapter = \"file\"\nentry = \"init.lua\"\n"),
     )
     .unwrap();
 
@@ -504,7 +504,7 @@ fn manager_cancel_query_and_close_kill_blocked_git_descendants_while_confirmed_w
     let file_url = format!("file://{}", upstream.path().display());
     fs::write(
         &paths.config_path,
-        format!("schema = 1\n[plugins.alpha]\nsource = \"git:{file_url}\"\n"),
+        format!("schema = 1\n[plugins.alpha]\nsource = \"git:{file_url}\"\nadapter = \"file\"\nentry = \"init.lua\"\n"),
     )
     .unwrap();
     cmd_sync(&paths, false, true).unwrap();
@@ -598,7 +598,7 @@ fn manager_cancel_query_and_close_kill_blocked_git_descendants_while_confirmed_w
     fs::write(
         &write_paths.config_path,
         format!(
-            "schema = 1\n[settings]\nauto_reload = false\n[plugins.beta]\nsource = \"git:{ssh_url}\"\n"
+            "schema = 1\n[settings]\nauto_reload = false\n[plugins.beta]\nsource = \"git:{ssh_url}\"\nadapter = \"file\"\nentry = \"init.lua\"\n"
         ),
     )
     .unwrap();

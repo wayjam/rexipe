@@ -53,7 +53,7 @@ if __name__ == '__main__':
         plugin = root / 'plugin'
         plugin.mkdir()
         config = root / 'plugins.toml'
-        config.write_text(f'schema=1\n[plugins.sample]\nsource="path:{plugin}"\n')
+        config.write_text(f'schema=1\n[plugins.sample]\nsource="path:{plugin}"\nadapter="file"\nentry="init.lua"\n')
         setup = 'return {setup=function() rex.bind("ctrl+alt+g", "pane.zoom") %s end}'
         entry = plugin / 'init.lua'
         entry.write_text(setup % 'error("setup broke", 0)')

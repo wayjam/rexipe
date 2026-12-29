@@ -70,29 +70,38 @@ strict = false
 
 [plugins.lib-core]
 source = "path:$sandbox/plugins/lib-core"
+adapter = "native"
 opts = { tag = "v1" }
 
 [plugins.branch-left]
 source = "path:$sandbox/plugins/branch-left"
+adapter = "native"
 
 [plugins.branch-right]
 source = "path:$sandbox/plugins/branch-right"
+adapter = "native"
 
 [plugins.app-top]
 source = "path:$sandbox/plugins/app-top"
+adapter = "native"
 config = "$sandbox/hooks/app_top_hook.lua"
 opts = { note = "configured" }
 
 [plugins.raw-one]
 source = "path:$sandbox/plugins/raw-one"
+adapter = "file"
+entry = "init.lua"
 opts = { label = "alpha" }
 
 [plugins.raw-two]
 source = "path:$sandbox/plugins/raw-two"
+adapter = "file"
+entry = "init.lua"
 opts = { label = "beta" }
 
 [plugins.disabled-one]
 source = "path:$sandbox/plugins/opt-extra"
+adapter = "native"
 enabled = false
 EOF
 sync_case diamond-missing-opt
@@ -158,13 +167,16 @@ strict = false
 
 [plugins.lib-core]
 source = "path:$sandbox/plugins/lib-core"
+adapter = "native"
 opts = { tag = "v2" }
 
 [plugins.opt-extra]
 source = "path:$sandbox/plugins/opt-extra"
+adapter = "native"
 
 [plugins.branch-right]
 source = "path:$sandbox/plugins/branch-right"
+adapter = "native"
 EOF
 sync_case present-opt
 
@@ -191,12 +203,15 @@ strict = false
 
 [plugins.bad-dep]
 source = "path:$sandbox/plugins/bad-dep"
+adapter = "native"
 
 [plugins.req-consumer]
 source = "path:$sandbox/plugins/req-consumer"
+adapter = "native"
 
 [plugins.opt-consumer]
 source = "path:$sandbox/plugins/opt-consumer"
+adapter = "native"
 EOF
 sync_case failure-nonstrict
 
@@ -279,6 +294,7 @@ strict = true
 
 [plugins.bad-dep]
 source = "path:$sandbox/plugins/bad-dep"
+adapter = "native"
 EOF
 sync_case failure-strict
 
@@ -306,9 +322,11 @@ strict = false
 
 [plugins.collide-a]
 source = "path:$sandbox/plugins/collide-a"
+adapter = "native"
 
 [plugins.collide-b]
 source = "path:$sandbox/plugins/collide-b"
+adapter = "native"
 EOF
 sync_case collision
 
@@ -391,11 +409,13 @@ strict = true
 [plugins.single-tool]
 source = "git:$sandbox/amber-mono@panes/single"
 version = "$AMBER_TAG_COMMIT"
+adapter = "module"
 main = "single_tool"
 opts = { greeting = "hello-amber" }
 
 [plugins.amber-local]
 source = "path:$sandbox/plugins/amber-local"
+adapter = "module"
 main = "local_only"
 opts = { flag = true }
 EOF
@@ -435,9 +455,9 @@ if [ "$mode" = rex ]; then
   mkdir -p "$keys"
   cat > "$keys/manifest.lua" <<EOF
 return { plugins = {
-  { id = "first", adapter = "raw", entry = "init", plugin_dir = "$keys" },
+  { id = "first", adapter = "file", entry = "init.lua", plugin_dir = "$keys" },
   { id = "second", adapter = "script", config_file = "$keys/hook.lua" },
-  { id = "broken", adapter = "raw", entry = "init", plugin_dir = "$keys" },
+  { id = "broken", adapter = "file", entry = "init.lua", plugin_dir = "$keys" },
 } }
 EOF
   cat > "$keys/init.lua" <<'EOF'
@@ -567,12 +587,12 @@ cat > "$obs/manifest.lua" <<EOF
 return {
   inactive = { disabled_plug = "disabled", pending_plug = "pending_build" },
   plugins = {
-    { id = "slow", adapter = "raw", entry = "init", plugin_dir = "$obs/slow" },
-    { id = "fast", adapter = "raw", entry = "init", plugin_dir = "$obs/fast" },
-    { id = "fail-setup", adapter = "raw", entry = "init", plugin_dir = "$obs/fail_setup" },
-    { id = "fail-require", adapter = "raw", entry = "init", plugin_dir = "$obs/fail_require" },
-    { id = "blocked-dep", adapter = "raw", entry = "init", plugin_dir = "$obs/fast", dependencies = { "fail-setup" } },
-    { id = "third-party", adapter = "raw", entry = "init", plugin_dir = "$obs/third_party" },
+    { id = "slow", adapter = "file", entry = "init.lua", plugin_dir = "$obs/slow" },
+    { id = "fast", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fast" },
+    { id = "fail-setup", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fail_setup" },
+    { id = "fail-require", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fail_require" },
+    { id = "blocked-dep", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fast", dependencies = { "fail-setup" } },
+    { id = "third-party", adapter = "file", entry = "init.lua", plugin_dir = "$obs/third_party" },
   },
 }
 EOF
@@ -634,7 +654,7 @@ assert(inactive.load_ms == nil and inactive.timing_source == nil and #inactive.a
 if "$mode" == "rex" then
   local fail_only = "$obs/fail_only_manifest.lua"
   local f = assert(io.open(fail_only, "w"))
-  f:write('return { plugins = { { id = "fail-setup", adapter = "raw", entry = "init", plugin_dir = "$obs/fail_setup" } } }\n')
+  f:write('return { plugins = { { id = "fail-setup", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fail_setup" } } }\n')
   f:close()
   local before = rex.action
   local ok2 = pm.load(fail_only)

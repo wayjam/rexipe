@@ -62,7 +62,7 @@ fn update_a_and_b_then_restore_a_leaves_b_untouched_and_survives_sync() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\n[plugins.beta]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             repo_a.path().display(),
             repo_b.path().display()
         ),
@@ -185,7 +185,7 @@ fn restore_reverts_declaration_target_preserving_comments_and_can_be_rolled_back
     fs::write(
         &fragment,
         format!(
-            "# keep header comment\n[plugins.demo]\nsource = \"git:{}\"\nversion = \"^1.0\" # keep inline\n",
+            "# keep header comment\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nversion = \"^1.0\" # keep inline\n",
             repo.path().display()
         ),
     )
@@ -277,7 +277,7 @@ fn restore_refuses_edited_target_dirty_checkout_missing_commit_and_incompatible_
 
     commit_file(
         lib_repo.path(),
-        "rex-plugin.toml",
+        "rexipe.toml",
         "schema = 1\nname = \"lib\"\n[lua]\nentry = \"init.lua\"\n",
         "lib manifest",
     );
@@ -289,9 +289,9 @@ fn restore_refuses_edited_target_dirty_checkout_missing_commit_and_incompatible_
     // App v1 depends on lib ^1.0
     commit_file(
         app_repo.path(),
-        "rex-plugin.toml",
+        "rexipe.toml",
         &format!(
-            "schema = 1\nname = \"app\"\n[lua]\nentry = \"init.lua\"\n[dependencies.lib]\nsource = \"git:{}\"\nversion = \"^1.0\"\n",
+            "schema = 1\nname = \"app\"\n[lua]\nentry = \"init.lua\"\n[dependencies.lib]\nsource = \"git:{}\"\nversion = \"^1.0\"\nadapter = \"native\"\n",
             lib_repo.path().display()
         ),
         "app v1 manifest",
@@ -304,7 +304,7 @@ fn restore_refuses_edited_target_dirty_checkout_missing_commit_and_incompatible_
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nversion = \"^1.0\"\n[plugins.lib]\nsource = \"git:{}\"\nversion = \"^1.0\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\nversion = \"^1.0\"\n[plugins.lib]\nsource = \"git:{}\"\nadapter = \"native\"\nversion = \"^1.0\"\n",
             app_repo.path().display(),
             lib_repo.path().display()
         ),
@@ -315,9 +315,9 @@ fn restore_refuses_edited_target_dirty_checkout_missing_commit_and_incompatible_
     // App v2 depends on lib ^2.0
     commit_file(
         app_repo.path(),
-        "rex-plugin.toml",
+        "rexipe.toml",
         &format!(
-            "schema = 1\nname = \"app\"\n[lua]\nentry = \"init.lua\"\n[dependencies.lib]\nsource = \"git:{}\"\nversion = \"^2.0\"\n",
+            "schema = 1\nname = \"app\"\n[lua]\nentry = \"init.lua\"\n[dependencies.lib]\nsource = \"git:{}\"\nversion = \"^2.0\"\nadapter = \"native\"\n",
             lib_repo.path().display()
         ),
         "app v2 manifest",
@@ -329,7 +329,7 @@ fn restore_refuses_edited_target_dirty_checkout_missing_commit_and_incompatible_
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nversion = \"^2.0\"\n[plugins.lib]\nsource = \"git:{}\"\nversion = \"^2.0\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\nversion = \"^2.0\"\n[plugins.lib]\nsource = \"git:{}\"\nadapter = \"native\"\nversion = \"^2.0\"\n",
             app_repo.path().display(),
             lib_repo.path().display()
         ),
@@ -355,7 +355,7 @@ fn restore_refuses_edited_target_dirty_checkout_missing_commit_and_incompatible_
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\n[plugins.lib]\nsource = \"git:{}\"\nversion = \"^2.0\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\n[plugins.lib]\nsource = \"git:{}\"\nadapter = \"native\"\nversion = \"^2.0\"\n",
             app_repo.path().display(),
             lib_repo.path().display()
         ),
@@ -449,7 +449,7 @@ fn malformed_history_does_not_block_list_or_sync_and_preserves_corrupt_evidence(
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ),
     )
@@ -509,7 +509,7 @@ fn failed_reload_rolls_back_history_and_retention_limit_bounds_entries() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[settings]\nhistory_limit = 2\n[plugins.alpha]\nsource = \"git:{}\"\n",
+            "schema = 1\n[settings]\nhistory_limit = 2\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ),
     )
@@ -572,7 +572,7 @@ fn restore_surfaces_needs_build_and_history_reads_bounded_fixture_quickly() {
     init_repo(repo.path());
     commit_file(
         repo.path(),
-        "rex-plugin.toml",
+        "rexipe.toml",
         "schema = 1\nname = \"builder\"\n[lua]\nentry = \"init.lua\"\n[build]\ncmd = \"echo built > built.out\"\n",
         "manifest",
     );
@@ -583,7 +583,7 @@ fn restore_surfaces_needs_build_and_history_reads_bounded_fixture_quickly() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.builder]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.builder]\nsource = \"git:{}\"\nadapter = \"native\"\n",
             repo.path().display()
         ),
     )
@@ -638,7 +638,7 @@ fn cli_history_and_restore_preview_apply_roundtrip_over_json_events() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\n[plugins.beta]\nsource = \"git:{}\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             repo_a.path().display(),
             repo_b.path().display()
         ),
@@ -704,7 +704,7 @@ fn post_commit_cleanup_failure_marks_history_entry_and_pinned_restore_is_refused
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\n",
+            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ),
     )
@@ -719,7 +719,7 @@ fn post_commit_cleanup_failure_marks_history_entry_and_pinned_restore_is_refused
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\npin = true\n",
+            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\npin = true\n",
             repo.path().display()
         ),
     )
@@ -734,7 +734,7 @@ fn post_commit_cleanup_failure_marks_history_entry_and_pinned_restore_is_refused
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\n",
+            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ),
     )

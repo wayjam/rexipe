@@ -1,4 +1,5 @@
 use crate::build_state::validate_build_output_specs;
+use crate::model::ir::{validate_plugin_loading, AdapterKind, InitProtocol};
 use crate::model::source::{PluginId, PluginSource, VersionSpec};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ pub enum PluginManifestError {
     #[error("toml parse error: {0}")]
     Toml(#[from] toml::de::Error),
 
-    #[error("unsupported rex-plugin.toml schema {0}, expected {PLUGIN_MANIFEST_SCHEMA_VERSION}")]
+    #[error("unsupported rexipe.toml schema {0}, expected {PLUGIN_MANIFEST_SCHEMA_VERSION}")]
     UnsupportedSchema(u32),
 
     #[error("plugin name cannot be empty")]
@@ -30,11 +31,16 @@ pub enum PluginManifestError {
 
     #[error("invalid build command declaration: {0}")]
     InvalidBuildCommand(String),
+
+    #[error("invalid dependency '{id}': {reason}")]
+    InvalidDependency { id: String, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LuaSection {
     pub entry: Option<String>,
+    #[serde(default)]
+    pub init: Option<InitProtocol>,
     #[serde(default)]
     pub paths: Vec<String>,
 }
@@ -267,6 +273,16 @@ pub struct DependencySpec {
     pub source: PluginSource,
     #[serde(default)]
     pub version: Option<VersionSpec>,
+    #[serde(default)]
+    pub adapter: Option<AdapterKind>,
+    #[serde(default)]
+    pub recipe: Option<String>,
+    #[serde(default)]
+    pub main: Option<String>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub init: Option<InitProtocol>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +329,19 @@ impl NativePluginManifest {
         }
         validate_build_output_specs(&manifest.build.outputs, "build.outputs")
             .map_err(PluginManifestError::InvalidBuildOutput)?;
+        for (id, dep) in &manifest.dependencies {
+            validate_plugin_loading(
+                dep.adapter,
+                dep.recipe.as_deref(),
+                dep.main.as_deref(),
+                dep.entry.as_deref(),
+                dep.init,
+            )
+            .map_err(|reason| PluginManifestError::InvalidDependency {
+                id: id.to_string(),
+                reason,
+            })?;
+        }
         Ok(manifest)
     }
 }

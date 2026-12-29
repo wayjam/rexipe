@@ -173,7 +173,7 @@ local function method(name, field)
     if field then
       local value = args[field]
       if type(value) ~= "string" then return nil, "Expected a string for " .. field end
-      if field == "id" and not value:find("%S") then return nil, "Expected a nonempty id" end
+      if (field == "id" or field == "source") and not value:find("%S") then return nil, "Expected a nonempty " .. field end
       if #value > 4096 or value:find("%c") then return nil, "Invalid " .. field end
     end
     local worker = self.cache.worker
@@ -253,7 +253,7 @@ local manager = {
   methods = {
     refresh = method("refresh"), outdated = method("outdated"), doctor = method("doctor"),
     services = method("services"), history = method("history"), select = method("select", "id"),
-    filter = method("filter", "query"),
+    filter = method("filter", "query"), add = method("add", "source"),
   },
   create = function(self)
     local s = self.state

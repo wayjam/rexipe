@@ -1,5 +1,5 @@
 use crate::build_state::validate_build_output_specs;
-use crate::model::ir::AdapterKind;
+use crate::model::ir::{validate_plugin_loading, AdapterKind, InitProtocol};
 use crate::model::plugin_manifest::{BuildCommandSpec, BuildOutputSpec};
 use crate::model::source::{
     expand_tilde, validate_branch_name, PluginId, PluginSource, VersionSpec, VersionTarget,
@@ -20,29 +20,6 @@ fn default_true() -> bool {
 
 fn default_opts() -> toml::Value {
     toml::Value::Table(toml::map::Map::new())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AdapterPreference {
-    #[default]
-    Auto,
-    Native,
-    Amber,
-    Raw,
-    Script,
-}
-
-impl AdapterPreference {
-    pub fn explicit_kind(self) -> Option<AdapterKind> {
-        match self {
-            AdapterPreference::Auto => None,
-            AdapterPreference::Native => Some(AdapterKind::Native),
-            AdapterPreference::Amber => Some(AdapterKind::Amber),
-            AdapterPreference::Raw => Some(AdapterKind::Raw),
-            AdapterPreference::Script => Some(AdapterKind::Script),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +94,9 @@ pub struct UserPluginSpec {
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
-    pub adapter: AdapterPreference,
+    pub adapter: Option<AdapterKind>,
+    #[serde(default)]
+    pub recipe: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -128,6 +107,10 @@ pub struct UserPluginSpec {
     pub os: Option<Vec<TargetOs>>,
     #[serde(default)]
     pub main: Option<String>,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub init: Option<InitProtocol>,
     #[serde(default)]
     pub config: Option<PathBuf>,
     #[serde(default)]
@@ -152,6 +135,13 @@ impl UserPluginSpec {
     }
 
     pub fn validate_declaration(&self) -> Result<(), String> {
+        validate_plugin_loading(
+            self.adapter,
+            self.recipe.as_deref(),
+            self.main.as_deref(),
+            self.entry.as_deref(),
+            self.init,
+        )?;
         if self.version.is_some() && self.branch.is_some() {
             return Err("version and branch are mutually exclusive".to_string());
         }

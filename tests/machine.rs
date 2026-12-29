@@ -68,7 +68,7 @@ fn reviewed_update_validates_the_whole_selection_before_checkout() {
     let config = root.join("plugins.toml");
     let lock = root.join("plugins.lock");
     let source = format!("source='git:{}'", repo.display());
-    let cfg = format!("schema=1\n[plugins.a]\n{source}\nbranch='main'\n[plugins.b]\n{source}\nbranch='other'\n[plugins.c]\n{source}\npin=true\n[plugins.d]\n{source}\nversion='^1.0'\n");
+    let cfg = format!("schema=1\n[plugins.a]\n{source}\nadapter='file'\nentry='init.lua'\nbranch='main'\n[plugins.b]\n{source}\nadapter='file'\nentry='init.lua'\nbranch='other'\n[plugins.c]\n{source}\nadapter='file'\nentry='init.lua'\npin=true\n[plugins.d]\n{source}\nadapter='file'\nentry='init.lua'\nversion='^1.0'\n");
     fs::write(&config, &cfg).unwrap();
     events(root, &["sync", "--no-reload"], 0);
     let head = |id: &str| GitRunner::rev_parse_head(&root.join("data/store").join(id)).unwrap();
@@ -148,7 +148,22 @@ fn reviewed_update_validates_the_whole_selection_before_checkout() {
     assert_eq!(head("a"), base);
     assert_eq!(head("b"), latest_b);
 
-    fs::write(repo.join("rex-plugin.toml"), format!("schema=1\nname='b'\n[lua]\nentry='init.lua'\npaths=['.']\n[dependencies.new]\n{source}\n")).unwrap();
+    git(&["switch", "other"]);
+    fs::write(repo.join("rexipe.toml"), "schema=1\nname='b'\n[lua]\nentry='init.lua'\npaths=['.']\n").unwrap();
+    git(&["add", "rexipe.toml"]);
+    git(&["commit", "-m", "add manifest"]);
+    let manifest_plan = preview(&["b"]);
+    apply(&manifest_plan, 0);
+    fs::write(
+        &config,
+        cfg.replace(
+            &format!("[plugins.b]\n{source}\nadapter='file'\nentry='init.lua'"),
+            &format!("[plugins.b]\n{source}\nadapter='native'"),
+        ),
+    )
+    .unwrap();
+    events(root, &["sync", "--no-reload"], 0);
+    fs::write(repo.join("rexipe.toml"), format!("schema=1\nname='b'\n[lua]\nentry='init.lua'\npaths=['.']\n[dependencies.new]\n{source}\nadapter='file'\nentry='init.lua'\n")).unwrap();
     commit("introduce dependency");
     let dependency = preview(&["b"]);
     let before = snapshot();
@@ -170,7 +185,7 @@ fn reviewed_update_validates_the_whole_selection_before_checkout() {
 fn rexume_checkout_and_daemon_have_independent_states() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
-    fs::write(root.join("plugins.toml"), "schema=1\n[plugins.companion]\nsource='git:https://github.com/Entwining/rexume.git'\n[plugins.rexume]\nsource='path:other'\n").unwrap();
+    fs::write(root.join("plugins.toml"), "schema=1\n[plugins.companion]\nsource='git:https://github.com/Entwining/rexume.git'\nadapter='file'\nentry='init.lua'\n[plugins.rexume]\nsource='path:other'\nadapter='file'\nentry='init.lua'\n").unwrap();
     fs::create_dir(root.join("other")).unwrap();
     let snapshot = |installed, state: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_rexipe"))
@@ -266,7 +281,7 @@ fn approval_rejects_changed_second_command_before_running_first() {
             .success());
     }
     let config = |cmd: &str| {
-        fs::write(root.join("plugins.toml"), format!("schema=1\n[plugins.a]\nsource='git:{repo}'\nbuild='touch first'\n[plugins.b]\nsource='git:{repo}'\nbuild='{cmd}'\n[plugins.c]\nsource='git:{repo}'\nbuild='touch unrelated'\n", repo=repo.display())).unwrap()
+        fs::write(root.join("plugins.toml"), format!("schema=1\n[plugins.a]\nsource='git:{repo}'\nadapter='file'\nentry='init.lua'\nbuild='touch first'\n[plugins.b]\nsource='git:{repo}'\nadapter='file'\nentry='init.lua'\nbuild='{cmd}'\n[plugins.c]\nsource='git:{repo}'\nadapter='file'\nentry='init.lua'\nbuild='touch unrelated'\n", repo=repo.display())).unwrap()
     };
     config("echo initial");
     let sync = events(root, &["sync", "--no-reload"], 0);
@@ -340,12 +355,12 @@ fn list_distinguishes_editable_and_linked_declarations() {
     let root = tmp.path();
     fs::write(
         root.join("plugins.toml"),
-        "schema=1\ninclude=['extra.toml']\n[plugins.alpha]\nsource='path:alpha'\n",
+        "schema=1\ninclude=['extra.toml']\n[plugins.alpha]\nsource='path:alpha'\nadapter='file'\nentry='init.lua'\n",
     )
     .unwrap();
     fs::write(
         root.join("managed.toml"),
-        "[plugins.beta]\nsource='path:beta'\n",
+        "[plugins.beta]\nsource='path:beta'\nadapter='file'\nentry='init.lua'\n",
     )
     .unwrap();
     std::os::unix::fs::symlink("managed.toml", root.join("extra.toml")).unwrap();
