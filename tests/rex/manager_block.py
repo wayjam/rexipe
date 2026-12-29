@@ -370,7 +370,9 @@ echo done-building
                 time.sleep(0.05)
             rex('block', 'close', manager)
         deadline = time.monotonic() + 5
-        while 'pin = true' not in cfg.read_text():
+        while ('pin = true' not in cfg.read_text()
+               or any(str(cfg) in cmd and '--json-events pin beta' in cmd
+                      for cmd in run('ps', '-axo', 'command').splitlines())):
             if time.monotonic() > deadline:
                 raise AssertionError('closing manager interrupted write')
             time.sleep(0.05)
