@@ -1,13 +1,46 @@
-# rexipe
+<h1 align="center">rexipe</h1>
 
-### Rex plugins, one lockfile.
+<h3 align="center">Explicit plugin manager for Rex.</h3>
 
-Declare a plugin, sync it, and Rex loads the result. `rexipe` fetches the commit, records it, and writes the Lua. Rex does not clone or build while it starts.
+<p align="center">
+  Declare a plugin once. <code>rexipe</code> pins the commit, records the lockfile, and generates the Lua that Rex loads. Rex starts without cloning or building plugins.
+</p>
 
-[![CI](https://github.com/wayjam/rexipe/actions/workflows/ci.yml/badge.svg)](https://github.com/wayjam/rexipe/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/wayjam/rexipe?label=release)](https://github.com/wayjam/rexipe/releases/latest) [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)<br>
-![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white) ![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black) ![Nix](https://img.shields.io/badge/Nix-5277C3?logo=nixos&logoColor=white)
+<p align="center">
+  <a href="https://github.com/wayjam/rexipe/actions/workflows/ci.yml">
+    <img src="https://github.com/wayjam/rexipe/actions/workflows/ci.yml/badge.svg" alt="CI">
+  </a>
+  <a href="https://github.com/wayjam/rexipe/releases/latest">
+    <img src="https://img.shields.io/github/v/release/wayjam/rexipe?label=release" alt="Release">
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License">
+  </a>
+</p>
 
-**[Install](#install)** · **[Start](#start)** · **[Spec](docs/SPEC.md)** · **[Examples](examples/README.md)**
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white" alt="macOS">
+  <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black" alt="Linux">
+  <img src="https://img.shields.io/badge/Nix-5277C3?logo=nixos&logoColor=white" alt="Nix">
+</p>
+
+<p align="center">
+  <strong><a href="#install">Install</a></strong> ·
+  <strong><a href="#start">Start</a></strong> ·
+  <strong><a href="#features">Features</a></strong> ·
+  <strong><a href="docs/SPEC.md">Spec</a></strong> ·
+  <strong><a href="examples/README.md">Examples</a></strong>
+</p>
+
+## Features
+
+- **Explicit loading.** Every plugin names exactly one `adapter` or `recipe`. `sync` never guesses from the checkout.
+- **Reproducible installs.** `plugins.lock` records commits, tree hashes, build hashes, and recipe hashes. `--locked` fails on drift.
+- **Native Rex blocks.** `rexipe.toml` and recipes can declare binary blocks and Lua blocks, with their own scripts and flavors.
+- **Safe builds.** `sync` never runs build commands. Review `rexipe build --plan` and approve that exact plan.
+- **Recipes.** Add plugins without editing upstream. Use a built-in recipe or a local recipe file.
+- **Recovery.** `rollback` restores the previous lockfile, manifest, and checkouts. `doctor` checks the full install.
+- **Manager.** Use the terminal manager or the Rex Plugins Manager block to inspect, add, and update plugins.
 
 You declare each plugin in `plugins.toml`. `rexipe sync` fetches the code, records the commit, and writes the Lua that Rex loads.
 
