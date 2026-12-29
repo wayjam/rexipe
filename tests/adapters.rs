@@ -465,6 +465,38 @@ fn amber_module_tree_fallback_and_calibration() {
     assert_eq!(res.entry.as_deref(), Some("my_single"));
     assert_eq!(res.name, "alice/my_single.rex");
 
+    // A lua tree whose module name differs from the repository must not load an arbitrary file.
+    let mismatched = TempDir::new().unwrap();
+    fs::create_dir_all(mismatched.path().join("lua")).unwrap();
+    fs::write(mismatched.path().join("lua/bridge.lua"), "return {}\n").unwrap();
+    fs::write(mismatched.path().join("lua/init.lua"), "return { setup = function() end }\n").unwrap();
+    let mismatch = registry.resolve(
+        &PluginId::new("rex-ssh").unwrap(),
+        &dummy_spec("github:hellolib/rex-ssh", AdapterPreference::Auto),
+        mismatched.path(),
+        data.path(),
+        cfg_dir.path(),
+    );
+    assert!(matches!(
+        mismatch,
+        Err(AdapterError::ResolutionFailed {
+            adapter: AdapterKind::Amber,
+            ..
+        })
+    ));
+    let mut explicit = dummy_spec("github:hellolib/rex-ssh", AdapterPreference::Amber);
+    explicit.main = Some("init".to_string());
+    let explicit_res = registry
+        .resolve(
+            &PluginId::new("rex-ssh").unwrap(),
+            &explicit,
+            mismatched.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(explicit_res.entry.as_deref(), Some("init"));
+
     // Dotted main module under rex/ also detects and resolves.
     let dotted_rex = TempDir::new().unwrap();
     fs::create_dir_all(dotted_rex.path().join("rex/pkg")).unwrap();

@@ -304,7 +304,13 @@ pub fn cmd_doctor(paths: &RuntimePaths) -> Result<DoctorReport, RexipeError> {
                                 ));
                                 continue;
                             }
-                            CheckoutStatus::Valid => {}
+                            CheckoutStatus::Valid => {
+                                if lock.find(id).is_none() {
+                                    issues.push(format!(
+                                        "plugin '{id}' has no lock entry; run 'rexipe sync'"
+                                    ));
+                                }
+                            }
                         }
                     }
                     if !root.is_dir() {

@@ -611,7 +611,7 @@ pub fn compute_git_tree_hash(repo: &Path, subdir: Option<&str>) -> Result<String
     let mut hasher = Sha256::new();
     for rel in files {
         let full_path = root.join(&rel);
-        let bytes = fs::read(&full_path).map_err(|e| GitError::CommandFailed {
+        let bytes = tracked_path_bytes(&full_path).map_err(|e| GitError::CommandFailed {
             args: format!("read {}", full_path.display()),
             stderr: e.to_string(),
         })?;
@@ -621,6 +621,23 @@ pub fn compute_git_tree_hash(repo: &Path, subdir: Option<&str>) -> Result<String
         hasher.update(&bytes);
     }
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+fn tracked_path_bytes(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            return Ok(target.as_os_str().as_bytes().to_vec());
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(target.to_string_lossy().into_owned().into_bytes());
+        }
+    }
+    fs::read(path)
 }
 
 fn collect_files(root: &Path, current: &Path, out: &mut Vec<String>) -> Result<(), std::io::Error> {

@@ -90,23 +90,7 @@ fn discover_module_name(
         return Some(id_str.to_string());
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(entries) = fs::read_dir(base) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() && path.join("init.lua").is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    candidates.push(name.to_string());
-                }
-            } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("lua") {
-                if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
-                    candidates.push(stem.to_string());
-                }
-            }
-        }
-    }
-    candidates.sort();
-    candidates.into_iter().next()
+    None
 }
 
 impl PluginAdapter for AmberAdapter {
@@ -143,7 +127,10 @@ impl PluginAdapter for AmberAdapter {
                 root: root.to_path_buf(),
                 reason: match spec.main.as_deref() {
                     Some(main) => format!("module '{main}' not found under {}", base.display()),
-                    None => format!("no Lua module found under {}", base.display()),
+                    None => format!(
+                        "no Lua module matching the plugin id or repository name under {}; set main",
+                        base.display()
+                    ),
                 },
             },
         )?;

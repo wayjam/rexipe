@@ -2,7 +2,7 @@ mod support;
 
 use rexipe::commands::{cmd_doctor, cmd_list, cmd_sync, cmd_update, load_lockfile, RuntimePaths};
 use rexipe::error::RexipeError;
-use rexipe::git::compute_tree_hash;
+use rexipe::git::{compute_git_tree_hash, compute_tree_hash};
 use rexipe::model::source::PluginId;
 use rexipe::release::{current_platform_key, sha256_file};
 use std::fs;
@@ -25,6 +25,69 @@ fn tree_hash_is_deterministic_and_excludes_git_dir() {
     fs::write(dir.path().join("a.lua"), "return 2\n").unwrap();
     let h3 = compute_tree_hash(dir.path()).unwrap();
     assert_ne!(h1, h3);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_tree_hash_reads_symlink_target_instead_of_following_it() {
+    let dir = TempDir::new().unwrap();
+    init_local_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("skills/demo")).unwrap();
+    fs::write(dir.path().join("skills/demo/SKILL.md"), "demo\n").unwrap();
+    fs::create_dir_all(dir.path().join(".claude")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../skills", dir.path().join(".claude/skills")).unwrap();
+    fs::write(dir.path().join("init.lua"), "return {}\n").unwrap();
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-m", "symlink"]);
+
+    let first = compute_git_tree_hash(dir.path(), None).unwrap();
+    let second = compute_git_tree_hash(dir.path(), None).unwrap();
+    assert_eq!(first, second);
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(dir.path().join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink("../skills/demo", dir.path().join(".claude/skills")).unwrap();
+        let changed = compute_git_tree_hash(dir.path(), None).unwrap();
+        assert_ne!(first, changed);
+    }
+}
+
+#[test]
+fn doctor_reports_git_plugin_without_lock_entry() {
+    let upstream = TempDir::new().unwrap();
+    init_local_git_repo(upstream.path());
+    fs::write(upstream.path().join("init.lua"), "return {}\n").unwrap();
+    run_git(upstream.path(), &["add", "."]);
+    run_git(upstream.path(), &["commit", "-m", "init"]);
+
+    let work = TempDir::new().unwrap();
+    let paths = RuntimePaths {
+        config_path: work.path().join("plugins.toml"),
+        lockfile_path: work.path().join("plugins.lock"),
+        data_dir: work.path().join("data"),
+    };
+    fs::write(
+        &paths.config_path,
+        format!(
+            "schema = 1\n[plugins.raw-one]\nsource = \"git:{}\"\n",
+            upstream.path().display()
+        ),
+    )
+    .unwrap();
+    cmd_sync(&paths, false, true).unwrap();
+    fs::remove_file(&paths.lockfile_path).unwrap();
+
+    let report = cmd_doctor(&paths).unwrap();
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.contains("raw-one") && issue.contains("no lock entry")),
+        "{:?}",
+        report.issues
+    );
 }
 
 #[test]
