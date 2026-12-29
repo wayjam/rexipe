@@ -24,7 +24,7 @@
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
         src = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./lua ./tests ];
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./lua ./recipes ./tests ];
         };
         cargoLock.lockFile = ./Cargo.lock;
         nativeCheckInputs = [ pkgs.gitMinimal pkgs.curl pkgs.lua5_1 ];

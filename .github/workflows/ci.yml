@@ -2,11 +2,16 @@ name: CI and release
 on:
   pull_request:
   push:
-    branches: ['**']
+    branches: [main]
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   check:
@@ -20,7 +25,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo +stable test --locked
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo +stable test --locked -- --include-ignored
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Check installer on the runner architecture
         run: |
@@ -36,31 +42,65 @@ jobs:
       - name: Run Lua runtime integration checks
         run: |
           nix shell nixpkgs#lua5_1 -c sh tests/lua/runtime.sh "$PWD/target/debug/rexipe" lua
+          nix shell nixpkgs#lua5_1 -c lua tests/loader_explicit.lua lua/loader.lua "$(mktemp -d)"
       - run: nix flake check --no-update-lock-file
 
   rex-compatibility:
-    runs-on: macos-15
-    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            archive: rex-darwin-arm64.zip
+            sha256: d03d35c9a4f5c390a045e8e47f149b46d44baf1bacae6a1b0db926e8a0dbebfd
+          - os: ubuntu-24.04
+            archive: rex-linux-amd64.zip
+            sha256: ab85c902bfbc138f8b9b118be45494f0118d4eb077ad7e0507d19c1988c70916
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +stable build --locked
       - name: Install Rex 1.1.0-preview.4
         working-directory: ${{ runner.temp }}
         run: |
-          url=https://blob.superlogical.com/download/rex/preview/7d21151e83b8e4add3ca8c690a676058c9d47a90/rex-darwin-arm64.zip
+          url=https://blob.superlogical.com/download/rex/preview/7d21151e83b8e4add3ca8c690a676058c9d47a90/${{ matrix.archive }}
           curl --fail --silent --show-error --location --retry 3 "$url" -o rex.zip
-          printf '%s  rex.zip\n' d03d35c9a4f5c390a045e8e47f149b46d44baf1bacae6a1b0db926e8a0dbebfd | shasum -a 256 -c -
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  rex.zip\n' '${{ matrix.sha256 }}' | sha256sum -c -
+          else
+            printf '%s  rex.zip\n' '${{ matrix.sha256 }}' | shasum -a 256 -c -
+          fi
           unzip -q rex.zip -d rex-preview
           printf '%s\n' "$PWD/rex-preview" >> "$GITHUB_PATH"
       - name: Check Rex compatibility
         run: sh tests/rex/check.sh target/debug/rexipe
 
+  version:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            test "v$version" = "$GITHUB_REF_NAME"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   binary:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, rex-compatibility]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [check, rex-compatibility, version]
     strategy:
       matrix:
         include:
@@ -75,17 +115,28 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Install the musl linker
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          linker=CARGO_TARGET_$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')_LINKER
+          echo "$linker=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo +stable build --release --locked --target "$TARGET"
-      - name: Verify tag and stage executable
+      - name: Verify version and stage executable
         run: |
           exe="target/$TARGET/release/rexipe"
-          test "$("$exe" --version)" = "rexipe ${GITHUB_REF_NAME#v}"
-          sh tests/release/installer.sh "$exe" "${GITHUB_REF_NAME#v}" "$TARGET"
+          test "$("$exe" --version)" = "rexipe $VERSION"
+          sh tests/release/installer.sh "$exe" "$VERSION" "$TARGET"
           mkdir dist
           cp "$exe" "dist/rexipe-$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -95,7 +146,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: binary
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [binary, version]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -111,8 +163,15 @@ jobs:
       - name: Publish verified binaries and versioned installer
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            test -f "dist/rexipe-$target"
+          done
           (cd dist && sha256sum rexipe-* > SHA256SUMS)
-          sed -e "s|^repository=.*|repository='$GITHUB_REPOSITORY'|" \
-              -e "s|^version=.*|version='$GITHUB_REF_NAME'|" install.sh > dist/install.sh
+          sed -e "s|^repository=\${REXIPE_REPO:-}|repository=\${REXIPE_REPO:-$GITHUB_REPOSITORY}|" \
+              -e "s|^version=\${REXIPE_VERSION:-latest}|version=\${REXIPE_VERSION:-v$VERSION}|" \
+              install.sh > dist/install.sh
+          grep -F "repository=\${REXIPE_REPO:-$GITHUB_REPOSITORY}" dist/install.sh
+          grep -F "version=\${REXIPE_VERSION:-v$VERSION}" dist/install.sh
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*

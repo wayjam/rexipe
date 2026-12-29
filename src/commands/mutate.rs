@@ -215,6 +215,7 @@ pub fn cmd_add_with_options(
     cmd_add_apply(paths, source_raw, &options)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_add_declared(
     paths: &RuntimePaths,
     source_raw: &str,

@@ -73,6 +73,7 @@ fn add_plan_detects_native_plugin_and_binds_to_revision() {
 }
 
 #[test]
+#[ignore = "clones github:germsvel/rex-reviewer; Nix builds have no network"]
 fn add_plan_detects_builtin_recipe_and_requires_confirmation() {
     let (_work, paths) = setup_work();
     let upstream = TempDir::new().unwrap();

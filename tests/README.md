@@ -13,7 +13,7 @@ Pass the executable's version as `VERSION` and its release archive target as `TA
 
 ## Check Rex compatibility
 
-The CI job uses the official pinned Rex archive for Apple Silicon. To run locally, put that version of `rex` on `PATH` and run `tests/rex/check.sh`. The runner prints the Rex version and stops on the first failing check. You can run one check directly when debugging:
+The CI job uses the official pinned Rex archives for Apple Silicon and Linux x86_64. To run locally, put that version of `rex` on `PATH` and run `tests/rex/check.sh`. The runner prints the Rex version and stops on the first failing check. You can run one check directly when debugging:
 
 ```sh
 sh tests/rex/examples.sh target/debug/rexipe
