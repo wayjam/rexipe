@@ -1,6 +1,72 @@
 # rexipe v1 specification
 
-This document defines the data contracts, Runtime API v1, and CLI guarantees implemented in `rexipe`.
+This document defines the standard configuration, recipe usage, data contracts, Runtime API v1, and CLI guarantees implemented in `rexipe`.
+
+## Standard usage
+
+A user declaration lives in `$XDG_CONFIG_HOME/rex/plugins.toml`, or in `~/.config/rex/plugins.toml` when `XDG_CONFIG_HOME` is unset. Each `[plugins.<id>]` table names a `source` and exactly one of `adapter` or `recipe`.
+
+`rexipe add <source>` probes the checkout and writes that declaration. The probe reads files. It does not execute plugin Lua or build commands. A repository with `rexipe.toml` is written as `adapter = "native"`. Any other result requires confirmation. `rexipe add --plan --json` returns the proposed declaration and a `plan_hash`. Apply that plan with `rexipe add --yes --expect-plan HASH`.
+
+`rexipe sync` resolves the declaration, updates `plugins.lock`, and writes the loader. It does not infer `adapter`, `main`, `entry`, or `recipe` from the checkout. A missing or contradictory declaration is a config error.
+
+The adapters are:
+
+| Adapter | Required fields | Load |
+| --- | --- | --- |
+| `native` | none | Read `rexipe.toml`. Call the declared `init`, or `M.setup(ctx, opts)` when `init` is omitted and `setup` exists. |
+| `lua-module` | `main` | Resolve `main` in Amber order and call `M.setup(opts, ctx)`. |
+| `root-init` | none | Load root `init.lua` as `plugins.<id>` and call `M.setup(opts)`. |
+| `lua-file` | `entry` | Load the named file with `loadfile`. |
+| `script` | none | Build the checkout. Load no Lua. |
+
+Amber order means `rex/lua/` when that directory exists, otherwise `lua/` when that directory exists, otherwise `rex/<main>.lua`. `rex/lua/` does not fall back to `lua/`.
+
+For example, add `rex-block-swither` from its Git URL:
+
+```sh
+rexipe add git:git@github.com:wayjam/rex-block-swither.git
+```
+
+The resulting declaration is:
+
+```toml
+[plugins.rex-block-swither]
+source = "git:git@github.com:wayjam/rex-block-swither.git"
+adapter = "native"
+```
+
+`opts` is passed to the plugin. `config` names a Lua hook that receives `(ctx, opts, mod)`. `version` and `branch` select the Git target. `pin = true` keeps the locked commit during `update`. `enabled = false` leaves the plugin unloaded.
+
+A native dependency in `rexipe.toml` names its own `adapter` or `recipe`. The dependency rules are the same as a top-level declaration.
+
+## Recipe usage
+
+A recipe describes a repository that does not ship `rexipe.toml`. The recipe uses the same schema as `rexipe.toml` and lives outside the plugin checkout.
+
+```toml
+[plugins.my-plugin]
+source = "github:owner/repo"
+recipe = "builtin:owner/repo"
+```
+
+`builtin:owner/repo` selects a recipe compiled into `rexipe`. The current built-in recipe is `builtin:germsvel/rex-reviewer`. `rexipe add github:germsvel/rex-reviewer` proposes that recipe and waits for confirmation.
+
+`path:recipes/name.toml` selects a file relative to the config directory. The path must be relative, must stay inside that directory, and must name a file.
+
+```toml
+schema = 1
+name = "rex-reviewer"
+
+[lua]
+entry = "rex_reviewer/init.lua"
+paths = ["."]
+init = "setup-options"
+```
+
+The lockfile records `recipe_hash`, the SHA-256 of the recipe text. A normal `sync` updates the hash. `--locked` sync, `doctor`, `build`, and service start reject a changed hash. Changing a recipe therefore requires a normal sync before a locked sync.
+
+A recipe can declare `[lua]`, `[build]`, `[requires]`, `[optional]`, `[dependencies]`, `[[blocks]]`, `[service]`, and `[release.assets]` with the same meaning as `rexipe.toml`. The resolved plugin is loaded as `native`.
 
 ## 1. User configuration (`plugins.toml`)
 
@@ -22,7 +88,7 @@ history_limit = 200
 [plugins.<id>]
 source = "github:<owner>/<repo>[@<subdir>]"
 version = "^1.0.0"
-adapter = "native" # or module, package, file, script. Mutually exclusive with recipe.
+adapter = "native" # or lua-module, root-init, lua-file, script. Mutually exclusive with recipe.
 recipe = "builtin:owner/repo" # or path:relative-file. Mutually exclusive with adapter.
 enabled = true
 pin = false
@@ -54,13 +120,13 @@ Validation rules:
 schema = 1
 
 [[plugin]]
-id = "smart-splits"
-source = "github:rawnly/smart-splits-backend-rex"
+id = "rex-block-swither"
+source = "git:git@github.com:wayjam/rex-block-swither.git"
 subdir = ""
-adapter = "lua-module"
-target = "version:^0.2"
-resolved_version = "0.2.4"
-rev = "a1b2c3d4e5f6789012345678901234567890abcd"
+adapter = "native"
+target = "default"
+resolved_version = "main"
+rev = "9d2bf1028360a8770335846fe963e9399e1c81302892b1da61917e09569448b0"
 tree_hash = "sha256:..."
 build_cmd_hash = ""
 built_rev = ""
