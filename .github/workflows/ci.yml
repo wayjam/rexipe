@@ -41,42 +41,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
-        id: filter
-        with:
-          filters: |
-            docs:
-              - 'README.md'
-              - 'docs/**'
-              - 'LICENSE'
-              - '.github/ISSUE_TEMPLATE/**'
-              - '.github/pull_request_template.md'
-            installer:
-              - 'install.sh'
-              - 'tests/release/installer.sh'
-            nix:
-              - 'flake.nix'
-              - 'flake.lock'
-              - 'nix/**'
-            runtime:
-              - 'src/**'
-              - 'lua/**'
-              - 'recipes/**'
-              - 'examples/**'
-              - 'tests/**'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-            workflow:
-              - '.github/workflows/**'
+          fetch-depth: 2
       - id: eval
         run: |
           event="${{ github.event_name }}"
           mode="${{ github.event.inputs.mode }}"
-          docs="${{ steps.filter.outputs.docs }}"
-          installer="${{ steps.filter.outputs.installer }}"
-          nix="${{ steps.filter.outputs.nix }}"
-          runtime="${{ steps.filter.outputs.runtime }}"
-          workflow="${{ steps.filter.outputs.workflow }}"
 
           docs_only=false
           smoke_only=false
@@ -117,21 +86,53 @@ jobs:
                 needs_nix=true
                 ;;
             esac
-          elif [ "$docs" = "true" ] && [ "$installer" = "false" ] && [ "$nix" = "false" ] && [ "$runtime" = "false" ] && [ "$workflow" = "false" ]; then
-            docs_only=true
-          elif [ "$installer" = "true" ] && [ "$nix" = "false" ] && [ "$runtime" = "false" ] && [ "$workflow" = "false" ]; then
-            smoke_only=true
-            needs_tests=true
-          elif [ "$nix" = "true" ] && [ "$installer" = "false" ] && [ "$runtime" = "false" ] && [ "$workflow" = "false" ]; then
-            needs_nix=true
           else
-            needs_tests=true
-            needs_rex=true
-            if [ "$event" = "push" ] && [ "${{ github.ref_name }}" = "main" ]; then
-              needs_nix=true
+            # Detect changed files
+            if [ "$event" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+              git fetch origin "${{ github.base_ref }}" --depth=1 >/dev/null 2>&1 || true
+              changed_files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+            elif [ "$event" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+              git fetch origin "${{ github.event.before }}" --depth=1 >/dev/null 2>&1 || true
+              changed_files=$(git diff --name-only "${{ github.event.before }}" HEAD 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+            else
+              changed_files="ALL"
             fi
-            if [ "$nix" = "true" ] || [ "$workflow" = "true" ]; then
+
+            has_docs=false
+            has_installer=false
+            has_nix=false
+            has_runtime=false
+            has_workflow=false
+            has_other=false
+
+            for file in $changed_files; do
+              case "$file" in
+                README.md|docs/*|LICENSE|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md) has_docs=true ;;
+                install.sh|tests/release/installer.sh) has_installer=true ;;
+                flake.nix|flake.lock|nix/*) has_nix=true ;;
+                src/*|lua/*|recipes/*|examples/*|tests/*|Cargo.toml|Cargo.lock) has_runtime=true ;;
+                .github/workflows/*) has_workflow=true ;;
+                ALL) has_runtime=true; has_nix=true ;;
+                *) has_other=true ;;
+              esac
+            done
+
+            if [ "$has_docs" = "true" ] && [ "$has_installer" = "false" ] && [ "$has_nix" = "false" ] && [ "$has_runtime" = "false" ] && [ "$has_workflow" = "false" ] && [ "$has_other" = "false" ]; then
+              docs_only=true
+            elif [ "$has_installer" = "true" ] && [ "$has_nix" = "false" ] && [ "$has_runtime" = "false" ] && [ "$has_workflow" = "false" ] && [ "$has_other" = "false" ]; then
+              smoke_only=true
+              needs_tests=true
+            elif [ "$has_nix" = "true" ] && [ "$has_installer" = "false" ] && [ "$has_runtime" = "false" ] && [ "$has_workflow" = "false" ] && [ "$has_other" = "false" ]; then
               needs_nix=true
+            else
+              needs_tests=true
+              needs_rex=true
+              if [ "$event" = "push" ] && [ "${{ github.ref_name }}" = "main" ]; then
+                needs_nix=true
+              fi
+              if [ "$has_nix" = "true" ] || [ "$has_workflow" = "true" ] || [ "$has_other" = "true" ]; then
+                needs_nix=true
+              fi
             fi
           fi
 
