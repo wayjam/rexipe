@@ -83,11 +83,19 @@ fn discover_module_name(
         if has_module(base, &repo_mod) {
             return Some(repo_mod);
         }
+        let underscored = repo_mod.replace('-', "_");
+        if underscored != repo_mod && has_module(base, &underscored) {
+            return Some(underscored);
+        }
     }
 
     let id_str = id.as_str();
     if has_module(base, id_str) {
         return Some(id_str.to_string());
+    }
+    let id_underscored = id_str.replace('-', "_");
+    if id_underscored != id_str && has_module(base, &id_underscored) {
+        return Some(id_underscored);
     }
 
     None

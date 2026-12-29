@@ -497,6 +497,26 @@ fn amber_module_tree_fallback_and_calibration() {
         .unwrap();
     assert_eq!(explicit_res.entry.as_deref(), Some("init"));
 
+    // Hyphenated repo/id resolves underscore-normalized Lua module (e.g. rex-status -> rex_status).
+    let underscored = TempDir::new().unwrap();
+    fs::create_dir_all(underscored.path().join("lua/rex_status")).unwrap();
+    fs::write(
+        underscored.path().join("lua/rex_status/init.lua"),
+        "return { setup = function() end }\n",
+    )
+    .unwrap();
+    let underscored_res = registry
+        .resolve(
+            &PluginId::new("rex-status").unwrap(),
+            &dummy_spec("github:andrew-bierman/rex-status", AdapterPreference::Auto),
+            underscored.path(),
+            data.path(),
+            cfg_dir.path(),
+        )
+        .unwrap();
+    assert_eq!(underscored_res.adapter, AdapterKind::Amber);
+    assert_eq!(underscored_res.entry.as_deref(), Some("rex_status"));
+
     // Dotted main module under rex/ also detects and resolves.
     let dotted_rex = TempDir::new().unwrap();
     fs::create_dir_all(dotted_rex.path().join("rex/pkg")).unwrap();
