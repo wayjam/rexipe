@@ -26,6 +26,7 @@
 
 <p align="center">
   <strong><a href="#install">Install</a></strong> ·
+  <strong><a href="docs/QUICKSTART.md">Quickstart</a></strong> ·
   <strong><a href="#start">Start</a></strong> ·
   <strong><a href="#features">Features</a></strong> ·
   <strong><a href="docs/SPEC.md">Spec</a></strong> ·
@@ -68,6 +69,8 @@ cargo install --locked --path .
 Install Git before you add a remote plugin. Install `curl` before you use a plugin that downloads a release asset.
 
 ## Start
+
+For the full walkthrough from installation to the Manager, read the [Quickstart](docs/QUICKSTART.md).
 
 ```sh
 rexipe init
