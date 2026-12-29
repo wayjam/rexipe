@@ -7,12 +7,12 @@ use std::fmt;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum AdapterKind {
     Native,
-    Module,
-    Package,
-    File,
+    LuaModule,
+    RootInit,
+    LuaFile,
     Script,
 }
 
@@ -20,9 +20,9 @@ impl AdapterKind {
     pub fn as_str(self) -> &'static str {
         match self {
             AdapterKind::Native => "native",
-            AdapterKind::Module => "module",
-            AdapterKind::Package => "package",
-            AdapterKind::File => "file",
+            AdapterKind::LuaModule => "lua-module",
+            AdapterKind::RootInit => "root-init",
+            AdapterKind::LuaFile => "lua-file",
             AdapterKind::Script => "script",
         }
     }
@@ -80,7 +80,7 @@ pub fn validate_plugin_loading(
         }
         (None, Some(_)) => {
             if entry.is_some() {
-                return Err("entry is only valid for adapter = \"file\"".to_string());
+                return Err("entry is only valid for adapter = \"lua-file\"".to_string());
             }
             return Ok(());
         }
@@ -90,28 +90,28 @@ pub fn validate_plugin_loading(
     match adapter {
         AdapterKind::Native => {
             if entry.is_some() {
-                return Err("entry is only valid for adapter = \"file\"".to_string());
+                return Err("entry is only valid for adapter = \"lua-file\"".to_string());
             }
         }
-        AdapterKind::Module => {
+        AdapterKind::LuaModule => {
             if main.map(str::trim).filter(|value| !value.is_empty()).is_none() {
-                return Err("adapter = \"module\" requires main".to_string());
+                return Err("adapter = \"lua-module\" requires main".to_string());
             }
             if entry.is_some() {
-                return Err("entry is only valid for adapter = \"file\"".to_string());
+                return Err("entry is only valid for adapter = \"lua-file\"".to_string());
             }
         }
-        AdapterKind::Package => {
+        AdapterKind::RootInit => {
             if main.is_some() || entry.is_some() {
-                return Err("adapter = \"package\" does not take main or entry".to_string());
+                return Err("adapter = \"root-init\" does not take main or entry".to_string());
             }
         }
-        AdapterKind::File => {
+        AdapterKind::LuaFile => {
             let Some(entry) = entry.map(str::trim).filter(|value| !value.is_empty()) else {
-                return Err("adapter = \"file\" requires entry".to_string());
+                return Err("adapter = \"lua-file\" requires entry".to_string());
             };
             if main.is_some() {
-                return Err("adapter = \"file\" uses entry, not main".to_string());
+                return Err("adapter = \"lua-file\" uses entry, not main".to_string());
             }
             validate_file_entry(entry)?;
         }

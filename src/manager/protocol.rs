@@ -453,7 +453,7 @@ mod tests {
                 "old_lock": {
                     "id": "alpha",
                     "source": "github:example/alpha",
-                    "adapter": "file",
+                    "adapter": "lua-file",
                     "rev": from,
                     "tree_hash": "t1"
                 },

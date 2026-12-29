@@ -32,7 +32,7 @@ fn has_module(base: &Path, name: &str) -> bool {
 
 impl PluginAdapter for ModuleAdapter {
     fn kind(&self) -> AdapterKind {
-        AdapterKind::Module
+        AdapterKind::LuaModule
     }
 
     fn detect(&self, root: &Path) -> bool {
@@ -54,20 +54,20 @@ impl PluginAdapter for ModuleAdapter {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| AdapterError::ResolutionFailed {
                 id: id.clone(),
-                adapter: AdapterKind::Module,
+                adapter: AdapterKind::LuaModule,
                 root: root.to_path_buf(),
-                reason: "adapter = \"module\" requires main".to_string(),
+                reason: "adapter = \"lua-module\" requires main".to_string(),
             })?;
         let base = find_module_lua_base(root).ok_or_else(|| AdapterError::ResolutionFailed {
             id: id.clone(),
-            adapter: AdapterKind::Module,
+            adapter: AdapterKind::LuaModule,
             root: root.to_path_buf(),
             reason: "none of rex/lua, lua, or rex directories exist".to_string(),
         })?;
         if !has_module(&base, main) {
             return Err(AdapterError::ResolutionFailed {
                 id: id.clone(),
-                adapter: AdapterKind::Module,
+                adapter: AdapterKind::LuaModule,
                 root: root.to_path_buf(),
                 reason: format!("module '{main}' not found under {}", base.display()),
             });
@@ -77,7 +77,7 @@ impl PluginAdapter for ModuleAdapter {
         let build_steps = effective_build_steps(spec, None);
         let build_outputs = effective_build_outputs(
             id,
-            AdapterKind::Module,
+            AdapterKind::LuaModule,
             spec,
             root,
             data_dir,
@@ -88,7 +88,7 @@ impl PluginAdapter for ModuleAdapter {
         Ok(ResolvedPlugin {
             id: id.clone(),
             name: plugin_context_name(id, spec),
-            adapter: AdapterKind::Module,
+            adapter: AdapterKind::LuaModule,
             init: Some(spec.init.unwrap_or(InitProtocol::SetupOptionsContext)),
             recipe_hash: None,
             lua_paths: vec![base],

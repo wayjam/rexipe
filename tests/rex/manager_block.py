@@ -171,7 +171,7 @@ echo done-building
     run('git', '-C', raw, '-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial')
     build = "sh staged.sh && printf '%s' '" + "构建" * 40 + " reviewed-tail' >/dev/null"
     config = (f'schema=1\n[plugins.alpha]\nsource="path:{plugin}"\nadapter="native"\n'
-              f'[plugins.beta]\nsource="git:{raw}"\nadapter="file"\nentry="init.lua"\n'
+              f'[plugins.beta]\nsource="git:{raw}"\nadapter="lua-file"\nentry="init.lua"\n'
               f'build={json.dumps(build, ensure_ascii=False)}\n')
     cfg.write_text(config)
     sync('--no-reload')
@@ -244,7 +244,7 @@ echo done-building
         key('up')
         key('d')
         screen('No issues found')
-        cfg.write_text(config + '[plugins.extra]\nsource="path:/no-such-rexipe-example"\nadapter="file"\nentry="init.lua"\n')
+        cfg.write_text(config + '[plugins.extra]\nsource="path:/no-such-rexipe-example"\nadapter="lua-file"\nentry="init.lua"\n')
         key('d')
         screen('not installed')
         cfg.write_text(config)

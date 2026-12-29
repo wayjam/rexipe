@@ -11,7 +11,7 @@ pub struct PackageAdapter;
 
 impl PluginAdapter for PackageAdapter {
     fn kind(&self) -> AdapterKind {
-        AdapterKind::Package
+        AdapterKind::RootInit
     }
 
     fn detect(&self, root: &Path) -> bool {
@@ -29,16 +29,16 @@ impl PluginAdapter for PackageAdapter {
         if !root.join("init.lua").is_file() {
             return Err(AdapterError::ResolutionFailed {
                 id: id.clone(),
-                adapter: AdapterKind::Package,
+                adapter: AdapterKind::RootInit,
                 root: root.to_path_buf(),
-                reason: "adapter = \"package\" requires root init.lua".to_string(),
+                reason: "adapter = \"root-init\" requires root init.lua".to_string(),
             });
         }
         let entry = format!("plugins.{id}");
         let build_steps = effective_build_steps(spec, None);
         let build_outputs = effective_build_outputs(
             id,
-            AdapterKind::Package,
+            AdapterKind::RootInit,
             spec,
             root,
             data_dir,
@@ -49,7 +49,7 @@ impl PluginAdapter for PackageAdapter {
         Ok(ResolvedPlugin {
             id: id.clone(),
             name: plugin_context_name(id, spec),
-            adapter: AdapterKind::Package,
+            adapter: AdapterKind::RootInit,
             init: Some(spec.init.unwrap_or(InitProtocol::SetupOptions)),
             recipe_hash: None,
             lua_paths: Vec::new(),

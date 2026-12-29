@@ -45,7 +45,7 @@ Validation rules:
 - A Git source can declare `version` for a Git ref or SemVer expression, or `branch` for an exact remote branch name. The fields are mutually exclusive. `branch` resolves only `refs/remotes/origin/<name>`. Omit both fields to follow the default branch.
 - `build` accepts a shell command or a nonempty array of shell commands. An array cannot contain blank commands. The declaration overrides the plugin's build commands. Use `build = ""` to disable them.
 - `path:` sources never enter `plugins.lock` and never execute `build`.
-- Each plugin names exactly one of `adapter` or `recipe`. `module` requires `main`. `file` requires `entry`. `sync` does not infer these fields from the checkout.
+- Each plugin names exactly one of `adapter` or `recipe`. `lua-module` requires `main`. `lua-file` requires `entry`. `sync` does not infer these fields from the checkout.
 - `recipe` is `builtin:owner/repo` or `path:` plus a file relative to the config directory. The path must stay inside that directory.
 
 ## 2. Lockfile (`plugins.lock`)
@@ -57,7 +57,7 @@ schema = 1
 id = "smart-splits"
 source = "github:rawnly/smart-splits-backend-rex"
 subdir = ""
-adapter = "module"
+adapter = "lua-module"
 target = "version:^0.2"
 resolved_version = "0.2.4"
 rev = "a1b2c3d4e5f6789012345678901234567890abcd"
@@ -166,10 +166,10 @@ If `[lua].init` is omitted, the loader calls `M.setup(ctx, opts)` when `setup` e
 - During initialization and teardown, `rex.unbind` can remove only bindings the plugin registered. After teardown or failed initialization, the loader removes the plugin's remaining bindings when `rex.unbind` is available. The loader restores the native functions after each call, including on error. Later callbacks run outside this protection.
 - `script_dir()` handles both `@<path>` and Rex Lua VM paths without a leading `@`.
 - Runtime registry state persists in `_G.__rexipe_runtime` across `dofile` reloads so `pm.teardown()` runs on `rex config reload`.
-- Before any plugin loads, registration rejects duplicate plugin IDs and top-level Lua module namespace collisions. Registration compares the first dot-separated component of each plugin entry (stored in `module_prefixes`) against `"rexipe"`, other plugins' prefixes, `package.loaded`, and `package.preload`. `file` plugins load via `loadfile` and do not claim a `package.loaded` namespace. `package` plugins load as `plugins.<id>`.
+- Before any plugin loads, registration rejects duplicate plugin IDs and top-level Lua module namespace collisions. Registration compares the first dot-separated component of each plugin entry (stored in `module_prefixes`) against `"rexipe"`, other plugins' prefixes, `package.loaded`, and `package.preload`. `lua-file` plugins load via `loadfile` and do not claim a `package.loaded` namespace. `root-init` plugins load as `plugins.<id>`.
 - `pm.teardown()` unloads loaded plugins in reverse load order, invokes `M.teardown(ctx)` inside `pcall`, clears each plugin's `module_prefixes` from `package.loaded`, removes only the `package.path` entries that `loader.lua` added, clears the runtime registry, and removes `package.loaded.rexipe` when it still points to the loader API table.
 - Each plugin `ctx` provides `id`, `name` (`owner/repo` or `owner/repo@subdir` for GitHub sources, otherwise `id`), `adapter`, `dir` (repository checkout root), `module_dir` (plugin root, which equals `<checkout_dir>/<subdir>` for `@subdir` sources), `plugin_dir` (alias of `module_dir`), `commit` (locked Git commit SHA, or `nil` for local and `dev` plugins), `data_dir`, `bin_dir`, `rex`, and `rexipe`.
-- `module` adapter resolution matches Amber's order inside `module_dir`: `rex/lua/` if that directory exists (never falling back to `lua/`), otherwise `lua/` if that directory exists, otherwise `rex/` for single-file `rex/<main>.lua` plugins.
+- `lua-module` adapter resolution matches Amber's order inside `module_dir`: `rex/lua/` if that directory exists (never falling back to `lua/`), otherwise `lua/` if that directory exists, otherwise `rex/` for single-file `rex/<main>.lua` plugins.
 - Each plugin load (including `require` or `loadfile`, adapter setup, `blocks`, and `config_file`) runs inside `pcall`. If a required dependency in `dependencies` is not `"loaded"`, the dependent plugin transitions to `"blocked"` without running. If a plugin fails during loading, the loader sets its state to `"failed"`, records its error message, and cleans up its loaded modules and added paths.
 - When `runtime.strict` is `false` (default), load failures log via `rex.log("error", ...)` and `pm.load()` returns `false` without aborting `init.lua`. When `runtime.strict` is `true` or `pm.load(path, { strict = true })` is called, failures raise an error so `rex config check` and `rex config reload` report them.
 - When `runtime.ui_actions` is enabled and `rex.action` is available, `ui.lua` registers Command Palette actions (`rexipe_open`, `rexipe_sync`, `rexipe_doctor`, plus `rexipe_add` and `rexipe_update` when `config_readonly` is false). `rexipe_open` opens `com.rexipe.manager` when the creator is available, otherwise it runs `rexipe manager` in a floating terminal. The native Block and terminal Manager share a Rust state machine. The Block exchanges view snapshots with `rexipe manager --stdio` over a separate versioned NDJSON protocol. Both managers run confirmed writes in separate Unix process groups.
@@ -182,7 +182,7 @@ During `pm.load()`, `loader.lua` registers the Runtime API v1 table as `package.
 
 Plugins can consume other plugins in two ways:
 - Standard Lua `require("<module>")` and `require("<module>.<submodule>")` for plugins that expose Lua modules under `lua_paths`.
-- Runtime API lookup by plugin ID via `require("rexipe")` or `ctx.rexipe`, which works across all adapters including `file` plugins and plugins whose ID differs from their Lua module name.
+- Runtime API lookup by plugin ID via `require("rexipe")` or `ctx.rexipe`, which works across all adapters including `lua-file` plugins and plugins whose ID differs from their Lua module name.
 
 Plugin states reported by the registry:
 - `"registered"`: declared in `manifest.plugins` and queued to load.

@@ -11,7 +11,7 @@ pub struct FileAdapter;
 
 impl PluginAdapter for FileAdapter {
     fn kind(&self) -> AdapterKind {
-        AdapterKind::File
+        AdapterKind::LuaFile
     }
 
     fn detect(&self, _root: &Path) -> bool {
@@ -33,9 +33,9 @@ impl PluginAdapter for FileAdapter {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| AdapterError::ResolutionFailed {
                 id: id.clone(),
-                adapter: AdapterKind::File,
+                adapter: AdapterKind::LuaFile,
                 root: root.to_path_buf(),
-                reason: "adapter = \"file\" requires entry".to_string(),
+                reason: "adapter = \"lua-file\" requires entry".to_string(),
             })?;
         let path = Path::new(entry);
         if path.is_absolute()
@@ -47,7 +47,7 @@ impl PluginAdapter for FileAdapter {
         {
             return Err(AdapterError::ResolutionFailed {
                 id: id.clone(),
-                adapter: AdapterKind::File,
+                adapter: AdapterKind::LuaFile,
                 root: root.to_path_buf(),
                 reason: format!("entry must be a relative .lua path without '..': '{entry}'"),
             });
@@ -55,7 +55,7 @@ impl PluginAdapter for FileAdapter {
         if !root.join(entry).is_file() {
             return Err(AdapterError::ResolutionFailed {
                 id: id.clone(),
-                adapter: AdapterKind::File,
+                adapter: AdapterKind::LuaFile,
                 root: root.to_path_buf(),
                 reason: format!("entry '{entry}' not found"),
             });
@@ -64,7 +64,7 @@ impl PluginAdapter for FileAdapter {
         let build_steps = effective_build_steps(spec, None);
         let build_outputs = effective_build_outputs(
             id,
-            AdapterKind::File,
+            AdapterKind::LuaFile,
             spec,
             root,
             data_dir,
@@ -75,7 +75,7 @@ impl PluginAdapter for FileAdapter {
         Ok(ResolvedPlugin {
             id: id.clone(),
             name: plugin_context_name(id, spec),
-            adapter: AdapterKind::File,
+            adapter: AdapterKind::LuaFile,
             init: spec.init,
             recipe_hash: None,
             lua_paths: vec![root.to_path_buf()],

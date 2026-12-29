@@ -61,7 +61,7 @@ schema = 1
 
 [plugins.smart-splits]
 source = "github:rawnly/smart-splits-backend-rex"
-adapter = "module"
+adapter = "lua-module"
 main = "smart-splits-rex"
 version = "^0.2"
 opts = { resize_amount = 3 }
@@ -137,9 +137,9 @@ A native `rexipe.toml` accepts the same list in `[build].cmd`. Each step starts 
 Every plugin declaration names exactly one of `adapter` or `recipe`. `sync`, `update`, `lock`, and the loader do not guess a loading method from the checkout.
 
 1. `native` reads `rexipe.toml`. If the manifest names a Lua entry, the default call is `M.setup(ctx, opts)` unless `[lua].init` says otherwise. It also supports `[[blocks]]` (Rex 1.1+ `rex.block_type` Lua blocks and `rex.plugin` binary blocks), opt-in `[service]` / `[events]`, `[release.assets."<os>-<arch>"]` (SHA-256 verified prebuilt binaries under `$BIN_DIR/`), and transitive `[dependencies.<id>]`. Each dependency must also name `adapter` or `recipe`.
-2. `module` requires `main` and resolves that module in Amber order: `rex/lua/`, then `lua/`, then `rex/` for single-file `rex/<main>.lua` plugins. It calls `M.setup(opts, ctx)`.
-3. `package` loads root `init.lua` as `plugins.<id>` and calls `M.setup(opts)`.
-4. `file` requires `entry` and loads that Lua file with `loadfile`.
+2. `lua-module` requires `main` and resolves that module in Amber order: `rex/lua/`, then `lua/`, then `rex/` for single-file `rex/<main>.lua` plugins. It calls `M.setup(opts, ctx)`.
+3. `root-init` loads root `init.lua` as `plugins.<id>` and calls `M.setup(opts)`.
+4. `lua-file` requires `entry` and loads that Lua file with `loadfile`.
 5. `script` manages a build-only checkout and loads no Lua.
 
 A recipe uses the same schema as `rexipe.toml` and lives outside the plugin checkout. `recipe = "builtin:germsvel/rex-reviewer"` selects the built-in recipe. `recipe = "path:recipes/name.toml"` selects a file under the config directory. The lockfile records the recipe content hash.
@@ -154,7 +154,7 @@ Translate each `amber.setup({ plugins = { ... } })` entry into a `[plugins.<id>]
 
 | Amber field | rexipe field | Notes |
 | :--- | :--- | :--- |
-| `"owner/repo"` | `source = "github:owner/repo"` and `adapter = "module"` | Choose a lowercase `[a-z0-9._-]` plugin `<id>` and set `main` |
+| `"owner/repo"` | `source = "github:owner/repo"` and `adapter = "lua-module"` | Choose a lowercase `[a-z0-9._-]` plugin `<id>` and set `main` |
 | `subdir = "panes/picker"` | `source = "github:owner/repo@panes/picker"` | Set `main` when the module name differs from the directory name; `ctx.dir` points to the checkout root and `ctx.module_dir` points to the subdirectory |
 | `path = "/abs/path"` | `source = "path:/abs/path"` | Local plugins are never locked or built |
 | `main = "foo"` | `main = "foo"` | Supports dotted modules and single-file `rex/<main>.lua` plugins |
@@ -181,14 +181,14 @@ schema = 1
 
 [plugins.rex-annotation]
 source = "github:arrokh/rex-annotation"
-adapter = "module"
+adapter = "lua-module"
 main = "rex-annotation"
 version = "<40-char commit from amber-lock.json>"
 opts = { key = "ctrl+h>r" }
 
 [plugins.agent-roadmap]
 source = "github:me/mono-rex@panes/roadmap"
-adapter = "module"
+adapter = "lua-module"
 main = "agent-roadmap"
 version = "^1.2.0"
 ```
@@ -223,7 +223,7 @@ Author contract:
 - Declare optional plugin IDs under `[optional] plugins = [...]`. Present optional plugins load before their consumers, and cycles through present optional plugins fail sync. Missing or disabled optional plugins do not block loading.
 - Query runtime state with `has(id)`, `is_loaded(id)`, `get(id)`, `require(id)`, `status(id)` (returns `state, err`, or `nil` for an unknown ID), `info(id)` (returns a snapshot with `id`, `state`, `error`, `version` from native `rexipe.toml` or a recipe, `entry`, `adapter`, `dependencies`, `optional`, `plugin_dir`, and `data_dir`), and `list()`.
 - Registry states are `"registered"`, `"loading"`, `"loaded"`, `"failed"`, `"blocked"`, `"disabled"`, and `"pending_build"`. `pm.teardown()` unloads plugins in reverse load order and clears the registry.
-- Keep each plugin's first dot-separated Lua module component unique. `package` plugins load as `plugins.<id>` and `file` plugins load with `loadfile`. `loader.lua` rejects namespace collisions before running any plugin `setup`.
+- Keep each plugin's first dot-separated Lua module component unique. `root-init` plugins load as `plugins.<id>` and `lua-file` plugins load with `loadfile`. `loader.lua` rejects namespace collisions before running any plugin `setup`.
 
 Try [the example plugins](examples/README.md) with a temporary Rex configuration.
 

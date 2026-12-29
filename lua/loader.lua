@@ -239,11 +239,11 @@ local function apply_init(plugin, mod, ctx, opts)
   local adapter = plugin.adapter
   if adapter == "native" then
     call_setup(mod, "setup-context-options", ctx, opts, false)
-  elseif adapter == "module" then
+  elseif adapter == "lua-module" then
     call_setup(mod, "setup-options-context", ctx, opts, false)
-  elseif adapter == "package" then
+  elseif adapter == "root-init" then
     call_setup(mod, "setup-options", ctx, opts, false)
-  elseif adapter == "file" then
+  elseif adapter == "lua-file" then
     if type(mod) == "function" then
       mod(opts, ctx)
     elseif type(mod) == "table" and type(mod.setup) == "function" then
@@ -530,11 +530,11 @@ end
 local function load_single_plugin(record)
   local plugin = record.plugin
   add_lua_paths(plugin.lua_paths, record.paths)
-  if plugin.adapter == "package" then
+  if plugin.adapter == "root-init" then
     record.package_searcher = install_package_searcher(plugin)
   end
   local adapter = plugin.adapter
-  if adapter ~= "native" and adapter ~= "module" and adapter ~= "package" and adapter ~= "file" and adapter ~= "script" then
+  if adapter ~= "native" and adapter ~= "lua-module" and adapter ~= "root-init" and adapter ~= "lua-file" and adapter ~= "script" then
     error("unknown adapter '" .. tostring(adapter) .. "'")
   end
 
@@ -557,7 +557,7 @@ local function load_single_plugin(record)
   local opts = plugin.opts or {}
 
   local mod = nil
-  if adapter == "file" then
+  if adapter == "lua-file" then
     if type(plugin.entry) ~= "string" or #plugin.entry == 0 or type(plugin.plugin_dir) ~= "string" then
       error("file adapter requires entry")
     end
@@ -568,7 +568,7 @@ local function load_single_plugin(record)
       error("failed to load '" .. init_file .. "': " .. tostring(load_err))
     end
     mod = chunk(ctx, opts)
-  elseif adapter == "package" then
+  elseif adapter == "root-init" then
     record.load_phase = "require"
     mod = require(plugin.entry)
   elseif adapter ~= "script" and type(plugin.entry) == "string" and #plugin.entry > 0 then

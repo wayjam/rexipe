@@ -108,7 +108,7 @@ fn add_non_native_requires_confirmation_or_yes_with_expect_plan() {
         ..Default::default()
     };
     let plan = cmd_add_plan(&paths, &source, &options).unwrap();
-    assert_eq!(plan.adapter, Some(AdapterKind::Module));
+    assert_eq!(plan.adapter, Some(AdapterKind::LuaModule));
     assert_eq!(plan.main, Some("status_mod".to_string()));
     assert!(plan.requires_confirmation);
 
@@ -134,7 +134,7 @@ fn add_non_native_requires_confirmation_or_yes_with_expect_plan() {
 
     let parsed = load_user_config(&paths.config_path).unwrap();
     let item = parsed.plugins.get(&PluginId::new("status-mod").unwrap()).unwrap();
-    assert_eq!(item.adapter, Some(AdapterKind::Module));
+    assert_eq!(item.adapter, Some(AdapterKind::LuaModule));
     assert_eq!(item.main.as_deref(), Some("status_mod"));
 }
 
@@ -185,7 +185,7 @@ fn add_declared_writes_explicit_fields_and_syncs() {
     run_git(upstream.path(), &["commit", "-m", "v1"]);
 
     let decl = PluginDeclaration {
-        adapter: Some(AdapterKind::File),
+        adapter: Some(AdapterKind::LuaFile),
         recipe: None,
         main: None,
         entry: Some("raw_entry.lua".into()),
@@ -206,7 +206,7 @@ fn add_declared_writes_explicit_fields_and_syncs() {
 
     let parsed = load_user_config(&paths.config_path).unwrap();
     let raw = parsed.plugins.get(&PluginId::new("raw-plugin").unwrap()).unwrap();
-    assert_eq!(raw.adapter, Some(AdapterKind::File));
+    assert_eq!(raw.adapter, Some(AdapterKind::LuaFile));
     assert_eq!(raw.entry.as_deref(), Some("raw_entry.lua"));
     assert_eq!(raw.init, Some(InitProtocol::ExecuteOnly));
 }
@@ -218,7 +218,7 @@ fn config_edit_add_plugin_declaration_preserves_surrounding_toml_and_validates()
     let source: PluginSource = "github:owner/my-plugin".parse().unwrap();
     let target = VersionTarget::Default;
     let decl = PluginDeclaration {
-        adapter: Some(AdapterKind::Module),
+        adapter: Some(AdapterKind::LuaModule),
         recipe: None,
         main: Some("my_plugin".into()),
         entry: None,
@@ -226,7 +226,7 @@ fn config_edit_add_plugin_declaration_preserves_surrounding_toml_and_validates()
     };
     let toml = add_plugin_declaration(initial, &id, &source, &target, None, &decl).unwrap();
     assert!(toml.contains("# Header"));
-    assert!(toml.contains("adapter = \"module\""));
+    assert!(toml.contains("adapter = \"lua-module\""));
     assert!(toml.contains("main = \"my_plugin\""));
     assert!(toml.contains("init = \"setup-options-context\""));
 

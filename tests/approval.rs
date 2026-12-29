@@ -338,7 +338,7 @@ fn add_sync_update_and_failed_build_report_pending_builds_and_command() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = \"echo built-a\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild = \"echo built-a\"\n",
             upstream_a.path().display()
         ),
     )
@@ -355,7 +355,7 @@ fn add_sync_update_and_failed_build_report_pending_builds_and_command() {
         None,
         Some("echo failing-step >&2; exit 7"),
         &rexipe::config_edit::PluginDeclaration {
-            adapter: Some(rexipe::model::ir::AdapterKind::File),
+            adapter: Some(rexipe::model::ir::AdapterKind::LuaFile),
             recipe: None,
             main: None,
             entry: Some("init.lua".into()),
@@ -385,11 +385,11 @@ fn build_command_validation_rejects_empty_and_blank_step_lists() {
     use rexipe::model::plugin_manifest::NativePluginManifest;
 
     for bad_toml in [
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = []\n",
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = [\"\"]\n",
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = [\"echo ok\", \"   \"]\n",
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = [\"echo ok\", \"bad\\u0000cmd\"]\n",
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = \"bad\\u0000cmd\"\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild = []\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild = [\"\"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild = [\"echo ok\", \"   \"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild = [\"echo ok\", \"bad\\u0000cmd\"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild = \"bad\\u0000cmd\"\n",
     ] {
         assert!(UserConfig::parse_toml(bad_toml).is_err(), "{bad_toml}");
         assert!(PluginFragment::parse_toml(bad_toml).is_err(), "{bad_toml}");
@@ -408,11 +408,11 @@ fn build_command_validation_rejects_empty_and_blank_step_lists() {
     }
 
     assert!(UserConfig::parse_toml(
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = \"\"\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild = \"\"\n",
     )
     .is_ok());
     assert!(UserConfig::parse_toml(
-        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild = [\"cargo build\", \"npm ci\"]\n",
+        "schema = 1\n[plugins.a]\nsource = \"git:/tmp/r\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild = [\"cargo build\", \"npm ci\"]\n",
     )
     .is_ok());
     assert!(NativePluginManifest::parse_toml(

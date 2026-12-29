@@ -89,13 +89,13 @@ opts = { note = "configured" }
 
 [plugins.raw-one]
 source = "path:$sandbox/plugins/raw-one"
-adapter = "file"
+adapter = "lua-file"
 entry = "init.lua"
 opts = { label = "alpha" }
 
 [plugins.raw-two]
 source = "path:$sandbox/plugins/raw-two"
-adapter = "file"
+adapter = "lua-file"
 entry = "init.lua"
 opts = { label = "beta" }
 
@@ -409,13 +409,13 @@ strict = true
 [plugins.single-tool]
 source = "git:$sandbox/amber-mono@panes/single"
 version = "$AMBER_TAG_COMMIT"
-adapter = "module"
+adapter = "lua-module"
 main = "single_tool"
 opts = { greeting = "hello-amber" }
 
 [plugins.amber-local]
 source = "path:$sandbox/plugins/amber-local"
-adapter = "module"
+adapter = "lua-module"
 main = "local_only"
 opts = { flag = true }
 EOF
@@ -455,9 +455,9 @@ if [ "$mode" = rex ]; then
   mkdir -p "$keys"
   cat > "$keys/manifest.lua" <<EOF
 return { plugins = {
-  { id = "first", adapter = "file", entry = "init.lua", plugin_dir = "$keys" },
+  { id = "first", adapter = "lua-file", entry = "init.lua", plugin_dir = "$keys" },
   { id = "second", adapter = "script", config_file = "$keys/hook.lua" },
-  { id = "broken", adapter = "file", entry = "init.lua", plugin_dir = "$keys" },
+  { id = "broken", adapter = "lua-file", entry = "init.lua", plugin_dir = "$keys" },
 } }
 EOF
   cat > "$keys/init.lua" <<'EOF'
@@ -587,12 +587,12 @@ cat > "$obs/manifest.lua" <<EOF
 return {
   inactive = { disabled_plug = "disabled", pending_plug = "pending_build" },
   plugins = {
-    { id = "slow", adapter = "file", entry = "init.lua", plugin_dir = "$obs/slow" },
-    { id = "fast", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fast" },
-    { id = "fail-setup", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fail_setup" },
-    { id = "fail-require", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fail_require" },
-    { id = "blocked-dep", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fast", dependencies = { "fail-setup" } },
-    { id = "third-party", adapter = "file", entry = "init.lua", plugin_dir = "$obs/third_party" },
+    { id = "slow", adapter = "lua-file", entry = "init.lua", plugin_dir = "$obs/slow" },
+    { id = "fast", adapter = "lua-file", entry = "init.lua", plugin_dir = "$obs/fast" },
+    { id = "fail-setup", adapter = "lua-file", entry = "init.lua", plugin_dir = "$obs/fail_setup" },
+    { id = "fail-require", adapter = "lua-file", entry = "init.lua", plugin_dir = "$obs/fail_require" },
+    { id = "blocked-dep", adapter = "lua-file", entry = "init.lua", plugin_dir = "$obs/fast", dependencies = { "fail-setup" } },
+    { id = "third-party", adapter = "lua-file", entry = "init.lua", plugin_dir = "$obs/third_party" },
   },
 }
 EOF
@@ -654,7 +654,7 @@ assert(inactive.load_ms == nil and inactive.timing_source == nil and #inactive.a
 if "$mode" == "rex" then
   local fail_only = "$obs/fail_only_manifest.lua"
   local f = assert(io.open(fail_only, "w"))
-  f:write('return { plugins = { { id = "fail-setup", adapter = "file", entry = "init.lua", plugin_dir = "$obs/fail_setup" } } }\n')
+  f:write('return { plugins = { { id = "fail-setup", adapter = "lua-file", entry = "init.lua", plugin_dir = "$obs/fail_setup" } } }\n')
   f:close()
   local before = rex.action
   local ok2 = pm.load(fail_only)

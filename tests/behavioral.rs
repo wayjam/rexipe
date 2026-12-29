@@ -24,7 +24,7 @@ fn dummy_resolved(id: &str, deps: &[&str]) -> ResolvedPlugin {
     ResolvedPlugin {
         id: PluginId::new(id).unwrap(),
         name: id.to_string(),
-        adapter: AdapterKind::File,
+        adapter: AdapterKind::LuaFile,
         init: None,
         recipe_hash: None,
         lua_paths: vec![PathBuf::from(format!("/tmp/{id}"))],
@@ -250,12 +250,12 @@ fn e2e_sync_merges_manifest_and_user_deps_into_manifest_load_order() {
              deps = [\"m-middle\"]\n\
              [plugins.m-middle]\n\
              source = \"path:{}\"\n\
-             adapter = \"file\"\n\
+             adapter = \"lua-file\"\n\
              entry = \"init.lua\"\n\
              deps = [\"z-base\"]\n\
              [plugins.z-base]\n\
              source = \"path:{}\"\n\
-             adapter = \"file\"\n\
+             adapter = \"lua-file\"\n\
              entry = \"init.lua\"\n",
             consumer_dir.display(),
             middle_dir.display(),
@@ -294,7 +294,7 @@ fn sync_emits_ui_lua_and_runtime_meta_with_readonly_detection() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[settings]\nui_actions = false\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[settings]\nui_actions = false\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             plugin_dir.display()
         ),
     )
@@ -325,7 +325,7 @@ fn sync_emits_ui_lua_and_runtime_meta_with_readonly_detection() {
         fs::write(
             &target_cfg,
             format!(
-                "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+                "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
                 plugin_dir.display()
             ),
         )
@@ -371,7 +371,7 @@ fn cmd_list_returns_enriched_ui_metadata_for_picker() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.base]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\nversion = \"^1.0.0\"\n",
+            "schema = 1\n[plugins.base]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"native\"\nversion = \"^1.0.0\"\n",
             base_dir.display(),
             upstream.path().display()
         ),
@@ -417,7 +417,7 @@ fn strict_setting_emits_true_in_manifest_runtime() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[settings]\nstrict = true\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[settings]\nstrict = true\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             plugin_dir.display()
         ),
     )
@@ -459,7 +459,7 @@ fn build_override_gitignored_artifacts_do_not_drift_locked_sync() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\nadapter = \"module\"\nmain = \"node-plugin\"\n",
+            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\nadapter = \"lua-module\"\nmain = \"node-plugin\"\n",
             upstream.path().display()
         ),
     )
@@ -475,7 +475,7 @@ fn build_override_gitignored_artifacts_do_not_drift_locked_sync() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\nadapter = \"module\"\nmain = \"node-plugin\"\nbuild = \"mkdir -p node_modules && touch node_modules/.ok\"\n",
+            "schema = 1\n[plugins.node-plugin]\nsource = \"git:{}\"\nadapter = \"lua-module\"\nmain = \"node-plugin\"\nbuild = \"mkdir -p node_modules && touch node_modules/.ok\"\n",
             upstream.path().display()
         ),
     )
@@ -1132,7 +1132,7 @@ fn outdated_dry_run_and_flag_toggles_work_without_side_effects() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nversion = \"^1.0\"\n",
+            "schema = 1\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nversion = \"^1.0\"\n",
             upstream.path().display()
         ),
     )

@@ -197,7 +197,7 @@ fn marked_update_requires_reading_the_full_preview_before_apply() {
         "entries": [{
             "id":"alpha", "source":"github:example/alpha", "target":"branch:main",
             "old_head":"a".repeat(40), "new_head":"b".repeat(40), "resolved_version":"main",
-            "old_lock":{"id":"alpha", "source":"github:example/alpha", "adapter":"file", "rev":"a".repeat(40), "tree_hash":"tree"},
+            "old_lock":{"id":"alpha", "source":"github:example/alpha", "adapter":"lua-file", "rev":"a".repeat(40), "tree_hash":"tree"},
             "non_fast_forward":true, "commits":["abc change"], "stat":"2 files changed"
         }]
     })).unwrap();
@@ -1052,7 +1052,7 @@ fn scoped_build_review_tracks_new_and_changed_pending_builds_across_refresh_and_
         "entries": [{
             "id":"existing", "source":"github:example/existing", "target":"branch:main",
             "old_head":"1111111111111111", "new_head":"2222222222222222", "resolved_version":"v2.0.0",
-            "old_lock":{"id":"existing", "source":"github:example/existing", "adapter":"file", "rev":"1111111111111111", "tree_hash":"tree"},
+            "old_lock":{"id":"existing", "source":"github:example/existing", "adapter":"lua-file", "rev":"1111111111111111", "tree_hash":"tree"},
             "non_fast_forward":false, "commits":["feat: change"], "stat":"1 file changed"
         }]
     })).unwrap();
@@ -1311,7 +1311,7 @@ fn history_view_details_and_targeted_restore_confirm_flow() {
         id: PluginId::new("alpha").unwrap(),
         source: PluginSource::from_str("github:example/alpha").unwrap(),
         subdir: String::new(),
-        adapter: AdapterKind::File,
+        adapter: AdapterKind::LuaFile,
         recipe_hash: None,
         resolved_version: "1.0.0".into(),
         rev: "1111111111111111111111111111111111111111".into(),

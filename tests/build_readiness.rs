@@ -500,7 +500,7 @@ fn build_output_boundary_validation_rejects_unsafe_paths() {
             "manifest should reject bad output '{bad}'"
         );
         let cfg = format!(
-            "schema = 1\n[plugins.bad]\nsource = \"git:/tmp/repo\"\nadapter = \"file\"\nentry = \"init.lua\"\nbuild_outputs = [\"{}\"]\n",
+            "schema = 1\n[plugins.bad]\nsource = \"git:/tmp/repo\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbuild_outputs = [\"{}\"]\n",
             bad.replace('\\', "\\\\")
         );
         assert!(

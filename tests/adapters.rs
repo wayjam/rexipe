@@ -79,7 +79,7 @@ fn adapter_registry_resolves_explicit_adapters_and_rejects_missing_selection() {
     )
     .unwrap();
 
-    let mut module_spec = dummy_spec("github:alice/my-mod", AdapterKind::Module);
+    let mut module_spec = dummy_spec("github:alice/my-mod", AdapterKind::LuaModule);
     module_spec.main = Some("my-mod".to_string());
     let amber_res = registry
         .resolve(
@@ -90,14 +90,14 @@ fn adapter_registry_resolves_explicit_adapters_and_rejects_missing_selection() {
             cfg_dir.path(),
         )
         .unwrap();
-    assert_eq!(amber_res.adapter, AdapterKind::Module);
+    assert_eq!(amber_res.adapter, AdapterKind::LuaModule);
     assert_eq!(amber_res.lua_paths, vec![amber_dir.path().join("rex/lua")]);
     assert_eq!(amber_res.entry.as_deref(), Some("my-mod"));
     assert_eq!(amber_res.init, Some(InitProtocol::SetupOptionsContext));
 
     let raw_dir = TempDir::new().unwrap();
     fs::write(raw_dir.path().join("init.lua"), "return function() end").unwrap();
-    let mut file_spec = dummy_spec("github:alice/raw-one", AdapterKind::File);
+    let mut file_spec = dummy_spec("github:alice/raw-one", AdapterKind::LuaFile);
     file_spec.entry = Some("init.lua".to_string());
     let raw_res = registry
         .resolve(
@@ -108,7 +108,7 @@ fn adapter_registry_resolves_explicit_adapters_and_rejects_missing_selection() {
             cfg_dir.path(),
         )
         .unwrap();
-    assert_eq!(raw_res.adapter, AdapterKind::File);
+    assert_eq!(raw_res.adapter, AdapterKind::LuaFile);
     assert_eq!(raw_res.entry.as_deref(), Some("init.lua"));
     assert_eq!(raw_res.init, None);
 
@@ -137,7 +137,7 @@ fn adapter_registry_resolves_explicit_adapters_and_rejects_missing_selection() {
         .unwrap_err();
     assert!(matches!(err, AdapterError::Io { .. }));
 
-    let mut missing = dummy_spec("github:alice/raw-one", AdapterKind::File);
+    let mut missing = dummy_spec("github:alice/raw-one", AdapterKind::LuaFile);
     missing.adapter = None;
     missing.entry = Some("init.lua".to_string());
     let err = registry
@@ -410,7 +410,7 @@ fn amber_module_tree_fallback_and_calibration() {
     )
     .unwrap();
     // rex/lua exists but is empty: Amber must NOT fall back to lua/.
-    let mut explicit_amber = dummy_spec("github:alice/only-in-lua", AdapterKind::Module);
+    let mut explicit_amber = dummy_spec("github:alice/only-in-lua", AdapterKind::LuaModule);
     explicit_amber.main = Some("only-in-lua".to_string());
     assert!(matches!(
         registry.resolve(
@@ -421,7 +421,7 @@ fn amber_module_tree_fallback_and_calibration() {
             cfg_dir.path(),
         ),
         Err(AdapterError::ResolutionFailed {
-            adapter: AdapterKind::Module,
+            adapter: AdapterKind::LuaModule,
             ..
         })
     ));
@@ -436,7 +436,7 @@ fn amber_module_tree_fallback_and_calibration() {
         .resolve(
             &PluginId::new("only-in-lua").unwrap(),
             &{
-                let mut spec = dummy_spec("github:alice/only-in-lua", AdapterKind::Module);
+                let mut spec = dummy_spec("github:alice/only-in-lua", AdapterKind::LuaModule);
                 spec.main = Some("only-in-lua".to_string());
                 spec
             },
@@ -445,7 +445,7 @@ fn amber_module_tree_fallback_and_calibration() {
             cfg_dir.path(),
         )
         .unwrap();
-    assert_eq!(res.adapter, AdapterKind::Module);
+    assert_eq!(res.adapter, AdapterKind::LuaModule);
     assert_eq!(res.lua_paths, vec![rex_lua_dir.path().join("rex/lua")]);
     assert_eq!(res.entry.as_deref(), Some("only-in-lua"));
     assert_eq!(res.name, "alice/only-in-lua");
@@ -464,7 +464,7 @@ fn amber_module_tree_fallback_and_calibration() {
         .resolve(
             &PluginId::new("rex-annotation").unwrap(),
             &{
-                let mut spec = dummy_spec("github:arrokh/rex-annotation", AdapterKind::Module);
+                let mut spec = dummy_spec("github:arrokh/rex-annotation", AdapterKind::LuaModule);
                 spec.main = Some("rex-annotation".to_string());
                 spec
             },
@@ -473,7 +473,7 @@ fn amber_module_tree_fallback_and_calibration() {
             cfg_dir.path(),
         )
         .unwrap();
-    assert_eq!(res.adapter, AdapterKind::Module);
+    assert_eq!(res.adapter, AdapterKind::LuaModule);
     assert_eq!(res.lua_paths, vec![lua_and_rex.path().join("lua")]);
     assert_eq!(res.entry.as_deref(), Some("rex-annotation"));
     assert_eq!(res.name, "arrokh/rex-annotation");
@@ -482,7 +482,7 @@ fn amber_module_tree_fallback_and_calibration() {
     let single_rex = TempDir::new().unwrap();
     fs::create_dir_all(single_rex.path().join("rex")).unwrap();
     fs::write(single_rex.path().join("rex/my_single.lua"), "return {}").unwrap();
-    let mut spec = dummy_spec("github:alice/my_single.rex", AdapterKind::Module);
+    let mut spec = dummy_spec("github:alice/my_single.rex", AdapterKind::LuaModule);
     spec.main = Some("my_single".to_string());
     let res = registry
         .resolve(
@@ -493,7 +493,7 @@ fn amber_module_tree_fallback_and_calibration() {
             cfg_dir.path(),
         )
         .unwrap();
-    assert_eq!(res.adapter, AdapterKind::Module);
+    assert_eq!(res.adapter, AdapterKind::LuaModule);
     assert_eq!(res.lua_paths, vec![single_rex.path().join("rex")]);
     assert_eq!(res.entry.as_deref(), Some("my_single"));
     assert_eq!(res.name, "alice/my_single.rex");
@@ -506,7 +506,7 @@ fn amber_module_tree_fallback_and_calibration() {
     let mismatch = registry.resolve(
         &PluginId::new("rex-ssh").unwrap(),
         &{
-            let mut spec = dummy_spec("github:hellolib/rex-ssh", AdapterKind::Module);
+            let mut spec = dummy_spec("github:hellolib/rex-ssh", AdapterKind::LuaModule);
             spec.main = Some("rex-ssh".to_string());
             spec
         },
@@ -517,11 +517,11 @@ fn amber_module_tree_fallback_and_calibration() {
     assert!(matches!(
         mismatch,
         Err(AdapterError::ResolutionFailed {
-            adapter: AdapterKind::Module,
+            adapter: AdapterKind::LuaModule,
             ..
         })
     ));
-    let mut explicit = dummy_spec("github:hellolib/rex-ssh", AdapterKind::Module);
+    let mut explicit = dummy_spec("github:hellolib/rex-ssh", AdapterKind::LuaModule);
     explicit.main = Some("init".to_string());
     let explicit_res = registry
         .resolve(
@@ -546,7 +546,7 @@ fn amber_module_tree_fallback_and_calibration() {
         .resolve(
             &PluginId::new("rex-status").unwrap(),
             &{
-                let mut spec = dummy_spec("github:andrew-bierman/rex-status", AdapterKind::Module);
+                let mut spec = dummy_spec("github:andrew-bierman/rex-status", AdapterKind::LuaModule);
                 spec.main = Some("rex_status".to_string());
                 spec
             },
@@ -555,7 +555,7 @@ fn amber_module_tree_fallback_and_calibration() {
             cfg_dir.path(),
         )
         .unwrap();
-    assert_eq!(underscored_res.adapter, AdapterKind::Module);
+    assert_eq!(underscored_res.adapter, AdapterKind::LuaModule);
     assert_eq!(underscored_res.entry.as_deref(), Some("rex_status"));
 
     // Dotted main module under rex/ also detects and resolves.
@@ -572,7 +572,7 @@ fn amber_module_tree_fallback_and_calibration() {
             cfg_dir.path(),
         )
         .unwrap();
-    assert_eq!(res.adapter, AdapterKind::Module);
+    assert_eq!(res.adapter, AdapterKind::LuaModule);
     assert_eq!(res.entry.as_deref(), Some("pkg.tool"));
     assert_eq!(res.module_prefixes, vec!["pkg"]);
 
@@ -581,7 +581,7 @@ fn amber_module_tree_fallback_and_calibration() {
     fs::write(raw_with_rex_assets.path().join("init.lua"), "return {}").unwrap();
     fs::create_dir_all(raw_with_rex_assets.path().join("rex")).unwrap();
     fs::write(raw_with_rex_assets.path().join("rex/README.md"), "docs").unwrap();
-    let mut file_spec = dummy_spec("github:alice/raw-assets", AdapterKind::File);
+    let mut file_spec = dummy_spec("github:alice/raw-assets", AdapterKind::LuaFile);
     file_spec.entry = Some("init.lua".to_string());
     let res = registry
         .resolve(
@@ -592,7 +592,7 @@ fn amber_module_tree_fallback_and_calibration() {
             cfg_dir.path(),
         )
         .unwrap();
-    assert_eq!(res.adapter, AdapterKind::File);
+    assert_eq!(res.adapter, AdapterKind::LuaFile);
     assert_eq!(res.entry.as_deref(), Some("init.lua"));
 
     // Native adapter reads rexipe.toml even when rex/ also contains Lua.
@@ -659,7 +659,7 @@ fn amber_subdir_context_and_same_name_tag_branch_migration_via_exact_commit() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[settings]\nauto_reload = false\nui_actions = false\n[plugins.roadmap]\nsource = \"git:{}@panes/roadmap\"\nadapter = \"module\"\nversion = \"{tag_commit}\"\nmain = \"agent_roadmap\"\nopts = {{ title = \"Roadmap\" }}\n",
+            "schema = 1\n[settings]\nauto_reload = false\nui_actions = false\n[plugins.roadmap]\nsource = \"git:{}@panes/roadmap\"\nadapter = \"lua-module\"\nversion = \"{tag_commit}\"\nmain = \"agent_roadmap\"\nopts = {{ title = \"Roadmap\" }}\n",
             upstream.path().display()
         ),
     )
@@ -670,7 +670,7 @@ fn amber_subdir_context_and_same_name_tag_branch_migration_via_exact_commit() {
     let entry = lock.find(&PluginId::new("roadmap").unwrap()).unwrap();
     assert_eq!(entry.rev, tag_commit);
     assert_eq!(entry.subdir, "panes/roadmap");
-    assert_eq!(entry.adapter, AdapterKind::Module);
+    assert_eq!(entry.adapter, AdapterKind::LuaModule);
 
     let checkout_dir = paths.store_dir().join("roadmap");
     let module_dir = checkout_dir.join("panes/roadmap");
@@ -697,7 +697,7 @@ fn amber_subdir_context_and_same_name_tag_branch_migration_via_exact_commit() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[settings]\nauto_reload = false\nui_actions = false\n[plugins.roadmap]\nsource = \"git:{}@panes/roadmap\"\nadapter = \"module\"\nversion = \"release\"\nmain = \"agent_roadmap\"\nopts = {{ title = \"Roadmap\" }}\n",
+            "schema = 1\n[settings]\nauto_reload = false\nui_actions = false\n[plugins.roadmap]\nsource = \"git:{}@panes/roadmap\"\nadapter = \"lua-module\"\nversion = \"release\"\nmain = \"agent_roadmap\"\nopts = {{ title = \"Roadmap\" }}\n",
             upstream.path().display()
         ),
     )
@@ -716,7 +716,7 @@ fn manifest_lua_rendering_is_deterministic_and_escapes_correctly() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("init.lua"), "return {}").unwrap();
 
-    let mut spec = dummy_spec("path:./p", AdapterKind::File);
+    let mut spec = dummy_spec("path:./p", AdapterKind::LuaFile);
     spec.entry = Some("init.lua".to_string());
     let mut table = toml::map::Map::new();
     table.insert("end".to_string(), toml::Value::Boolean(true));
@@ -744,7 +744,7 @@ fn manifest_lua_rendering_is_deterministic_and_escapes_correctly() {
     assert!(lua1.contains("[\"end\"] = true,"));
     assert!(lua1.contains("quote = \"a\\\"b\\\\c\\nd\","));
     assert!(lua1.contains("ratio = 70,"));
-    assert!(lua1.contains("adapter = \"file\""));
+    assert!(lua1.contains("adapter = \"lua-file\""));
     assert!(lua1.contains("entry = \"init.lua\""));
 }
 
@@ -763,13 +763,13 @@ fn explicit_loading_rejects_ambiguous_or_incomplete_declarations() {
     assert!(both.contains("mutually exclusive"));
 
     let module = rexipe::model::config::UserConfig::parse_toml(
-        "schema = 1\n[plugins.demo]\nsource = \"github:alice/demo\"\nadapter = \"module\"\n",
+        "schema = 1\n[plugins.demo]\nsource = \"github:alice/demo\"\nadapter = \"lua-module\"\n",
     )
     .unwrap_err();
     assert!(module.contains("requires main"));
 
     let file = rexipe::model::config::UserConfig::parse_toml(
-        "schema = 1\n[plugins.demo]\nsource = \"github:alice/demo\"\nadapter = \"file\"\nentry = \"../init.lua\"\n",
+        "schema = 1\n[plugins.demo]\nsource = \"github:alice/demo\"\nadapter = \"lua-file\"\nentry = \"../init.lua\"\n",
     )
     .unwrap_err();
     assert!(file.contains("relative .lua path"));
@@ -841,7 +841,7 @@ fn package_adapter_requires_plugins_id_and_file_adapter_keeps_relative_entry() {
     let package = AdapterRegistry::default()
         .resolve(
             &PluginId::new("pack").unwrap(),
-            &dummy_spec("path:./pack", AdapterKind::Package),
+            &dummy_spec("path:./pack", AdapterKind::RootInit),
             root.path(),
             root.path(),
             root.path(),
@@ -851,7 +851,7 @@ fn package_adapter_requires_plugins_id_and_file_adapter_keeps_relative_entry() {
     assert_eq!(package.init, Some(InitProtocol::SetupOptions));
     assert!(package.lua_paths.is_empty());
 
-    let mut file = dummy_spec("path:./pack", AdapterKind::File);
+    let mut file = dummy_spec("path:./pack", AdapterKind::LuaFile);
     file.entry = Some("init.lua".to_string());
     file.init = Some(InitProtocol::Factory);
     let resolved = AdapterRegistry::default()

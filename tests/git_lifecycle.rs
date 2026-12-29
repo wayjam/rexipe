@@ -71,7 +71,7 @@ fn doctor_reports_git_plugin_without_lock_entry() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.raw-one]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[plugins.raw-one]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             upstream.path().display()
         ),
     )
@@ -207,7 +207,7 @@ fn sync_applies_changed_target_and_update_tracks_explicit_branch() {
         fs::write(
             &paths.config_path,
             format!(
-                "schema = 1\n[plugins.sample]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n{target}\n",
+                "schema = 1\n[plugins.sample]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n{target}\n",
                 upstream.path().display()
             ),
         )
@@ -285,7 +285,7 @@ fn concurrent_sync_and_update_across_multiple_git_plugins() {
         run_git(repo.path(), &["add", "."]);
         run_git(repo.path(), &["commit", "-m", "init"]);
         cfg.push_str(&format!(
-            "[plugins.{name}]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "[plugins.{name}]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ));
         repos.push(repo);
@@ -399,7 +399,7 @@ fn update_downloads_new_release_asset_and_clones_uncloned_sibling() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\nadapter = \"native\"\n[plugins.sibling]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[plugins.tool]\nsource = \"git:{}\"\nadapter = \"native\"\n[plugins.sibling]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             tool_repo.path().display(),
             sibling_repo.path().display()
         ),
@@ -447,7 +447,7 @@ fn outdated_fetches_each_checkout_at_most_once_and_preserves_head() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             up_a.display(),
             up_b.display(),
         ),

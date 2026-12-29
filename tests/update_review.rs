@@ -46,7 +46,7 @@ fn sample_plugin(id: &str) -> PluginListItem {
         branch: Some("main".into()),
         locked_version: Some("main".into()),
         locked_rev: Some("a".repeat(40)),
-        adapter: Some("file".into()),
+        adapter: Some("lua-file".into()),
         installed: true,
         needs_build: false,
         build_status: rexipe::build_state::BuildStatus::NotRequired,
@@ -115,7 +115,7 @@ fn update_diff_shows_added_removed_lines_ignores_external_diff_color_replace_and
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nbranch = \"main\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbranch = \"main\"\n",
             upstream.display()
         ),
     )
@@ -244,7 +244,7 @@ fn update_diff_bounds_large_patches_and_reports_truncation() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.big]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nbranch = \"main\"\n",
+            "schema = 1\n[plugins.big]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nbranch = \"main\"\n",
             upstream.display()
         ),
     )
@@ -309,7 +309,7 @@ fn manager_update_confirmation_browses_patches_without_approving_and_keeps_resiz
                 "old_lock": {
                     "id": "alpha",
                     "source": "github:example/alpha",
-                    "adapter": "file",
+                    "adapter": "lua-file",
                     "rev": from_a,
                     "tree_hash": "t1"
                 },
@@ -327,7 +327,7 @@ fn manager_update_confirmation_browses_patches_without_approving_and_keeps_resiz
                 "old_lock": {
                     "id": "beta",
                     "source": "github:example/beta",
-                    "adapter": "file",
+                    "adapter": "lua-file",
                     "rev": from_b,
                     "tree_hash": "t2"
                 },
@@ -514,7 +514,7 @@ fn patch_diff_cancel_and_esc_preserve_single_candidate_footer_and_error_retry() 
             "old_lock": {
                 "id": "alpha",
                 "source": "github:example/alpha",
-                "adapter": "file",
+                "adapter": "lua-file",
                 "rev": from,
                 "tree_hash": "t1"
             },

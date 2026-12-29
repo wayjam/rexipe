@@ -5005,7 +5005,7 @@ mod tests {
             adapter: adapter.map(str::to_string),
             recipe: None,
             main: None,
-            entry: adapter.filter(|kind| *kind == "file").map(|_| "init.lua".into()),
+            entry: adapter.filter(|kind| *kind == "lua-file").map(|_| "init.lua".into()),
             init: None,
             selection: selection.into(),
             requires_confirmation: confirm,
@@ -5065,7 +5065,7 @@ mod tests {
             job_id,
             result: Ok(JobOutcome::AddPreview(Box::new(sample_plan(
                 "discovered",
-                Some("file"),
+                Some("lua-file"),
                 true,
             )))),
         });
@@ -5090,13 +5090,13 @@ mod tests {
         plan.source = "path:/tmp/mixed".into();
         plan.alternatives = vec![
             AddAlternative {
-                adapter: "file".into(),
+                adapter: "lua-file".into(),
                 main: None,
                 entry: Some("init.lua".into()),
                 reason: "root init.lua".into(),
             },
             AddAlternative {
-                adapter: "module".into(),
+                adapter: "lua-module".into(),
                 main: Some("plugin".into()),
                 entry: None,
                 reason: "module entry".into(),
@@ -5113,7 +5113,7 @@ mod tests {
         assert!(matches!(
             effects.as_slice(),
             [Effect::StartQuery(_, JobRequest::PreviewAdd { choice, .. })]
-                if choice.adapter.as_deref() == Some("module")
+                if choice.adapter.as_deref() == Some("lua-module")
                     && choice.main.as_deref() == Some("plugin")
         ));
     }

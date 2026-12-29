@@ -990,7 +990,7 @@ mod tests {
                 source: "-leading-dash".into(),
                 version: None,
                 choice: AddChoice {
-                    adapter: Some("file".into()),
+                    adapter: Some("lua-file".into()),
                     entry: Some("init.lua".into()),
                     ..AddChoice::default()
                 },
@@ -1005,7 +1005,7 @@ mod tests {
                 "--expect-plan",
                 "sha256:addplan",
                 "--adapter",
-                "file",
+                "lua-file",
                 "--entry",
                 "init.lua",
                 "--",

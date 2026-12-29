@@ -26,9 +26,9 @@ fn second_fragment_edit_failure_restores_first() {
     let paths = paths(tmp.path());
     let first = tmp.path().join("a.toml");
     let second = tmp.path().join("b.toml");
-    let before = "[plugins.first]\nsource='path:./first'\nadapter='file'\nentry='init.lua'\n";
+    let before = "[plugins.first]\nsource='path:./first'\nadapter='lua-file'\nentry='init.lua'\n";
     fs::write(&first, before).unwrap();
-    fs::write(&second, "plugins={second={source='path:./second',adapter='file',entry='init.lua'}}\n").unwrap();
+    fs::write(&second, "plugins={second={source='path:./second',adapter='lua-file',entry='init.lua'}}\n").unwrap();
     fs::write(
         &paths.config_path,
         "schema=1\ninclude=['a.toml','b.toml']\n",
@@ -72,7 +72,7 @@ fn failed_service_cleanup_leaves_committed_config_and_retryable_unit() {
     fs::write(&unit, "unit").unwrap();
     fs::write(
         &paths.config_path,
-        "schema=1\n[plugins.demo]\nsource='path:./demo'\nadapter='file'\nentry='init.lua'\n",
+        "schema=1\n[plugins.demo]\nsource='path:./demo'\nadapter='lua-file'\nentry='init.lua'\n",
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_rexipe"))
@@ -159,7 +159,7 @@ fn init_version_fixture() -> (
     fs::write(
         &fragment,
         format!(
-            "# header comment\n[plugins.sample]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nversion = \"^1.0\" # target comment\n\n[plugins.sample.opts]\nkeep = true\n",
+            "# header comment\n[plugins.sample]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nversion = \"^1.0\" # target comment\n\n[plugins.sample.opts]\nkeep = true\n",
             upstream.path().display()
         ),
     )
@@ -540,7 +540,7 @@ fn sync_locked_never_writes_config_or_lockfile_on_missing_lock() {
 
     fs::write(
         &cfg_path,
-        "schema = 1\n[plugins.remote]\nsource = \"github:alice/remote\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+        "schema = 1\n[plugins.remote]\nsource = \"github:alice/remote\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
     )
     .unwrap();
 
@@ -588,7 +588,7 @@ fn version_apply_revalidates_and_restores_included_declaration() {
     fs::write(
         &fragment,
         format!(
-            "[plugins.sample]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nversion = \"^1.2\" # keep this comment\n",
+            "[plugins.sample]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nversion = \"^1.2\" # keep this comment\n",
             upstream.path().display()
         ),
     )
@@ -689,7 +689,7 @@ fn transactional_sync_auto_rolls_back_on_failed_rex_config_check() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nopts = {{ v = 1 }}\n",
+            "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nopts = {{ v = 1 }}\n",
             plugin_dir.display()
         ),
     )
@@ -717,7 +717,7 @@ fn transactional_sync_auto_rolls_back_on_failed_rex_config_check() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nopts = {{ v = 2 }}\n",
+            "schema = 1\n[plugins.demo]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nopts = {{ v = 2 }}\n",
             plugin_dir.display()
         ),
     )
@@ -780,7 +780,7 @@ fn manual_rollback_restores_manifest_lockfile_and_git_checkout() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[plugins.app]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             upstream.path().display()
         ),
     )
@@ -944,7 +944,7 @@ fn add_and_remove_roll_back_config_edits_on_sync_failure() {
         data_dir: work.path().join("data"),
     };
     let initial_cfg = format!(
-        "schema = 1\n[plugins.good]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+        "schema = 1\n[plugins.good]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
         good_dir.display()
     );
     fs::write(&cfg_path, &initial_cfg).unwrap();
@@ -956,7 +956,7 @@ fn add_and_remove_roll_back_config_edits_on_sync_failure() {
     fs::write(bad_dir.join("init.lua"), "return {}\n").unwrap();
     fs::write(
         bad_dir.join("rexipe.toml"),
-        "schema = 1\nname = \"bad\"\n[lua]\nentry = \"init.lua\"\npaths = [\".\"]\n[dependencies.missing]\nsource = \"path:/does/not/exist\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+        "schema = 1\nname = \"bad\"\n[lua]\nentry = \"init.lua\"\npaths = [\".\"]\n[dependencies.missing]\nsource = \"path:/does/not/exist\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
     )
     .unwrap();
     let add_err = cmd_add_declared(
@@ -984,7 +984,7 @@ fn add_and_remove_roll_back_config_edits_on_sync_failure() {
     fs::create_dir_all(&dependent_dir).unwrap();
     fs::write(dependent_dir.join("init.lua"), "return {}\n").unwrap();
     let paired_cfg = format!(
-        "schema = 1\n[plugins.good]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.dep-app]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\ndeps = [\"good\"]\n",
+        "schema = 1\n[plugins.good]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n[plugins.dep-app]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\ndeps = [\"good\"]\n",
         good_dir.display(),
         dependent_dir.display()
     );
@@ -1016,7 +1016,7 @@ fn remove_many_removes_multiple_plugins_in_one_transaction() {
     fs::write(
         &cfg_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.gamma]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n[plugins.gamma]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             a_dir.display(),
             b_dir.display(),
             c_dir.display()

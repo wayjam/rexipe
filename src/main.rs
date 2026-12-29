@@ -238,12 +238,12 @@ fn short_rev(rev: &str) -> &str {
 fn parse_adapter_kind(s: &str) -> Result<AdapterKind, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "native" => Ok(AdapterKind::Native),
-        "module" => Ok(AdapterKind::Module),
-        "package" => Ok(AdapterKind::Package),
-        "file" => Ok(AdapterKind::File),
+        "lua-module" => Ok(AdapterKind::LuaModule),
+        "root-init" => Ok(AdapterKind::RootInit),
+        "lua-file" => Ok(AdapterKind::LuaFile),
         "script" => Ok(AdapterKind::Script),
         other => Err(format!(
-            "unknown adapter '{other}', expected native, module, package, file, or script"
+            "unknown adapter '{other}', expected native, lua-module, root-init, lua-file, or script"
         )),
     }
 }

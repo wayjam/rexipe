@@ -62,7 +62,7 @@ fn update_a_and_b_then_restore_a_leaves_b_untouched_and_survives_sync() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             repo_a.path().display(),
             repo_b.path().display()
         ),
@@ -185,7 +185,7 @@ fn restore_reverts_declaration_target_preserving_comments_and_can_be_rolled_back
     fs::write(
         &fragment,
         format!(
-            "# keep header comment\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\nversion = \"^1.0\" # keep inline\n",
+            "# keep header comment\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\nversion = \"^1.0\" # keep inline\n",
             repo.path().display()
         ),
     )
@@ -449,7 +449,7 @@ fn malformed_history_does_not_block_list_or_sync_and_preserves_corrupt_evidence(
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ),
     )
@@ -509,7 +509,7 @@ fn failed_reload_rolls_back_history_and_retention_limit_bounds_entries() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[settings]\nhistory_limit = 2\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[settings]\nhistory_limit = 2\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ),
     )
@@ -638,7 +638,7 @@ fn cli_history_and_restore_preview_apply_roundtrip_over_json_events() {
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n[plugins.alpha]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n[plugins.beta]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             repo_a.path().display(),
             repo_b.path().display()
         ),
@@ -704,7 +704,7 @@ fn post_commit_cleanup_failure_marks_history_entry_and_pinned_restore_is_refused
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ),
     )
@@ -719,7 +719,7 @@ fn post_commit_cleanup_failure_marks_history_entry_and_pinned_restore_is_refused
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\npin = true\n",
+            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\npin = true\n",
             repo.path().display()
         ),
     )
@@ -734,7 +734,7 @@ fn post_commit_cleanup_failure_marks_history_entry_and_pinned_restore_is_refused
     fs::write(
         &paths.config_path,
         format!(
-            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "schema = 1\n\n[plugins.demo]\nsource = \"git:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             repo.path().display()
         ),
     )

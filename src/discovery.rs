@@ -320,15 +320,15 @@ fn explicit_adapter(
                 declaration.init = manifest.lua.init;
             }
         }
-        AdapterKind::Module => {
+        AdapterKind::LuaModule => {
             let main = declaration
                 .main
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| RexipeError::Config("adapter module requires --main".into()))?;
+                .ok_or_else(|| RexipeError::Config("adapter lua-module requires --main".into()))?;
             let base = module_base(root).ok_or_else(|| {
-                RexipeError::Config("adapter module requires rex/lua, lua, or rex".into())
+                RexipeError::Config("adapter lua-module requires rex/lua, lua, or rex".into())
             })?;
             if !has_module(&base, main) {
                 return Err(RexipeError::Config(format!(
@@ -337,20 +337,20 @@ fn explicit_adapter(
                 )));
             }
         }
-        AdapterKind::Package => {
+        AdapterKind::RootInit => {
             if !root.join("init.lua").is_file() {
                 return Err(RexipeError::Config(
-                    "adapter package requires root init.lua".into(),
+                    "adapter root-init requires root init.lua".into(),
                 ));
             }
         }
-        AdapterKind::File => {
+        AdapterKind::LuaFile => {
             let entry = declaration
                 .entry
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| RexipeError::Config("adapter file requires --entry".into()))?;
+                .ok_or_else(|| RexipeError::Config("adapter lua-file requires --entry".into()))?;
             if !root.join(entry).is_file() {
                 return Err(RexipeError::Config(format!("entry '{entry}' not found")));
             }
@@ -381,7 +381,7 @@ fn discover_alternatives(root: &Path, id: &PluginId) -> Vec<AddAlternative> {
         }
         for main in mains {
             found.push(AddAlternative {
-                adapter: AdapterKind::Module,
+                adapter: AdapterKind::LuaModule,
                 main: Some(main.clone()),
                 entry: None,
                 reason: format!("Lua module {main}"),
@@ -390,13 +390,13 @@ fn discover_alternatives(root: &Path, id: &PluginId) -> Vec<AddAlternative> {
     }
     if root.join("init.lua").is_file() {
         found.push(AddAlternative {
-            adapter: AdapterKind::Package,
+            adapter: AdapterKind::RootInit,
             main: None,
             entry: None,
             reason: "root init.lua".into(),
         });
         found.push(AddAlternative {
-            adapter: AdapterKind::File,
+            adapter: AdapterKind::LuaFile,
             main: None,
             entry: Some("init.lua".into()),
             reason: "load init.lua as a file".into(),
@@ -437,9 +437,9 @@ fn selected_init(
         return Ok(None);
     }
     Ok(match declaration.adapter {
-        Some(AdapterKind::Module) => Some(InitProtocol::SetupOptionsContext),
-        Some(AdapterKind::Package) => Some(InitProtocol::SetupOptions),
-        Some(AdapterKind::File) | Some(AdapterKind::Script) | Some(AdapterKind::Native) | None => None,
+        Some(AdapterKind::LuaModule) => Some(InitProtocol::SetupOptionsContext),
+        Some(AdapterKind::RootInit) => Some(InitProtocol::SetupOptions),
+        Some(AdapterKind::LuaFile) | Some(AdapterKind::Script) | Some(AdapterKind::Native) | None => None,
     })
 }
 

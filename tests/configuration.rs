@@ -62,7 +62,7 @@ fn toml_edit_preserves_comments_on_add_and_remove() {
         &VersionTarget::Version(ver),
         Some("npm ci"),
         &PluginDeclaration {
-            adapter: Some(AdapterKind::File),
+            adapter: Some(AdapterKind::LuaFile),
             recipe: None,
             main: None,
             entry: Some("init.lua".into()),
@@ -91,12 +91,12 @@ fn include_fragments_merge_deterministically_and_reject_duplicates() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("10-alpha.toml"),
-        "[plugins.alpha]\nsource = \"github:alice/alpha\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+        "[plugins.alpha]\nsource = \"github:alice/alpha\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
     )
     .unwrap();
     fs::write(
         dir.join("20-beta.toml"),
-        "[plugins.beta]\nsource = \"github:alice/beta\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+        "[plugins.beta]\nsource = \"github:alice/beta\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
     )
     .unwrap();
 
@@ -109,7 +109,7 @@ fn include_fragments_merge_deterministically_and_reject_duplicates() {
     // Duplicate ID across fragment and main config must fail.
     fs::write(
         &cfg_path,
-        "schema = 1\ninclude = [\"plugins.d/*.toml\"]\n[plugins.alpha]\nsource = \"github:bob/alpha\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+        "schema = 1\ninclude = [\"plugins.d/*.toml\"]\n[plugins.alpha]\nsource = \"github:bob/alpha\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
     )
     .unwrap();
     assert!(matches!(
@@ -131,7 +131,7 @@ fn remove_edits_included_fragment_file_and_rejects_readonly() {
     fs::write(
         &frag_path,
         format!(
-            "# keep comment\nschema = 1\n\n[plugins.beta]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+            "# keep comment\nschema = 1\n\n[plugins.beta]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
             beta_dir.display()
         ),
     )
@@ -156,7 +156,7 @@ fn remove_edits_included_fragment_file_and_rejects_readonly() {
         fs::write(
             &store_frag,
             format!(
-                "[plugins.gamma]\nsource = \"path:{}\"\nadapter = \"file\"\nentry = \"init.lua\"\n",
+                "[plugins.gamma]\nsource = \"path:{}\"\nadapter = \"lua-file\"\nentry = \"init.lua\"\n",
                 beta_dir.display()
             ),
         )
