@@ -1,0 +1,72 @@
+name: Tests
+on:
+  workflow_call:
+    inputs:
+      os:
+        description: 'Runner operating system'
+        required: false
+        type: string
+        default: 'ubuntu-24.04'
+      run-network-tests:
+        description: 'Run ignored network integration tests'
+        required: false
+        type: boolean
+        default: false
+      smoke-only:
+        description: 'Only build and run smoke check'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ${{ inputs.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ inputs.os }}-${{ inputs.smoke-only }}-${{ inputs.run-network-tests }}
+      - name: Build rexipe executable
+        run: cargo +stable build --locked
+      - name: Run smoke checks
+        run: sh tests/release/smoke.sh target/debug/rexipe
+      - name: Run test suite
+        if: ${{ !inputs.smoke-only }}
+        run: |
+          if [ "${{ inputs.run-network-tests }}" = "true" ]; then
+            cargo +stable test --locked -- --include-ignored
+          else
+            cargo +stable test --locked
+          fi
+      - name: Check clippy lints
+        if: ${{ !inputs.smoke-only }}
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Install Lua 5.1
+        if: ${{ !inputs.smoke-only }}
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y lua5.1
+            if command -v lua5.1 >/dev/null 2>&1 && ! command -v lua >/dev/null 2>&1; then
+              sudo update-alternatives --set lua /usr/bin/lua5.1 2>/dev/null || sudo ln -s "$(which lua5.1)" /usr/local/bin/lua
+            fi
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            if ! command -v lua5.1 >/dev/null 2>&1 && ! command -v lua >/dev/null 2>&1; then
+              brew install lua@5.1 || brew install lua || true
+            fi
+          fi
+      - name: Run Lua runtime integration checks
+        if: ${{ !inputs.smoke-only }}
+        run: |
+          lua_bin=lua
+          if command -v lua5.1 >/dev/null 2>&1; then
+            lua_bin=lua5.1
+          fi
+          sh tests/lua/runtime.sh "$PWD/target/debug/rexipe" lua
+          "$lua_bin" tests/loader_explicit.lua lua/loader.lua "$(mktemp -d)"

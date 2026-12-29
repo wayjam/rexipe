@@ -6,6 +6,7 @@ Run these commands from the repo root. Build `target/debug/rexipe` with `cargo b
 | --- | --- | --- |
 | Rust integration and unit tests | `cargo test --locked` | Rust, Git, and curl |
 | Lua loader | `sh tests/lua/runtime.sh target/debug/rexipe lua` | Lua 5.1 |
+| Smoke test | `sh tests/release/smoke.sh target/debug/rexipe [TARGET]` | Rust, Git, and standard shell tools |
 | Rex compatibility | `sh tests/rex/check.sh target/debug/rexipe` | Rex `1.1.0-preview.4` (API 69), Python 3, and Git |
 | Installer | `sh tests/release/installer.sh target/debug/rexipe VERSION TARGET` | Standard shell tools |
 

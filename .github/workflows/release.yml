@@ -1,0 +1,151 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            test "v$version" = "$GITHUB_REF_NAME"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  validate-tests-linux:
+    needs: [version]
+    uses: ./.github/workflows/tests.yml
+    with:
+      os: ubuntu-24.04
+      run-network-tests: true
+      smoke-only: false
+
+  validate-tests-macos:
+    needs: [version]
+    uses: ./.github/workflows/tests.yml
+    with:
+      os: macos-15
+      run-network-tests: true
+      smoke-only: false
+
+  validate-rex-linux:
+    needs: [version]
+    uses: ./.github/workflows/rex-compatibility.yml
+    with:
+      os: ubuntu-24.04
+      archive: rex-linux-amd64.zip
+      sha256: ab85c902bfbc138f8b9b118be45494f0118d4eb077ad7e0507d19c1988c70916
+
+  validate-rex-macos:
+    needs: [version]
+    uses: ./.github/workflows/rex-compatibility.yml
+    with:
+      os: macos-15
+      archive: rex-darwin-arm64.zip
+      sha256: d03d35c9a4f5c390a045e8e47f149b46d44baf1bacae6a1b0db926e8a0dbebfd
+
+  validate-nix:
+    needs: [version]
+    uses: ./.github/workflows/nix.yml
+    with:
+      os: ubuntu-24.04
+
+  binary:
+    needs:
+      - version
+      - validate-tests-linux
+      - validate-tests-macos
+      - validate-rex-linux
+      - validate-rex-macos
+      - validate-nix
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Install the musl linker
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          linker=CARGO_TARGET_$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')_LINKER
+          echo "$linker=musl-gcc" >> "$GITHUB_ENV"
+      - run: cargo +stable build --release --locked --target "$TARGET"
+      - name: Verify executable and smoke test installer
+        run: |
+          exe="target/$TARGET/release/rexipe"
+          test "$("$exe" --version)" = "rexipe $VERSION"
+          sh tests/release/installer.sh "$exe" "$VERSION" "$TARGET"
+          mkdir dist
+          cp "$exe" "dist/rexipe-$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rexipe-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [binary, version]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rexipe-*
+          merge-multiple: true
+          path: dist
+      - name: Publish verified binaries and versioned installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            test -f "dist/rexipe-$target"
+          done
+          (cd dist && sha256sum rexipe-* > SHA256SUMS)
+          sed -e "s|^repository=\${REXIPE_REPO:-}|repository=\${REXIPE_REPO:-$GITHUB_REPOSITORY}|" \
+              -e "s|^version=\${REXIPE_VERSION:-latest}|version=\${REXIPE_VERSION:-v$VERSION}|" \
+              install.sh > dist/install.sh
+          grep -F "repository=\${REXIPE_REPO:-$GITHUB_REPOSITORY}" dist/install.sh
+          grep -F "version=\${REXIPE_VERSION:-v$VERSION}" dist/install.sh
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
