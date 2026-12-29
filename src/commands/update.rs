@@ -299,9 +299,8 @@ pub(super) fn update(
                             registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
                         check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
                         let build_hash = compute_build_steps_hash(resolved.build_steps());
-                        let detail;
                         resolved.checkout_dir = repo_dir.clone();
-                        if let Some(entry) = &locked_entry {
+                        let detail = if let Some(entry) = &locked_entry {
                             entry.check_loading(&resolved)?;
                             resolved.commit = Some(entry.rev.clone());
                             let readiness = evaluate_build_readiness(
@@ -311,11 +310,11 @@ pub(super) fn update(
                                 false,
                             )?;
                             resolved.ready = readiness.is_ready();
-                            detail = format!(
+                            format!(
                                 "rev {} tree {}",
                                 short_rev(&entry.rev),
                                 short_rev(&entry.tree_hash)
-                            );
+                            )
                         } else {
                             let rev = GitRunner::rev_parse_head(&repo_dir)?;
                             let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
@@ -346,9 +345,8 @@ recipe_hash: resolved.recipe_hash.clone(),
                             )?;
                             resolved.ready = readiness.is_ready();
                             lockfile.upsert(new_entry);
-                            detail =
-                                format!("rev {} tree {}", short_rev(&rev), short_rev(&tree_hash));
-                        }
+                            format!("rev {} tree {}", short_rev(&rev), short_rev(&tree_hash))
+                        };
                         Ok((resolved, detail))
                     })?;
                     if let Some(asset) = &resolved.release_asset {

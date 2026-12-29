@@ -754,9 +754,8 @@ fn sync_inner_with_sink(
                     registry.resolve(&id, &spec, &root, &plugin_data_dir, &config_dir)?;
                 check_plugin_rex_api(&id, resolved.rex_api.as_deref(), current_api)?;
                 let build_hash = compute_build_steps_hash(resolved.build_steps());
-                let detail;
 
-                if !is_local {
+                let detail = if !is_local {
                     let repo_dir = paths.store_dir().join(id.as_str());
                     let rev = GitRunner::rev_parse_head(&repo_dir)?;
                     let tree_hash = compute_git_tree_hash(&repo_dir, spec.source.subdir())?;
@@ -861,12 +860,12 @@ recipe_hash: resolved.recipe_hash.clone(),
                         lockfile.upsert(new_entry);
                         lock_dirty = true;
                     }
-                    detail = format!("rev {} tree {}", short_rev(&rev), short_rev(&tree_hash));
+                    format!("rev {} tree {}", short_rev(&rev), short_rev(&tree_hash))
                 } else if is_dev {
-                    detail = "dev override".to_string();
+                    "dev override".to_string()
                 } else {
-                    detail = "local source".to_string();
-                }
+                    "local source".to_string()
+                };
 
                 Ok((resolved, detail))
             })?;
