@@ -55,7 +55,7 @@ Rex has no built-in plugin manager. Community plugins arrive as a root `init.lua
 brew install wayjam/tap/rexipe
 ```
 
-Upgrade with `brew upgrade rexipe`. Remove with `brew uninstall rexipe`. The formula installs the release binary for Apple Silicon or Intel and depends on Git and curl. It needs a published GitHub release; the first release updates the tap checksums.
+Upgrade with `brew upgrade rexipe`. Remove with `brew uninstall rexipe`. The [Homebrew formula](https://github.com/wayjam/homebrew-tap/blob/main/Formula/rexipe.rb) installs the release binary for Apple Silicon or Intel and depends on Git and curl.
 
 Without Homebrew, use the same installer as Linux:
 
@@ -65,7 +65,7 @@ curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh 
 
 ### Linux
 
-Install the latest release without cloning the repository:
+Install the [latest release](https://github.com/wayjam/rexipe/releases/latest) without cloning the repository:
 
 ```sh
 curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh | sh

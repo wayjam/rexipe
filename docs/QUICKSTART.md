@@ -4,7 +4,7 @@ This walkthrough installs `rexipe`, adds your first plugin, binds its action, an
 
 ## 1. Install rexipe
 
-On macOS and Linux, install the latest release:
+On macOS and Linux, install the [latest release](https://github.com/wayjam/rexipe/releases/latest):
 
 ```sh
 curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh | sh
