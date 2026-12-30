@@ -169,6 +169,13 @@ jobs:
     with:
       os: ubuntu-24.04
 
+  nix-macos:
+    needs: [changes]
+    if: needs.changes.outputs.needs_nix == 'true'
+    uses: ./.github/workflows/nix.yml
+    with:
+      os: macos-15
+
   tests-macos:
     needs: [changes]
     if: needs.changes.outputs.needs_macos == 'true'
@@ -194,6 +201,7 @@ jobs:
       - tests-linux
       - rex-linux
       - nix-linux
+      - nix-macos
       - tests-macos
       - rex-macos
     if: always()
@@ -207,6 +215,7 @@ jobs:
             "${{ needs.tests-linux.result }}" \
             "${{ needs.rex-linux.result }}" \
             "${{ needs.nix-linux.result }}" \
+            "${{ needs.nix-macos.result }}" \
             "${{ needs.tests-macos.result }}" \
             "${{ needs.rex-macos.result }}"
           do

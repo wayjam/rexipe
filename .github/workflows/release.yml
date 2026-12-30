@@ -67,6 +67,12 @@ jobs:
     with:
       os: ubuntu-24.04
 
+  validate-nix-macos:
+    needs: [version]
+    uses: ./.github/workflows/nix.yml
+    with:
+      os: macos-15
+
   binary:
     needs:
       - version
@@ -75,6 +81,7 @@ jobs:
       - validate-rex-linux
       - validate-rex-macos
       - validate-nix
+      - validate-nix-macos
     strategy:
       matrix:
         include:
@@ -149,3 +156,24 @@ jobs:
           grep -F "repository=\${REXIPE_REPO:-$GITHUB_REPOSITORY}" dist/install.sh
           grep -F "version=\${REXIPE_VERSION:-v$VERSION}" dist/install.sh
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+      - name: Update the Homebrew tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; skip Homebrew tap update"
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/wayjam/homebrew-tap.git" tap
+          sh tap/scripts/update-formula.sh "$VERSION" dist/SHA256SUMS
+          git -C tap config user.name "github-actions[bot]"
+          git -C tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C tap add Formula/rexipe.rb
+          if git -C tap diff --cached --quiet; then
+            echo "Homebrew formula already matches $VERSION"
+            exit 0
+          fi
+          git -C tap commit -m "rexipe $VERSION"
+          git -C tap push origin HEAD

@@ -4,14 +4,13 @@ This walkthrough installs `rexipe`, adds your first plugin, binds its action, an
 
 ## 1. Install rexipe
 
-Download `install.sh` from a [GitHub release](https://github.com/wayjam/rexipe/releases), read it, and run it:
+On macOS and Linux, install the latest release:
 
 ```sh
-curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh -o install.sh
-sh install.sh
+curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh | sh
 ```
 
-The installer writes `rexipe` to `~/.local/bin`. Add that directory to `PATH` if it is not there already:
+To review the installer first, download it from the [GitHub release](https://github.com/wayjam/rexipe/releases) and run `sh install.sh`. The installer writes `rexipe` to `~/.local/bin`, verifies `SHA256SUMS`, and prints a `PATH` hint when needed. Add that directory to `PATH` if it is not there already:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -23,19 +22,25 @@ Check the installation:
 rexipe --version
 ```
 
-To install from a checkout instead:
+On macOS you can also use Homebrew:
 
 ```sh
-nix profile install .#rexipe
+brew install wayjam/tap/rexipe
 ```
 
-or:
+Nix installs are documented in [nix.md](nix.md):
+
+```sh
+nix profile add github:wayjam/rexipe
+```
+
+To install from a checkout instead:
 
 ```sh
 cargo install --locked --path .
 ```
 
-You need Git for remote plugins. You also need `curl` for plugins that download release assets.
+Shell and Homebrew installs need Git for remote plugins and `curl` for plugins that download release assets. The Nix package includes these tools.
 
 ## 2. Initialize Rex
 

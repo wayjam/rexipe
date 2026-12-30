@@ -49,24 +49,54 @@ Rex has no built-in plugin manager. Community plugins arrive as a root `init.lua
 
 ## Install
 
-Download `install.sh` from a [GitHub release](https://github.com/wayjam/rexipe/releases). Read the script, then run it.
+### macOS
 
 ```sh
+brew install wayjam/tap/rexipe
+```
+
+Upgrade with `brew upgrade rexipe`. Remove with `brew uninstall rexipe`. The formula installs the release binary for Apple Silicon or Intel and depends on Git and curl. It needs a published GitHub release; the first release updates the tap checksums.
+
+Without Homebrew, use the same installer as Linux:
+
+```sh
+curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh | sh
+```
+
+### Linux
+
+Install the latest release without cloning the repository:
+
+```sh
+curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh | sh
+```
+
+The script installs `rexipe` into `~/.local/bin`, verifies the binary against `SHA256SUMS`, checks the reported version, and prints a `PATH` hint when needed. To review the script first, download it and run it:
+
+```sh
+curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh -o install.sh
 sh install.sh
 ```
 
-The script installs `~/.local/bin/rexipe`. It checks the binary against `SHA256SUMS` and checks the reported version. Add `~/.local/bin` to `PATH`. Set `REXIPE_INSTALL_DIR` to install somewhere else.
+Set `REXIPE_INSTALL_DIR` to install somewhere else. Set `REXIPE_VERSION=v0.1.0` to pin a release. For an offline install, put the binary and `SHA256SUMS` in one directory and run `REXIPE_DIST_DIR="$PWD" sh install.sh`. Online installs need `curl`; verification needs either `sha256sum` or `shasum`.
 
-The script needs `curl` and either `sha256sum` or `shasum`. For an offline install, put the binary and `SHA256SUMS` in one directory and run `REXIPE_DIST_DIR="$PWD" sh install.sh`.
+The installer warns when another `rexipe` is on `PATH` and refuses to shadow an installation managed by Nix or Homebrew. Upgrade managed installations with their package manager instead.
 
-From a checkout:
+### Nix
+
+Nix has its own install path. See [docs/nix.md](docs/nix.md).
 
 ```sh
-nix profile install .#rexipe
+nix profile add github:wayjam/rexipe
+```
+
+### From source
+
+```sh
 cargo install --locked --path .
 ```
 
-Install Git before you add a remote plugin. Install `curl` before you use a plugin that downloads a release asset.
+Shell and Homebrew installs need Git for remote plugins and `curl` for plugins that download release assets. The Nix package includes these tools.
 
 ## Start
 
@@ -161,7 +191,7 @@ Link both files into `~/.config/rex/`. Then sync without writing them:
 rexipe sync --locked
 ```
 
-`--locked` exits with code 3 when a lock entry is missing, a version target changed, or a checkout no longer matches the lockfile. The Nix flake includes `homeManagerModules.default` for this layout.
+`--locked` exits with code 3 when a lock entry is missing, a version target changed, or a checkout no longer matches the lockfile. Home Manager can link these files and run the locked sync. See [docs/nix.md](docs/nix.md).
 
 ## Manager
 
