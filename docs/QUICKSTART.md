@@ -1,46 +1,16 @@
 # Quickstart
 
-This walkthrough installs `rexipe`, adds your first plugin, binds its action, and opens the Manager.
+This walkthrough covers plugin declarations, binding an action in Rex, using the Manager, and checking your setup. If you've already added `rex-block-swither`, jump to [Bind the plugin action](#4-bind-the-plugin-action).
 
 ## 1. Install rexipe
 
-On macOS and Linux, install the [latest release](https://github.com/wayjam/rexipe/releases/latest):
-
-```sh
-curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh | sh
-```
-
-To review the installer first, download it from the [GitHub release](https://github.com/wayjam/rexipe/releases) and run `sh install.sh`. The installer writes `rexipe` to `~/.local/bin`, verifies `SHA256SUMS`, and prints a `PATH` hint when needed. Add that directory to `PATH` if it is not there already:
-
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-Check the installation:
+Choose an [installation method](../README.md#install), then confirm `rexipe` is on your `PATH`:
 
 ```sh
 rexipe --version
 ```
 
-On macOS you can also use Homebrew:
-
-```sh
-brew install wayjam/tap/rexipe
-```
-
-Nix installs are documented in [nix.md](nix.md):
-
-```sh
-nix profile add github:wayjam/rexipe
-```
-
-To install from a checkout instead:
-
-```sh
-cargo install --locked --path .
-```
-
-Shell and Homebrew installs need Git for remote plugins and `curl` for plugins that download release assets. The Nix package includes these tools.
+If you used the shell installer or built from source, make sure Git is available for remote plugins and curl is available for plugins that download release assets.
 
 ## 2. Initialize Rex
 

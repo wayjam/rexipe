@@ -26,8 +26,7 @@
 
 <p align="center">
   <strong><a href="#install">Install</a></strong> ·
-  <strong><a href="docs/QUICKSTART.md">Quickstart</a></strong> ·
-  <strong><a href="#start">Start</a></strong> ·
+  <strong><a href="#getting-started">Getting started</a></strong> ·
   <strong><a href="#features">Features</a></strong> ·
   <strong><a href="docs/SPEC.md">Spec</a></strong> ·
   <strong><a href="examples/README.md">Examples</a></strong>
@@ -49,96 +48,97 @@ Rex has no built-in plugin manager. Community plugins arrive as a root `init.lua
 
 ## Install
 
-### macOS
+Choose the installation method for your environment.
+
+<details>
+<summary>Homebrew (macOS and Linux)</summary>
 
 ```sh
 brew install wayjam/tap/rexipe
 ```
 
-Upgrade with `brew upgrade rexipe`. Remove with `brew uninstall rexipe`. The [Homebrew formula](https://github.com/wayjam/homebrew-tap/blob/main/Formula/rexipe.rb) installs the release binary for Apple Silicon or Intel and depends on Git and curl.
+Upgrade with `brew upgrade rexipe` or remove with `brew uninstall rexipe`. The formula installs the release binary for your platform and declares Git and curl as dependencies. [Homebrew formula](https://github.com/wayjam/homebrew-tap/blob/main/Formula/rexipe.rb)
 
-Without Homebrew, use the same installer as Linux:
+</details>
 
-```sh
-curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh | sh
-```
-
-### Linux
-
-Install the [latest release](https://github.com/wayjam/rexipe/releases/latest) without cloning the repository:
+<details>
+<summary>Online installer (Linux or macOS)</summary>
 
 ```sh
 curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh | sh
 ```
 
-The script installs `rexipe` into `~/.local/bin`, verifies the binary against `SHA256SUMS`, checks the reported version, and prints a `PATH` hint when needed. To review the script first, download it and run it:
+The installer verifies the binary against `SHA256SUMS` and checks its version. It installs to `~/.local/bin` by default and prints a `PATH` hint if needed. Set `REXIPE_INSTALL_DIR` to change the destination. Installing online requires `curl` and either `sha256sum` or `shasum`.
+
+To review the installer, download it before running it:
 
 ```sh
 curl -fsSL https://github.com/wayjam/rexipe/releases/latest/download/install.sh -o install.sh
 sh install.sh
 ```
 
-Set `REXIPE_INSTALL_DIR` to install somewhere else. Set `REXIPE_VERSION=v0.1.0` to pin a release. For an offline install, put the binary and `SHA256SUMS` in one directory and run `REXIPE_DIST_DIR="$PWD" sh install.sh`. Online installs need `curl`; verification needs either `sha256sum` or `shasum`.
+To install a specific version, download `install.sh` from that version's release. The installer warns about another `rexipe` on `PATH` and refuses to shadow one managed by Nix or Homebrew. [GitHub Releases](https://github.com/wayjam/rexipe/releases)
 
-The installer warns when another `rexipe` is on `PATH` and refuses to shadow an installation managed by Nix or Homebrew. Upgrade managed installations with their package manager instead.
+</details>
 
-### Nix
+<details>
+<summary>Offline install (Linux or macOS)</summary>
 
-Nix has its own install path. See [docs/nix.md](docs/nix.md).
+Download `install.sh`, `SHA256SUMS`, and the binary for your OS and CPU from the same release. Put them in one directory and run:
+
+```sh
+REXIPE_DIST_DIR="$PWD" sh install.sh
+```
+
+Verification requires `sha256sum` or `shasum`. [GitHub Releases](https://github.com/wayjam/rexipe/releases)
+
+</details>
+
+<details>
+<summary>Nix and Home Manager</summary>
 
 ```sh
 nix profile add github:wayjam/rexipe
 ```
 
-### From source
+See the [Nix guide](docs/nix.md) for Home Manager setup, upgrades, and rollbacks.
+
+</details>
+
+<details>
+<summary>Build from source (Rust toolchain)</summary>
+
+From a checkout:
 
 ```sh
 cargo install --locked --path .
 ```
 
-Shell and Homebrew installs need Git for remote plugins and `curl` for plugins that download release assets. The Nix package includes these tools.
+</details>
 
-## Start
+## Getting started
 
-For the full walkthrough from installation to the Manager, read the [Quickstart](docs/QUICKSTART.md).
+Check that `rexipe` is on your `PATH`.
+
+```sh
+rexipe --version
+```
+
+Initialize Rex. This creates `plugins.toml` if needed, adds the loader to a writable `init.lua`, and runs the first sync.
 
 ```sh
 rexipe init
 ```
 
-`rexipe init` creates `~/.config/rex/plugins.toml` when that file is missing. It adds a marked loader block to `~/.config/rex/init.lua` and leaves the rest of that file in place. It skips a symlink or a read-only `init.lua`. Then it runs the first sync.
+If Home Manager already handles initialization and sync, manage your plugin declarations in your dotfiles. [Home Manager setup](docs/nix.md#home-manager)
 
-Add a plugin:
+For a writable configuration, add `rex-block-swither` as your first plugin. This example uses GitHub SSH access. `rexipe add` records the declaration and syncs the plugin.
 
 ```sh
 rexipe add git:git@github.com:wayjam/rex-block-swither.git
 ```
 
-A plugin with `rexipe.toml` is added after the probe. Any other layout prints the loading method and waits for `y`. The probe reads files. It does not run plugin Lua or build commands.
-
-You can also write the declaration yourself:
-
-```toml
-schema = 1
-
-[plugins.rex-block-swither]
-source = "git:git@github.com:wayjam/rex-block-swither.git"
-adapter = "native"
-```
-
-The plugin registers `rex_block_switcher_open`. Bind it in `~/.config/rex/init.lua`:
-
-```lua
-rex.bind("ctrl+a>s", "rex_block_switcher_open")
-```
-
-Then apply it:
-
-```sh
-rexipe sync
-```
-
-`sync` updates `plugins.lock`, writes the loader under `$XDG_DATA_HOME/rex/rexipe`, and reloads Rex. If `rex config check` fails, `sync` restores the previous generation.
+Continue in the Quickstart to bind the plugin action and open the Manager. [Bind the plugin action](docs/QUICKSTART.md#4-bind-the-plugin-action)
 
 ## Choose a loading method
 
